@@ -12,6 +12,9 @@ const log = logTo('adapter.log');
 const session = `s-${randomBytes(6).toString('hex')}`;
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 let clientInfo = { harness: 'unknown' };
+// Codex hands the model a tool's structuredContent in place of its text when both are present, which drops the
+// sentence telling the agent what to do next (seen with codex exec 0.177.1). So Codex gets the text alone.
+const structured = () => !/codex/i.test(clientInfo.harness ?? '');
 
 const write = message => process.stdout.write(`${JSON.stringify(message)}\n`);
 const reply = (id, result) => write({ jsonrpc: '2.0', id, result });
@@ -106,11 +109,11 @@ async function callTool(tool, args) {
   if (!answer.ok) {
     const { code = 'INTERNAL', message, detail } = answer.error ?? {};
     const result = errorResult(code, detail ?? message, answer.data);
-    if (answer.data) result.structuredContent = answer.data;
+    if (answer.data && structured()) result.structuredContent = answer.data;
     return result;
   }
   const result = { content: answer.content ?? [{ type: 'text', text: 'Done.' }] };
-  if (answer.data && typeof answer.data === 'object' && !Array.isArray(answer.data)) result.structuredContent = answer.data;
+  if (structured() && answer.data && typeof answer.data === 'object' && !Array.isArray(answer.data)) result.structuredContent = answer.data;
   return result;
 }
 
