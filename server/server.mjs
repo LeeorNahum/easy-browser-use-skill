@@ -308,6 +308,10 @@ async function onHelperEvent({ event, data }) {
   if (event === 'dialog.gone') {
     const i = dialogs.findIndex(d => d.id === data?.id);
     if (i >= 0) dialogs.splice(i, 1);
+    for (const [w, list] of unclaimedPrompts) {
+      const kept = list.filter(d => d.id !== data?.id);
+      if (kept.length) unclaimedPrompts.set(w, kept); else unclaimedPrompts.delete(w);
+    }
     return;
   }
   if (event !== 'dialog.appeared') return;
@@ -332,7 +336,9 @@ async function onHelperEvent({ event, data }) {
     // hears about it. A file dialog is never answered on a guess.
     if (dialog.kind === 'prompt' && !waiters.length) {
       if (!unclaimedPrompts.has(windowId)) unclaimedPrompts.set(windowId, []);
-      unclaimedPrompts.get(windowId).push(dialog);
+      const list = unclaimedPrompts.get(windowId);
+      list.push(dialog);
+      if (list.length > 10) list.shift();
     }
     return;
   }
@@ -655,12 +661,16 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
     const clickPart = join(folder, `.ebu-${randomBytes(4).toString('hex')}.part`);
     const clickTransfer = openIncoming(clickPart);
     let r;
+    const clickStarted = Date.now();
     actionsInFlight++; // bytes the page builds may arrive under a transfer id of the extension's own
     try {
       r = await extRequest('download.click', { id, ref: a.ref, transfer: clickTransfer.id }, 45000);
     } catch (error) {
       dialog.cancel();
       closeIncoming(clickTransfer, false);
+      // A refused download often comes with a Chrome prompt (several downloads, a blocked file): name it
+      const raised = await promptsRaised({ started: clickStarted }, win).catch(() => []);
+      if (raised.length) error.data = { ...(error.data ?? {}), prompts: raised };
       // Codes that say something specific (a timeout, a download that could be someone else's) keep their own name
       const keep = ['TIMEOUT', 'DOWNLOAD_AMBIGUOUS', 'TAB_NOT_FOUND', 'ELEMENT_NOT_FOUND', 'ELEMENT_STALE', 'NOT_INTERACTABLE', 'EXTENSION_NOT_CONNECTED'];
       throw new ToolError(keep.includes(error.code) ? error.code : 'DOWNLOAD_FAILED', `Fetching in the page failed (${fetchError.message}) and so did the click: ${error.detail ?? error.message}`, error.data);
@@ -687,7 +697,7 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
       if (unwantedPage(clickPart, r.mime ?? clickTransfer.mime, name)) refusePage(clickPart, name);
       if ((r.bytes ?? clickTransfer.bytes) === 0 || clickTransfer.bytes === 0) {
         try { unlinkSync(clickPart); } catch {}
-        throw new ToolError('DOWNLOAD_FAILED', `The page's file (${name}) arrived empty, so nothing was saved.`, { reason: 'empty_capture' });
+        throw new ToolError('DOWNLOAD_FAILED', `The page's file (${name}) arrived empty, so nothing was saved.`, { reason: 'empty_capture', filename: name });
       }
       const target = uniquePath(folder, name);
       moveFile(clickPart, target);
@@ -792,7 +802,7 @@ const handlers2 = {
     // The extension's worker and its page scripts must be one build: after an update in place they can differ
     const extBuild = ext?.hello?.build;
     if (ext && ext.hello.contentBuild && extBuild && ext.hello.contentBuild !== extBuild) {
-      missing.push(`The extension's background (${extBuild}) and page scripts (${ext.hello.contentBuild}) are different builds. Reload the extension in chrome://extensions.`);
+      missing.push('The extension\'s background and its page scripts are different builds. Reload the extension in chrome://extensions.');
     }
     const helperState = helper.state();
     if (!helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
@@ -851,9 +861,6 @@ const isPrompt = p => Array.isArray(p.buttons) && p.buttons.length > 0
 // download or showed nothing, the helper lists prompts once, and those that appeared in this window since the action
 // started are reported with their whole text and buttons
 async function promptsRaised(action, win) {
-  const e = action.effect ?? {};
-  const quiet = !e.navigated && !e.changed && !e.newText && !e.download && !e.dialogs?.length;
-  if (!e.chromeDownloads?.length && !quiet) return [];
   if (!helper.state().running) return [];
   const answer = await helper.request('prompts.list', {}, 3000);
   if (!answer.ok) return [];
@@ -958,7 +965,7 @@ async function realClick(session, a) {
     else if (after && before && after.title !== before.title) effect.title = after.title;
     return { effect, ...(done.restoredFocus ? { focusRestored: true } : {}) };
   });
-  return { tab: tabRef(id), real: true, ...r, ...news };
+  return { tab: tabRef(id), ref: a.ref, real: true, ...r, ...news };
 }
 
 async function tabInfo(id) {

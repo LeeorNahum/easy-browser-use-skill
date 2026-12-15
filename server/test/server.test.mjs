@@ -428,6 +428,7 @@ test('a click that raises a Chrome bubble in its window names it, with its whole
   assert.ok(!r.isError, text(r));
   assert.equal(r.structuredContent.prompts?.length, 1, JSON.stringify(r.structuredContent));
   assert.match(r.structuredContent.prompts[0].text, /Download multiple files/);
+  assert.match(text(r), /Download multiple files/, 'the agent reads the prompt in the text too');
   client.kill(); extension.stop();
 });
 
