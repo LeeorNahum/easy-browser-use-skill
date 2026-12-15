@@ -747,7 +747,7 @@ const handlers2 = {
     await extRequest('tabs.activate', { id, focusWindow: true });
     const place = await extRequest('login.prepare', { id, ref: a.ref });
     const r = await helperCall('saved_login.pick', {
-      window: { ...place.window, activeTabTitle: place.title },
+      window: helperWindow({ ...place.window, activeTabTitle: place.title }),
       field: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
       ...(a.account ? { account: a.account } : {}),
     }, 30000);
@@ -918,7 +918,8 @@ async function realClick(session, a) {
     if (place.tabActive === false) throw new ToolError('NOT_VISIBLE', `${tabRef(id)} could not be brought to the front of its window, so the mouse was not used.`);
     let done;
     const request = {
-      window: { ...place.window, activeTabTitle: place.title },
+      // Only bounds and title: the helper reads an `id` as its own window handle, and Chrome's ids are not those
+      window: helperWindow({ ...place.window, activeTabTitle: place.title }),
       target: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
     };
     log('real click asks the helper', request);
