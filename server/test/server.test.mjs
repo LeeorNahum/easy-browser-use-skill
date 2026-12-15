@@ -451,3 +451,21 @@ test('a Chrome prompt evented during a click is named in its result, once, and n
   assert.ok(!existsSync(helperLog) || !readFileSync(helperLog, 'utf8').includes('file_dialog.save'));
   client.kill(); extension.stop();
 });
+
+test('a prompt raised during a quick second click goes to the click still running', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  for (let i = 0; i < 25; i++) { const st = await client.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
+  const first = await client.call('click', { tab: 't102', ref: 'e3' }); // finished, still inside its 3 s window
+  assert.ok(!first.isError);
+  extension.handlers['page.act'] = async (p, reply) => {
+    writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 77, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800], kind: 'prompt' }));
+    await sleep(500);
+    reply({ effect: { did: 'clicked' } });
+  };
+  const second = await client.call('click', { tab: 't102', ref: 'e3' });
+  assert.equal((second.structuredContent.dialogs ?? []).filter(d => d.kind === 'prompt').length, 1, JSON.stringify(second.structuredContent));
+  client.kill(); extension.stop();
+});

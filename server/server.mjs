@@ -290,6 +290,7 @@ async function chromeWindowOf(dialog) {
 // Actions that can raise a dialog run one at a time per Chrome window, so a dialog in a window has at most one
 // action it can belong to, even with five agents sharing the agents' window
 const windowLocks = new Map();
+const unclaimedPrompts = new Map(); // Chrome window id -> prompts no single action could claim
 async function withWindowLock(windowId, run) {
   const before = windowLocks.get(windowId) ?? Promise.resolve();
   let release;
@@ -321,9 +322,21 @@ async function onHelperEvent({ event, data }) {
   dialog.windowId = windowId;
   const waiters = [...dialogWaiters].filter(w => w.kind === dialog.kind && w.windowId === windowId);
   const live = [...expecting].filter(e => e.windowId === windowId && e.until > Date.now() && e.started <= dialog.at);
-  if (waiters.length + live.length !== 1) return; // nobody, or more than one could own it: left alone
+  // Actions in one window run one at a time, so the one still running is the likeliest owner. One that finished a
+  // moment ago only owns the dialog when nothing else could.
+  const running = live.filter(e => !e.settled);
+  const owners = running.length ? running : live;
+  if (waiters.length + owners.length !== 1) {
+    // A prompt nobody can be sure of is named in the next result from this window, so a quick second click still
+    // hears about it. A file dialog is never answered on a guess.
+    if (dialog.kind === 'prompt' && !waiters.length) {
+      if (!unclaimedPrompts.has(windowId)) unclaimedPrompts.set(windowId, []);
+      unclaimedPrompts.get(windowId).push(dialog);
+    }
+    return;
+  }
   if (waiters.length) { dialog.handled = { claimed: true }; waiters[0].resolve(dialog); return; }
-  const action = live[0];
+  const action = owners[0];
   dialog.action = action;
   action.dialogs.push(dialog);
   // A Save As is answered only once the action itself shows it started a download. Until then it waits.
@@ -892,6 +905,10 @@ async function expectDialogs(session, id, run) {
     action.until = Date.now() + 3000;
     if (action.effect?.chromeDownloads?.length || action.effect?.filePicker) await sleep(1500);
     for (const dialog of action.dialogs) if (dialog.kind === 'save') maybeAutoSave(dialog);
+    // Prompts in this window that no single earlier action could claim, and still open, are named here
+    const left = (unclaimedPrompts.get(action.windowId) ?? []).filter(d => dialogs.includes(d) && !action.dialogs.includes(d));
+    unclaimedPrompts.delete(action.windowId);
+    action.dialogs.push(...left);
     const news = await dialogNews(action);
     // Prompts the helper already reported as events for this action are not listed twice
     const known = new Set(action.dialogs.map(d => `${d.title}|${promptText(d)}`));
