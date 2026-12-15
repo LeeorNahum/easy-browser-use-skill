@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.6';
+const BUILD = '3.0.0-2026-12-15.7';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -75,8 +75,9 @@ function connect() {
 
 // One id per run of Chrome, since tab and window ids start over when Chrome restarts.
 // Session storage keeps it while the worker sleeps and wakes. When session storage is
-// empty, either Chrome just started (a new id) or the extension was reloaded or updated
-// in a running Chrome (the same id, kept in local storage).
+// empty, the extension was either reloaded or updated in a running Chrome, or Chrome
+// itself just started. Tab ids tell the two apart: Chrome hands out new ones each run,
+// so a tab recorded earlier that is still open means the same run.
 let startupKind = null;
 let sessionPromise = null;
 function browserSession() {
@@ -84,17 +85,28 @@ function browserSession() {
   sessionPromise = (async () => {
     const cur = await chrome.storage.session.get('browserSession').catch(() => ({}));
     if (cur.browserSession) return cur.browserSession;
-    // Let onStartup or onInstalled say why the worker started.
-    for (let i = 0; i < 10 && !startupKind; i++) await sleep(50);
+    const saved = await chrome.storage.local.get(['browserSession', 'sessionTabs']).catch(() => ({}));
     let id = null;
-    if (startupKind === 'update') id = (await chrome.storage.local.get('browserSession').catch(() => ({}))).browserSession || null;
+    if (saved.browserSession && Array.isArray(saved.sessionTabs) && saved.sessionTabs.length) {
+      const live = await chrome.tabs.query({}).catch(() => []);
+      const now = new Set(live.map(t => `${t.id}:${t.windowId}`));
+      if (saved.sessionTabs.some(k => now.has(k))) id = saved.browserSession;
+    }
     if (!id) id = `b${crypto.getRandomValues(new Uint32Array(2)).join('')}`;
     await chrome.storage.session.set({ browserSession: id }).catch(() => {});
     await chrome.storage.local.set({ browserSession: id }).catch(() => {});
+    rememberSessionTabs();
     return id;
   })();
   return sessionPromise;
 }
+async function rememberSessionTabs() {
+  const live = await chrome.tabs.query({}).catch(() => []);
+  const keys = live.slice(-20).map(t => `${t.id}:${t.windowId}`);
+  await chrome.storage.local.set({ sessionTabs: keys }).catch(() => {});
+}
+chrome.tabs.onCreated.addListener(() => { rememberSessionTabs(); });
+chrome.tabs.onRemoved.addListener(() => { rememberSessionTabs(); });
 
 function scheduleReconnect(reason) {
   clearTimeout(reconnectTimer);
