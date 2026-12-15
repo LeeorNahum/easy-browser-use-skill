@@ -1,0 +1,793 @@
+#!/usr/bin/env node
+// The one easy-browser-use server per Windows user. Adapters (one per agent session) and the native host (one per
+// Chrome profile connection) reach it over a named pipe. It owns sessions and which agent opened which tab, talks to
+// the extension and to the desktop helper, launches Chrome when it is closed, and saves and confirms files.
+// Listening on the pipe is the singleton lock: a second server that cannot listen exits at once.
+import { randomBytes } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { isAbsolute, join } from 'node:path';
+import { VERSION, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
+import { chromePids, launchChrome } from './chrome.mjs';
+import { FileError, confirmFile, downloadsDir, moveFile, resolveFolder, safeName, uniquePath } from './files.mjs';
+import { HelperClient } from './helper-client.mjs';
+import * as messages from './messages.mjs';
+import { schemaOf, toolNames } from './tools.mjs';
+
+const log = logTo('server.log');
+const logHelper = logTo('helper.log');
+const token = newToken();
+const startedAt = new Date().toISOString();
+
+// Timings, in milliseconds. EBU_FAST shortens the waits for tests.
+const fast = Boolean(process.env.EBU_FAST);
+const GRACE_MS = Number(process.env.EBU_GRACE_MS ?? 5 * 60000);
+const IDLE_EXIT_MS = Number(process.env.EBU_IDLE_EXIT_MS ?? 10 * 60000);
+const EXT_WAIT_RUNNING_MS = fast ? 1500 : 10000;
+const EXT_WAIT_LAUNCHED_MS = fast ? 3000 : 20000;
+const OP_MS = 30000;
+const CHUNK_BYTES = 384 * 1024; // 512 KB once base64, under Chrome's 1 MB limit for host to extension messages
+
+class ToolError extends Error {
+  constructor(code, detail, data) { super(detail ?? code); this.code = code; this.detail = detail; this.data = data; }
+}
+
+// ---------- state that survives a restart ----------
+
+const stateFile = join(stateDir, 'state.json');
+const saved = readJson(stateFile) ?? {};
+let browserSession = saved.browserSession;
+// tab id -> { session, opened, kept }
+const owners = new Map(Object.entries(saved.owners ?? {}).map(([tab, o]) => [Number(tab), o]));
+// session id -> { connected, lastSeen, harness }
+const sessions = new Map(Object.entries(saved.sessions ?? {}).map(([id, s]) => [id, { ...s, connected: false, lastSeen: Date.now() }]));
+// Written at once, not batched, so a server killed right after a call keeps what that call changed
+function saveState() {
+  try {
+    writeJsonAtomic(stateFile, {
+      browserSession,
+      owners: Object.fromEntries(owners),
+      sessions: Object.fromEntries([...sessions].map(([id, s]) => [id, { harness: s.harness, lastSeen: s.lastSeen }])),
+    });
+  } catch (error) { log('could not save state', error.message); }
+}
+
+// ---------- the extension, through the native host ----------
+
+let ext; // { socket, hello, since }
+const extPending = new Map();
+let extWaiters = [];
+let nextExtId = 1;
+const incoming = new Map(); // transfer id -> { file, fd, seq, bytes }
+const watchesBySession = new Map(); // session -> Set(watch)
+
+function extConnected(socket, hello) {
+  if (ext && ext.socket !== socket) ext.socket.destroy();
+  ext = { socket, hello, since: Date.now() };
+  log('extension connected', hello);
+  if (hello.browserSession && hello.browserSession !== browserSession) {
+    // Chrome restarted, so every tab id it hands out is new and the old ownership means nothing
+    if (browserSession) log('Chrome restarted, so tab ownership was reset');
+    owners.clear();
+    browserSession = hello.browserSession;
+    saveState();
+  }
+  for (const resolve of extWaiters) resolve(true);
+  extWaiters = [];
+}
+
+function extDisconnected(socket) {
+  if (!ext || ext.socket !== socket) return;
+  ext = undefined;
+  log('extension disconnected');
+  for (const [id, call] of extPending) {
+    extPending.delete(id);
+    call({ ok: false, error: { code: 'EXTENSION_NOT_CONNECTED', message: 'The extension disconnected during the call.' } });
+  }
+  for (const transfer of incoming.values()) try { closeSync(transfer.fd); } catch {}
+  incoming.clear();
+}
+
+function waitForExtension(ms) {
+  if (ext) return Promise.resolve(true);
+  return new Promise(resolve => {
+    const done = value => { clearTimeout(timer); extWaiters = extWaiters.filter(w => w !== done); resolve(value); };
+    const timer = setTimeout(() => done(false), ms);
+    extWaiters.push(done);
+  });
+}
+
+let ensuring;
+async function ensureExtension() {
+  if (ext) return;
+  ensuring ??= (async () => {
+    const running = (await chromePids()).length > 0;
+    if (running) {
+      if (await waitForExtension(EXT_WAIT_RUNNING_MS)) return;
+      throw new ToolError('EXTENSION_NOT_CONNECTED', await extensionDiagnosis());
+    }
+    const launched = await launchChrome(log);
+    if (!launched.ok) throw new ToolError('CHROME_NOT_RUNNING', launched.reason);
+    if (await waitForExtension(EXT_WAIT_LAUNCHED_MS)) return;
+    const after = (await chromePids()).length > 0;
+    if (!after) throw new ToolError('CHROME_NOT_RUNNING', `Chrome was launched from ${launched.exe} but is not running.`);
+    throw new ToolError('EXTENSION_NOT_CONNECTED', await extensionDiagnosis());
+  })().finally(() => { ensuring = undefined; });
+  return ensuring;
+}
+
+async function extensionDiagnosis() {
+  const manifest = join(stateDir, 'native-host.json');
+  if (!existsSync(manifest)) return 'Chrome is running but the native host is not set up on this computer. Run: node "<skill folder>\\server\\setup.mjs".';
+  return 'Chrome is running but the Easy Browser Use extension has not connected. It may be missing, turned off, or blocked in this Chrome profile.';
+}
+
+async function extRequest(op, params = {}, timeoutMs = OP_MS) {
+  await ensureExtension();
+  const id = `r${nextExtId++}`;
+  const answer = await new Promise(resolve => {
+    const timer = setTimeout(() => {
+      extPending.delete(id);
+      resolve({ ok: false, error: { code: 'TIMEOUT', message: `Chrome did not finish ${op} within ${Math.round(timeoutMs / 1000)} s.` } });
+    }, timeoutMs);
+    extPending.set(id, answer => { clearTimeout(timer); resolve(answer); });
+    if (!ext || !sendLine(ext.socket, { type: 'request', id, op, params })) {
+      clearTimeout(timer);
+      extPending.delete(id);
+      resolve({ ok: false, error: { code: 'EXTENSION_NOT_CONNECTED', message: 'The extension is not connected.' } });
+    }
+  });
+  if (!answer.ok) throw new ToolError(answer.error?.code ?? 'INTERNAL', answer.error?.message, answer.error?.data);
+  return answer.result ?? {};
+}
+
+function handleExtensionMessage(socket, message) {
+  if (message.type === 'hello') { extConnected(socket, message); return; }
+  if (message.type === 'response') {
+    const call = extPending.get(message.id);
+    if (call) { extPending.delete(message.id); call(message); }
+    return;
+  }
+  if (message.type === 'event') { onExtensionEvent(message); return; }
+  if (message.type === 'request') {
+    let answer;
+    try { answer = { ok: true, result: onExtensionRequest(message.op, message.params ?? {}) }; } catch (error) {
+      answer = { ok: false, error: { code: error.code ?? 'INTERNAL', message: error.message } };
+    }
+    sendLine(socket, { type: 'response', id: message.id, ...answer });
+  }
+}
+
+function onExtensionRequest(op, params) {
+  if (op !== 'file.chunk') throw Object.assign(new Error(`unknown op ${op}`), { code: 'UNSUPPORTED' });
+  let transfer = incoming.get(params.transfer);
+  // A file the page built during an ordinary click, which the extension caught: it goes to Downloads, the way
+  // Chrome would have saved it, and the click result says where
+  if (!transfer && params.seq === 0 && downloadsFolder) {
+    transfer = openIncoming(join(downloadsFolder, `.ebu-${randomBytes(4).toString('hex')}.part`), params.transfer);
+    transfer.auto = true;
+  }
+  if (!transfer) throw Object.assign(new Error(`unknown transfer ${params.transfer}`), { code: 'INVALID_ARGUMENT' });
+  if (params.seq !== transfer.seq) throw Object.assign(new Error(`chunk ${params.seq} came where ${transfer.seq} was expected`), { code: 'INVALID_ARGUMENT' });
+  const bytes = Buffer.from(params.data ?? '', 'base64');
+  writeSync(transfer.fd, bytes);
+  transfer.seq++;
+  transfer.bytes += bytes.length;
+  if (params.name) transfer.name = params.name;
+  if (params.mime) transfer.mime = params.mime;
+  if (params.last) {
+    closeSync(transfer.fd);
+    transfer.closed = true;
+    if (transfer.auto) {
+      incoming.delete(transfer.id);
+      try {
+        const saved = moveFile(transfer.file, uniquePath(downloadsFolder, safeName(transfer.name, 'download')));
+        autoSaved.set(transfer.id, { saved, bytes: transfer.bytes, at: Date.now() });
+        log('saved a file the page built during a click', saved);
+      } catch (error) { log('could not save a captured download', error.message); }
+    }
+  }
+  return {};
+}
+
+let downloadsFolder;
+downloadsDir().then(folder => { downloadsFolder = folder; });
+const autoSaved = new Map(); // transfer -> { saved, bytes, at }
+setInterval(() => { for (const [k, v] of autoSaved) if (Date.now() - v.at > 600000) autoSaved.delete(k); }, 60000).unref();
+
+function openIncoming(file, id = `x${randomBytes(4).toString('hex')}`) {
+  const fd = openSync(file, 'w');
+  const transfer = { id, file, fd, seq: 0, bytes: 0, closed: false };
+  incoming.set(id, transfer);
+  return transfer;
+}
+
+function closeIncoming(transfer, keep) {
+  incoming.delete(transfer.id);
+  if (!transfer.closed) { try { closeSync(transfer.fd); } catch {} transfer.closed = true; }
+  if (!keep) { try { unlinkSync(transfer.file); } catch {} }
+}
+
+async function sendFileToExtension(path) {
+  const data = readFileSync(path);
+  const transfer = `u${randomBytes(4).toString('hex')}`;
+  for (let seq = 0, offset = 0; offset < data.length || seq === 0; seq++, offset += CHUNK_BYTES) {
+    const slice = data.subarray(offset, offset + CHUNK_BYTES);
+    await extRequest('file.chunk', { transfer, seq, data: slice.toString('base64'), last: offset + CHUNK_BYTES >= data.length });
+  }
+  return { transfer, bytes: data.length };
+}
+
+function onExtensionEvent({ event, data }) {
+  if (event === 'tab.removed' && owners.delete(Number(data?.tab ?? data?.id))) saveState();
+}
+
+// ---------- the desktop helper ----------
+
+const dialogs = []; // dialogs the helper saw: { kind, title, ownerTitle, at, handled, action }
+const dialogWaiters = new Set();
+// Agent actions that may raise a dialog in the next few seconds: { session, tabId, title, until, dialogs }
+const expecting = new Set();
+const helper = new HelperClient({ log, logHelper, onEvent: onHelperEvent });
+
+// Whether a Chrome window the helper describes ({ id, title, rect: [left, top, width, height] in pixels }) is the
+// window the extension describes ({ left, top, width, height } in DIPs, and its active tab's title). Bounds are
+// compared at the display scales Windows offers, as the helper does.
+const SCALES = [1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3];
+function sameWindow(helperWindow, win) {
+  if (!helperWindow || !win) return false;
+  const titled = win.activeTabTitle !== undefined && typeof helperWindow.title === 'string'
+    && helperWindow.title.startsWith(`${win.activeTabTitle} - `);
+  const [l, t, w, h] = helperWindow.rect ?? [];
+  const placed = [l, t, w, h].every(Number.isFinite) && SCALES.some(sc =>
+    Math.abs(l - win.left * sc) <= 12 && Math.abs(t - win.top * sc) <= 12 && Math.abs(w - win.width * sc) <= 12 && Math.abs(h - win.height * sc) <= 12);
+  return titled && placed;
+}
+
+// The action a dialog belongs to: the one action in flight in the Chrome window that owns the dialog. A dialog
+// whose window is unknown, or that matches no action or several, belongs to nobody and is left for the user.
+function actionFor(dialog) {
+  if (!dialog.window) return undefined;
+  const live = [...expecting].filter(e => e.until > Date.now() && sameWindow(dialog.window, e.win));
+  return live.length === 1 ? live[0] : undefined;
+}
+
+function onHelperEvent({ event, data }) {
+  if (event !== 'dialog.appeared') return;
+  const dialog = { ...data, at: Date.now() };
+  log('dialog appeared', dialog);
+  if (dialog.answering) return; // a request of ours is already answering it
+  for (const waiter of dialogWaiters) if (waiter.kind === dialog.kind && waiter.matches(dialog)) { waiter.resolve(dialog); return; }
+  dialogs.push(dialog);
+  if (dialogs.length > 20) dialogs.shift();
+  const action = actionFor(dialog);
+  if (!action) return; // the user's own Save As or Open, or one nobody can place: left alone
+  dialog.action = action;
+  action.dialogs.push(dialog);
+  // A Save As an agent's click raised is answered into Downloads at once, so it never sits unseen
+  if (dialog.kind === 'save') autoSave(dialog);
+}
+
+async function autoSave(dialog) {
+  dialog.handled = { pending: true };
+  const folder = await downloadsDir();
+  const answer = await helper.request('file_dialog.save', { folder, existing: true, window: dialog.window.id, timeoutMs: 10000 }, 10000);
+  dialog.handled = answer.ok ? { saved: answer.result?.saved } : { error: answer.error };
+  log('answered a Save As an agent action raised', dialog.handled);
+}
+
+// Waits for a dialog of this kind in this Chrome window. Returns { promise, cancel }, and the caller cancels when
+// another route wins, so a stale waiter never takes the next dialog.
+function waitForDialog(kind, ms, win) {
+  const matches = d => sameWindow(d.window, win);
+  const recent = dialogs.find(d => d.kind === kind && !d.handled && !d.action && matches(d) && Date.now() - d.at < 5000);
+  if (recent) { recent.handled = { claimed: true }; return { promise: Promise.resolve(recent), cancel() {} }; }
+  let waiter;
+  const promise = new Promise(resolve => {
+    waiter = { kind, matches, resolve: value => { clearTimeout(timer); dialogWaiters.delete(waiter); resolve(value); } };
+    const timer = setTimeout(() => waiter.resolve(undefined), ms);
+    dialogWaiters.add(waiter);
+  });
+  return { promise, cancel: () => waiter.resolve(undefined) };
+}
+
+// The Chrome window a tab is in, as the helper can find it: its bounds and the title of its active tab
+async function windowOf(id) {
+  try {
+    const { windows = [] } = await extRequest('tabs.list', {}, 5000);
+    for (const w of windows) {
+      if (!(w.tabs ?? []).some(t => t.id === id)) continue;
+      const active = (w.tabs ?? []).find(t => t.active);
+      return { left: w.left, top: w.top, width: w.width, height: w.height, activeTabTitle: active?.title ?? '' };
+    }
+  } catch {}
+  return undefined;
+}
+
+async function helperCall(op, params, timeoutMs = 20000) {
+  const answer = await helper.request(op, params, timeoutMs);
+  if (!answer.ok) {
+    const { code = 'HELPER_UNAVAILABLE', message, data, shown } = answer.error ?? {};
+    throw new ToolError(code, message, data ?? (shown ? { shown } : undefined));
+  }
+  return answer.result ?? {};
+}
+
+// ---------- sessions and tabs ----------
+
+function parseTab(tab) {
+  const match = /^t?(\d+)$/.exec(String(tab ?? '').trim());
+  if (!match) throw new ToolError('INVALID_ARGUMENT', `tab must look like t812, not ${tab}.`);
+  return Number(match[1]);
+}
+const tabRef = id => `t${id}`;
+
+// Acting on a tab another agent opened and then left takes it over, so an agent whose harness restarted keeps its tabs
+function touch(session, tabId) {
+  const owner = owners.get(tabId);
+  if (owner && owner.session !== session && !sessions.get(owner.session)?.connected) {
+    owner.session = session;
+    saveState();
+  }
+}
+
+function ownership(session, tabId) {
+  const owner = owners.get(tabId);
+  if (!owner) return 'user';
+  if (owner.kept) return 'user';
+  if (owner.session === session) return 'yours';
+  return sessions.get(owner.session)?.connected ? 'agent' : 'left';
+}
+
+async function closeTabsOf(session) {
+  const tabs = [...owners].filter(([, o]) => o.session === session && !o.kept).map(([id]) => id);
+  for (const id of tabs) {
+    try { await extRequest('tabs.close', { id }, 10000); } catch (error) { if (error.code !== 'TAB_NOT_FOUND') log('could not close a left tab', id, error.message); }
+    owners.delete(id);
+  }
+  for (const watch of watchesBySession.get(session) ?? []) extRequest('watch.stop', { watch }, 5000).catch(() => {});
+  watchesBySession.delete(session);
+  sessions.delete(session);
+  saveState();
+  if (tabs.length) log('closed the tabs of an ended session', session, tabs);
+}
+
+setInterval(() => {
+  for (const [id, s] of sessions) {
+    if (!s.connected && Date.now() - s.lastSeen > GRACE_MS) {
+      if (!ext && [...owners.values()].some(o => o.session === id)) continue; // wait until the tabs can be closed
+      closeTabsOf(id).catch(error => log('cleanup failed', error.message));
+    }
+  }
+}, fast ? 200 : 30000).unref();
+
+// ---------- tools ----------
+
+const handlers = {
+  async list_tabs(session) {
+    const { windows = [] } = await extRequest('tabs.list');
+    const data = {
+      windows: windows.map(w => ({
+        window: `w${w.id}`, focused: Boolean(w.focused), state: w.state,
+        tabs: (w.tabs ?? []).map(t => ({
+          tab: tabRef(t.id), position: t.index + 1, active: Boolean(t.active), title: t.title ?? '', url: t.url ?? '',
+          owner: ownership(session, t.id), ...(t.pinned ? { pinned: true } : {}),
+        })),
+      })),
+    };
+    return data;
+  },
+
+  async open_tab(session, a) {
+    const r = await extRequest('tabs.open', { url: a.url, newWindow: Boolean(a.new_window), active: Boolean(a.focus) });
+    owners.set(r.id, { session, opened: Date.now() });
+    saveState();
+    if (a.focus) await extRequest('tabs.activate', { id: r.id, focusWindow: true }).catch(() => {});
+    return { tab: tabRef(r.id), window: `w${r.windowId}`, position: (r.index ?? 0) + 1, url: r.url ?? a.url, title: r.title ?? '' };
+  },
+
+  async close_tab(session, a) {
+    const id = parseTab(a.tab);
+    const who = ownership(session, id);
+    if (who === 'agent') throw new ToolError('TAB_NOT_OWNED', `${a.tab} belongs to another agent that is still running.`);
+    if (who === 'user' && !a.user_tab) throw new ToolError('TAB_NOT_OWNED', `${a.tab} is the user's tab.`);
+    await extRequest('tabs.close', { id });
+    owners.delete(id);
+    saveState();
+    return { closed: tabRef(id) };
+  },
+
+  async keep_tab(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    const owner = owners.get(id);
+    if (!owner) return { tab: tabRef(id), kept: true, already: 'user' };
+    if (owner.session !== session) throw new ToolError('TAB_NOT_OWNED', `${a.tab} belongs to another agent that is still running.`);
+    owner.kept = true;
+    saveState();
+    return { tab: tabRef(id), kept: true };
+  },
+
+  async focus_tab(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    await extRequest('tabs.activate', { id, focusWindow: true });
+    return { tab: tabRef(id), focused: true };
+  },
+
+  async navigate(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    if (!a.url && !a.action) throw new ToolError('INVALID_ARGUMENT', 'Give a url, or an action of back, forward or reload.');
+    const r = await extRequest('tabs.navigate', { id, url: a.url, action: a.action, wait: 'load' }, 45000);
+    return { tab: tabRef(id), url: r.url, title: r.title, status: r.status };
+  },
+
+  async read_page(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    const r = await extRequest('page.read', { id, mode: a.mode ?? 'snapshot', scope: a.scope, maxChars: a.max_chars });
+    return { tab: tabRef(id), ...r };
+  },
+
+  async find(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    return { tab: tabRef(id), ...(await extRequest('page.find', { id, query: a.query })) };
+  },
+
+  async click(session, a) { return act(session, a, { action: 'click', ref: a.ref }); },
+  async press_key(session, a) { return act(session, a, { action: 'press', ref: a.ref, key: a.key }); },
+  async scroll(session, a) { return act(session, a, { action: 'scroll', ref: a.ref, direction: a.direction ?? 'down' }); },
+
+  async fill(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    const results = [];
+    const { news } = await expectDialogs(session, id, async () => {
+      for (const field of a.fields ?? []) {
+        const action = typeof field.value === 'boolean' ? 'check' : 'fill';
+        const r = await actOnce(id, { action, ref: field.ref, value: field.value });
+        results.push({ ref: field.ref, ...r });
+      }
+    });
+    return { tab: tabRef(id), fields: results, ...news };
+  },
+
+  async screenshot(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    const path = a.path ? a.path : join(stateDir, 'screenshots', `${tabRef(id)}-${Date.now()}.png`);
+    if (!isAbsolute(path)) throw new ToolError('INVALID_ARGUMENT', `path must be a full path, not ${a.path}.`);
+    mkdirSync(join(path, '..'), { recursive: true });
+    const transfer = openIncoming(path);
+    try {
+      const r = await extRequest('page.screenshot', { id, transfer: transfer.id });
+      closeIncoming(transfer, true);
+      const file = confirmFile(path);
+      return { tab: tabRef(id), path, bytes: file.bytes, ...(r.width ? { width: r.width, height: r.height } : {}), image: file.bytes < 1500000 };
+    } catch (error) { closeIncoming(transfer, false); throw error; }
+  },
+
+  async wait_for(session, a) {
+    const timeoutMs = Math.min(Math.max(Number(a.timeout_s ?? 40), 1), 50) * 1000;
+    let watch = a.watch;
+    let id;
+    if (!watch) {
+      id = parseTab(a.tab);
+      touch(session, id);
+      const until = {
+        text: a.text, textGone: a.text_gone, urlMatches: a.url, titleChanges: a.title_changes,
+        anyChange: a.any_change, ref: a.ref, refGone: a.ref_gone,
+      };
+      if (!Object.values(until).some(v => v !== undefined && v !== false)) throw new ToolError('INVALID_ARGUMENT', 'Say what to wait for: text, text_gone, url, title_changes, any_change, ref or ref_gone.');
+      ({ watch } = await extRequest('watch.start', { id, until }));
+      if (!watchesBySession.has(session)) watchesBySession.set(session, new Set());
+      watchesBySession.get(session).add(watch);
+    }
+    const r = await extRequest('watch.wait', { watch, timeoutMs }, timeoutMs + 5000);
+    if (r.fired) {
+      watchesBySession.get(session)?.delete(watch);
+      extRequest('watch.stop', { watch }, 5000).catch(() => {});
+      return { fired: true, what: r.what, url: r.url, title: r.title, ...(r.tab ? { tab: tabRef(r.tab) } : id ? { tab: tabRef(id) } : {}) };
+    }
+    return { fired: false, watch, waited_s: timeoutMs / 1000 };
+  },
+
+  async download(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    const folder = await resolveFolder(a.folder);
+    const filename = a.filename ? safeName(a.filename) : undefined;
+    if (!a.ref && !a.url) {
+      // Answer a Save As that is already open, or one that appears shortly
+      const win = await windowOf(id);
+      const r = await helperCall('file_dialog.save', { folder, ...(filename ? { path: join(folder, filename) } : {}), existing: true, ...(win ? { window: win } : {}), timeoutMs: 15000 }, 17000);
+      return { ...confirmFile(r.saved), how: 'save_as' };
+    }
+    // First route: fetch inside the signed-in page, so cookies and sign-in come along
+    const part = join(folder, `.ebu-${randomBytes(4).toString('hex')}.part`);
+    const transfer = openIncoming(part);
+    let fetchError;
+    try {
+      const r = await extRequest('download.fetch', { id, ref: a.ref, url: a.url, transfer: transfer.id }, 110000);
+      closeIncoming(transfer, true);
+      const name = filename ?? safeName(r.name ?? transfer.name, 'download');
+      const target = uniquePath(folder, name);
+      moveFile(part, target);
+      return { ...confirmFile(target, r.bytes ?? transfer.bytes), how: 'page_fetch' };
+    } catch (error) {
+      closeIncoming(transfer, false);
+      if (!a.ref || !['FETCH_FAILED', 'UNSUPPORTED', 'NOT_A_LINK'].includes(error.code)) throw error;
+      fetchError = error;
+    }
+    // Second route, for files a page makes in script: click and catch Chrome's own download
+    const dialog = waitForDialog('save', 60000, await windowOf(id));
+    const clickPart = join(folder, `.ebu-${randomBytes(4).toString('hex')}.part`);
+    const clickTransfer = openIncoming(clickPart);
+    const clicked = extRequest('download.click', { id, ref: a.ref, transfer: clickTransfer.id }, 60000).then(r => ({ r }), error => ({ error }));
+    const first = await Promise.race([clicked, dialog.promise.then(d => ({ dialog: d }))]);
+    if (!first.dialog && !first.r?.saveAsShown) dialog.cancel();
+    const keepPart = Boolean(first.r?.transfer && first.r.how === 'page');
+    closeIncoming(clickTransfer, keepPart);
+    if (keepPart) {
+      // The page built the file and the extension caught its bytes
+      const target = uniquePath(folder, filename ?? safeName(first.r.name ?? clickTransfer.name, 'download'));
+      moveFile(clickPart, target);
+      return { ...confirmFile(target, first.r.bytes ?? clickTransfer.bytes), how: 'click_capture' };
+    }
+    if (first.dialog) {
+      const target = filename ? join(folder, filename) : undefined;
+      const r = await helperCall('file_dialog.save', { folder, ...(target ? { path: target } : {}), existing: true, window: first.dialog.window.id, timeoutMs: 10000 }, 12000);
+      return { ...confirmFile(r.saved), how: 'click_save_as' };
+    }
+    if (first.error) throw new ToolError('DOWNLOAD_FAILED', `Fetching in the page failed (${fetchError.message}) and so did the click: ${first.error.message}`);
+    const { r } = first;
+    if (r.saveAsShown) {
+      const d = await dialog.promise;
+      if (!d) throw new ToolError('DIALOG_UNANSWERED', 'Chrome asked where to save, but no Save As window was found.');
+      const target = filename ? join(folder, filename) : undefined;
+      const answer = await helperCall('file_dialog.save', { folder, ...(target ? { path: target } : {}), existing: true, window: d.window.id, timeoutMs: 10000 }, 12000);
+      return { ...confirmFile(answer.saved), how: 'click_save_as' };
+    }
+    if (!r.filename) throw new ToolError('DOWNLOAD_FAILED', 'Chrome reported no file for the download.');
+    const target = uniquePath(folder, filename ?? safeName(r.filename));
+    moveFile(r.filename, target);
+    return { ...confirmFile(target, r.bytes), how: 'click_download' };
+  },
+
+  async upload(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    for (const path of a.paths) {
+      if (!isAbsolute(path) || !existsSync(path) || !statSync(path).isFile()) throw new ToolError('UPLOAD_FAILED', `${path} is not a file on this computer.`);
+    }
+    if (!a.ref) {
+      const win = await windowOf(id);
+      const r = await helperCall('file_dialog.open', { paths: a.paths, existing: true, ...(win ? { window: win } : {}), timeoutMs: 15000 }, 17000);
+      return { tab: tabRef(id), attached: r.opened ?? a.paths.length, how: 'open_dialog' };
+    }
+    const files = [];
+    for (const path of a.paths) {
+      const { transfer, bytes } = await sendFileToExtension(path);
+      files.push({ transfer, name: path.split(/[\\/]/).pop(), bytes });
+    }
+    try {
+      const r = await extRequest('upload.set', { id, ref: a.ref, files });
+      return { tab: tabRef(id), attached: r.set ?? files.length, how: 'file_input' };
+    } catch (error) {
+      if (error.code !== 'NOT_FILE_INPUT') throw error;
+    }
+    // Not a file field: click it and answer the Open dialog the page raises
+    const dialog = waitForDialog('open', 15000, await windowOf(id));
+    try { await actOnce(id, { action: 'click', ref: a.ref }); } catch (error) { dialog.cancel(); throw error; }
+    const d = await dialog.promise;
+    if (!d) throw new ToolError('UPLOAD_FAILED', 'The control is not a file field and no Open dialog appeared after clicking it.');
+    const r = await helperCall('file_dialog.open', { paths: a.paths, existing: true, window: d.window.id, timeoutMs: 10000 }, 12000);
+    return { tab: tabRef(id), attached: r.opened ?? a.paths.length, how: 'open_dialog' };
+  },
+
+  async sign_in_with_saved_login(session, a) {
+    const id = parseTab(a.tab);
+    touch(session, id);
+    // Chrome shows its saved-login list only in the window in front, under a field that has focus
+    await extRequest('tabs.activate', { id, focusWindow: true });
+    const place = await extRequest('login.prepare', { id, ref: a.ref });
+    const r = await helperCall('saved_login.pick', {
+      window: { ...place.window, activeTabTitle: place.title },
+      field: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
+      ...(a.account ? { account: a.account } : {}),
+    }, 30000);
+    return { tab: tabRef(id), picked: r.picked };
+  },
+
+  async browser_prompts(session, a) {
+    if (a.action === 'press') {
+      if (!a.button) throw new ToolError('INVALID_ARGUMENT', 'Give the button to press.');
+      await helperCall('prompts.press', { title: a.title, button: a.button });
+      return { pressed: a.button, ...(a.title ? { title: a.title } : {}) };
+    }
+    const r = await helperCall('prompts.list', {});
+    return { prompts: r.prompts ?? [] };
+  },
+
+  async status() {
+    const pids = await chromePids();
+    const hostManifest = join(stateDir, 'native-host.json');
+    const missing = [];
+    if (!existsSync(hostManifest)) missing.push('The native host is not set up. Run: node "<skill folder>\\server\\setup.mjs".');
+    if (!pids.length) missing.push('Chrome is closed. The next browser call opens it.');
+    else if (!ext) missing.push('The Easy Browser Use extension is not connected in Chrome.');
+    const helperState = helper.state();
+    if (!helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
+    return {
+      server: { version: VERSION, pid: process.pid, startedAt },
+      chrome: { running: pids.length > 0 },
+      extension: ext ? { connected: true, version: ext.hello.extension, browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
+      helper: helperState,
+      agents: [...sessions.values()].filter(s => s.connected).length,
+      dialogs: dialogs.filter(d => !d.handled).map(d => ({ kind: d.kind, title: d.title, ...(d.window?.title ? { window: d.window.title } : {}) })),
+      ok: missing.length === 0,
+      missing,
+    };
+  },
+};
+
+async function actOnce(id, params) {
+  return extRequest('page.act', { id, ...params });
+}
+
+// What happened to dialogs this action raised, so the agent hears about a Save As or an Open dialog it caused
+async function dialogNews(action) {
+  if (!action.dialogs.length) return {};
+  // Give an automatic Save As answer a moment to finish
+  for (let i = 0; i < 48 && action.dialogs.some(d => d.handled?.pending); i++) await sleep(250);
+  return {
+    dialogs: action.dialogs.map(d => ({
+      kind: d.kind, title: d.title,
+      ...(d.handled?.saved ? { saved: d.handled.saved } : {}),
+      ...(d.handled?.error ? { error: d.handled.error.message } : {}),
+      ...(d.kind === 'open' && !d.handled ? { waiting: true } : {}),
+    })),
+  };
+}
+
+// Runs an action that may raise a Save As or an Open dialog, with the window it may come from on record
+async function expectDialogs(session, id, run) {
+  const action = { session, tabId: id, win: await windowOf(id), until: Date.now() + 60000, dialogs: [] };
+  expecting.add(action);
+  try {
+    const r = await run();
+    // A download or a file picker a click starts shows up a moment after the click returns
+    action.until = Date.now() + 3000;
+    if (r?.effect && /download|picker|dialog/.test(JSON.stringify(r.effect))) await sleep(1500);
+    return { r, news: await dialogNews(action) };
+  } finally {
+    setTimeout(() => expecting.delete(action), Math.max(0, action.until - Date.now())).unref();
+  }
+}
+
+async function act(session, a, params) {
+  const id = parseTab(a.tab);
+  touch(session, id);
+  const { r, news } = await expectDialogs(session, id, () => actOnce(id, params));
+  const caught = r.effect?.download?.transfer && autoSaved.get(r.effect.download.transfer);
+  if (caught) r.effect.download = { ...r.effect.download, saved: caught.saved, bytes: caught.bytes };
+  return { tab: tabRef(id), ...r, ...news };
+}
+
+function resultText(tool, data) {
+  const template = messages.results?.[tool];
+  if (typeof template === 'function') {
+    try { return template(data); } catch (error) { log('result text failed', tool, error.message); }
+  }
+  if (tool === 'read_page' && typeof data.text === 'string') return data.text;
+  return JSON.stringify(data, null, 1);
+}
+
+async function runTool(session, tool, args) {
+  if (!toolNames.includes(tool)) throw new ToolError('INVALID_ARGUMENT', `There is no tool named ${tool}.`);
+  const spec = schemaOf(tool);
+  for (const key of spec.required ?? []) {
+    if (args[key] === undefined || args[key] === null || args[key] === '') throw new ToolError('INVALID_ARGUMENT', `${tool} needs ${key}.`);
+  }
+  const data = await handlers[tool](session, args ?? {});
+  const content = [{ type: 'text', text: resultText(tool, data) }];
+  if (tool === 'screenshot' && data.image) {
+    content.push({ type: 'image', data: readFileSync(data.path).toString('base64'), mimeType: 'image/png' });
+    delete data.image;
+  }
+  return { content, data };
+}
+
+// ---------- the pipe ----------
+
+let adapters = 0;
+let lastActivity = Date.now();
+
+function onClient(socket) {
+  let role;
+  let session;
+  socket.on('error', () => {});
+  const timer = setTimeout(() => { if (!role) socket.destroy(); }, 5000);
+  onJsonLines(socket, async message => {
+    lastActivity = Date.now();
+    if (!role) {
+      if (message.type !== 'hello' || message.token !== token) { socket.destroy(); return; }
+      clearTimeout(timer);
+      role = message.role;
+      if (role === 'adapter') {
+        session = message.session;
+        const known = sessions.get(session);
+        sessions.set(session, { harness: message.client?.harness ?? known?.harness, connected: true, lastSeen: Date.now() });
+        adapters++;
+        saveState();
+        sendLine(socket, { type: 'welcome', server: VERSION, session });
+        log('adapter connected', session, message.client);
+      } else if (role === 'host') {
+        sendLine(socket, { type: 'welcome', server: VERSION });
+        log('native host connected');
+      } else socket.destroy();
+      return;
+    }
+    if (role === 'host') { handleExtensionMessage(socket, message); return; }
+    if (role === 'adapter' && message.type === 'call') {
+      const started = Date.now();
+      let reply;
+      try {
+        const { content, data } = await runTool(session, message.tool, message.args ?? {});
+        reply = { type: 'result', id: message.id, ok: true, content, data };
+      } catch (error) {
+        const code = error.code ?? 'INTERNAL';
+        if (code === 'INTERNAL' || !error.code) log('tool failed', message.tool, error.stack);
+        reply = { type: 'result', id: message.id, ok: false, error: { code, detail: error.detail ?? error.message }, ...(error.data ? { data: error.data } : {}) };
+      }
+      log('call', session, message.tool, reply.ok ? 'ok' : reply.error.code, `${Date.now() - started} ms`);
+      sendLine(socket, reply);
+    }
+  }, line => log('pipe line was not JSON', line.slice(0, 200)));
+  socket.on('close', () => {
+    clearTimeout(timer);
+    lastActivity = Date.now();
+    if (role === 'adapter') {
+      adapters--;
+      const s = sessions.get(session);
+      if (s) { s.connected = false; s.lastSeen = Date.now(); saveState(); }
+      log('adapter disconnected', session);
+    }
+    if (role === 'host') extDisconnected(socket);
+  });
+}
+
+ensureStateDir();
+const server = createServer(onClient);
+server.on('error', error => {
+  if (error.code === 'EADDRINUSE') { log('another server is already listening, so this one exits'); process.exit(0); }
+  log('server error', error.stack);
+  process.exit(1);
+});
+server.listen(pipePath, () => {
+  writeJsonAtomic(serverJson, { pid: process.pid, pipe: pipePath, token, version: VERSION, startedAt });
+  log('listening', pipePath, `pid ${process.pid}`, `version ${VERSION}`);
+  helper.start().catch(error => log('helper did not start', error.message));
+});
+
+// With no agent and no Chrome connected for a while, nothing needs the server, so it leaves
+setInterval(() => {
+  if (adapters === 0 && !ext && Date.now() - lastActivity > IDLE_EXIT_MS) {
+    log('idle, exiting');
+    shutdown();
+  }
+}, fast ? 200 : 60000).unref();
+
+async function shutdown() {
+  await helper.stop();
+  server.close();
+  const current = readJson(serverJson);
+  if (current?.pid === process.pid) { try { unlinkSync(serverJson); } catch {} }
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+process.on('uncaughtException', error => log('uncaught', error.stack));
+process.on('unhandledRejection', error => log('unhandled', error?.stack ?? String(error)));
