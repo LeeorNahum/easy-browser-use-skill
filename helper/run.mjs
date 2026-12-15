@@ -8,7 +8,9 @@ let exe;
 try {
   exe = await ensureHelper();
 } catch (e) {
-  process.stdout.write(JSON.stringify({ type: 'unavailable', code: e.code || 'BUILD_FAILED', message: e.message }) + '\n');
+  const known = ['NO_COMPILER', 'BUILD_FAILED', 'UNSUPPORTED'].includes(e.code);
+  const message = known ? e.message : `The desktop helper could not be built: ${e.message.replace(/^[A-Z]+: /, '')}`;
+  process.stdout.write(JSON.stringify({ type: 'unavailable', code: known ? e.code : 'BUILD_FAILED', message }) + '\n');
   process.exit(3);
 }
 // The helper ends when this launcher or the server that started it ends, or when its input closes
