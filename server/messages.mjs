@@ -17,10 +17,11 @@ export const tools = {
   },
   open_tab: {
     title: 'Open a tab',
-    description: `Open a tab in the user's everyday Chrome. By default, agents' tabs open without taking focus from the user. Start here unless the task concerns an existing tab. ${route} ${cleanup}`,
+    description: `Open a background tab in the user's last active Chrome window. By default it goes at the end of the tab bar without taking focus. Pages in minimized or fully covered windows can load slowly or stop responding. For a screenshot, use focus_tab first if the tab isn't visible. For an existing tab, use list_tabs. ${route} ${cleanup}`,
     args: {
       url: 'Full address to open.',
-      new_window: 'Open a separate Chrome window in the same profile.',
+      where: 'Set to "agents" to use the window shared by agents. Omit for the default.',
+      new_window: 'Create a new Chrome window in the same profile. Omit where when using this option.',
       focus: 'Bring the tab forward for the user.',
     },
   },
