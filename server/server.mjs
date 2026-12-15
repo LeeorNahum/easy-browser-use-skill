@@ -348,7 +348,7 @@ async function onHelperEvent({ event: kind, data }) {
   const windowId = await chromeWindowOf(dialog);
   if (windowId === undefined) return; // no window to tie it to: left for the user, and listed by status
   dialog.windowId = windowId;
-  const waiters = [...dialogWaiters].filter(w => w.kind === dialog.kind && w.windowId === windowId);
+  const waiters = [...dialogWaiters].filter(w => w.kind === dialog.kind && w.windowId === windowId && dialog.at >= w.started);
   const live = [...expecting].filter(e => e.windowId === windowId && e.until > Date.now() && e.started <= dialog.at);
   // Actions in one window run one at a time, so the one still running is the likeliest owner. One that finished a
   // moment ago only owns the dialog when nothing else could.
@@ -399,7 +399,7 @@ async function autoSave(dialog) {
 function waitForDialog(kind, ms, win) {
   let waiter;
   const promise = new Promise(resolve => {
-    waiter = { kind, windowId: win.windowId, resolve: value => { clearTimeout(timer); dialogWaiters.delete(waiter); resolve(value); } };
+    waiter = { kind, windowId: win.windowId, started: Date.now() - 250, resolve: value => { clearTimeout(timer); dialogWaiters.delete(waiter); resolve(value); } };
     const timer = setTimeout(() => waiter.resolve(undefined), ms);
     dialogWaiters.add(waiter);
   });
