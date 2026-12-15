@@ -102,7 +102,7 @@ export const tools = {
   },
   sign_in_with_saved_login: {
     title: 'Use a saved login',
-    description: 'Pick a login from Chrome\'s autofill menu. Never read or type a password. Check the account, submit if still needed and verify sign-in. Use the phone-link skill for text codes.',
+    description: "Pick a login from Chrome's autofill menu. Never read or type a password or open Chrome's password manager. Submit if needed and verify the account on the site. Use the phone-link skill for text codes.",
     args: { tab, ref: 'Field that opens the saved login menu.', account: 'Name or email shown for the intended account.' },
   },
   browser_prompts: {
@@ -142,7 +142,7 @@ export const errors = {
   NOT_FILE_INPUT: issue('That element does not accept files.', 'Use upload with the file input or the button that opens the picker.'),
   UPLOAD_FAILED: issue('The attachment could not be confirmed.', 'Check the file paths and read the form before trying upload again.'),
   DIALOG_UNANSWERED: issue('The file dialog could not be answered.', 'If still open, use download with a folder for Save As or upload with paths for Open. Omit ref and url.'),
-  SAVED_LOGIN_NOT_FOUND: issue('Chrome did not offer that login.', 'Check the account and field or use the site\'s account chooser. If only the user can sign in, use focus_tab and wait_for.'),
+  SAVED_LOGIN_NOT_FOUND: issue('Chrome did not offer that login.', "Match the name or email in the autofill menu or use the site's account chooser. If only the user can sign in, use focus_tab and wait_for."),
   SAVED_LOGIN_AMBIGUOUS: issue('More than one saved login matches.', 'Pass the exact account shown for the intended login.'),
   AMBIGUOUS: issue('Several Chrome windows or dialogs match.', 'List the tabs or prompts again and identify the right one before acting.'),
   BAD_PATH: issue('The file path is invalid.', 'Give a full Windows path and check that each upload file exists.'),
@@ -197,7 +197,7 @@ function action(verb) {
     const lines = [`${tab}: ${summary}.`]
     for (const item of fields ?? [data]) {
       const effect = item.effect ?? item
-      if (effect.did?.mismatch) lines.push(`[${item.ref}] did not keep the requested value. Check the field with read_page.`)
+      if (effect.did?.mismatch) lines.push(`[${item.ref}] did not keep the requested value. Check the form for a validation message.`)
       if (effect.navigated) lines.push(`Now at ${heading(effect.navigated)}`)
       for (const t of effect.openedTabs ?? []) lines.push(`Opened t${t.id} ${line(t.url)}`)
       if (effect.popupBlocked?.length) lines.push('Chrome blocked a popup. Check browser_prompts.')
@@ -272,7 +272,7 @@ export const results = {
   download: saved,
   downloadSaved: saved,
   upload: ({ tab, attached }) => `${tab}: Selected ${attached} ${attached === 1 ? 'file' : 'files'}. Wait for the site to finish uploading before submitting.`,
-  sign_in_with_saved_login: ({ tab, picked }) => `${tab}: Selected ${line(picked) || 'the saved login'}. Check the account, submit if needed and verify sign-in.`,
+  sign_in_with_saved_login: ({ tab, picked }) => `${tab}: Selected ${line(picked) || 'the saved login'}. Submit if needed and verify the name or email on the site.`,
   browser_prompts: ({ pressed, title, prompts = [] }) => pressed
     ? `Pressed ${line(pressed)}${title ? ' in ' + line(title) : ''}. Check the result.`
     : prompts.map(promptText).join('\n') || 'No Chrome prompts found.',

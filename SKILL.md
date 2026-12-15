@@ -26,6 +26,6 @@ Search the harness's tools for `easy-browser-use` if they aren't visible. For in
 
 ## Signing in
 
-- If the task needs an account and the site shows you signed out, try the site's account chooser or `sign_in_with_saved_login`. Submit a form Chrome already filled for the right account. Never read or type a password. Verify the account afterward.
+- If the task needs an account and the site shows you signed out, try the site's account chooser or `sign_in_with_saved_login`. If Chrome already filled the form for the right account, submit it. Verify the name or email on the site afterward. Never read or type a password or open Chrome's password manager.
 - For a text code, use the `phone-link` skill. Read the newest message from that sender before requesting another code, since a new one can invalidate the first.
 - When only the user can take the next step, use `focus_tab` and say what the tab needs. Watch for the result with `wait_for` and resume as soon as it appears.

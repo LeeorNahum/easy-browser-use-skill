@@ -1,6 +1,6 @@
 # Setup
 
-Use Chrome on Windows with Node.js 20 or later. You need a complete copy of Easy Browser Use, including the `extension`, `server` and `helper` folders. Keep it where you register it. If you received only the instructions, get the matching release of [Easy Browser Use](https://github.com/LeeorNahum/easy-browser-use-skill) first.
+Use Chrome 120 or later on Windows with Node.js 20 or later. You need a complete copy of Easy Browser Use, including the `extension`, `server` and `helper` folders. Keep it where you register it. If you received only the instructions, get the matching release of [Easy Browser Use](https://github.com/LeeorNahum/easy-browser-use-skill) first.
 
 ## Connect Chrome
 
