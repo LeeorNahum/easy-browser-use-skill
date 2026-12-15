@@ -4,11 +4,11 @@
 // the extension and to the desktop helper, launches Chrome when it is closed, and saves and confirms files.
 // Listening on the pipe is the singleton lock: a second server that cannot listen exits at once.
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { VERSION, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
-import { chromePids, launchChrome } from './chrome.mjs';
+import { launchChrome, profileInUse } from './chrome.mjs';
 import { FileError, confirmFile, downloadsDir, moveFile, resolveFolder, safeName, uniquePath } from './files.mjs';
 import { HelperClient } from './helper-client.mjs';
 import * as messages from './messages.mjs';
@@ -58,6 +58,7 @@ let ext; // { socket, hello, since }
 const extPending = new Map();
 let extWaiters = [];
 let nextExtId = 1;
+const generation = randomBytes(3).toString('hex'); // request ids never repeat across server restarts
 const incoming = new Map(); // transfer id -> { file, fd, seq, bytes }
 const watchesBySession = new Map(); // session -> Set(watch)
 
@@ -101,16 +102,14 @@ let ensuring;
 async function ensureExtension() {
   if (ext) return;
   ensuring ??= (async () => {
-    const running = (await chromePids()).length > 0;
-    if (running) {
+    if (profileInUse()) {
       if (await waitForExtension(EXT_WAIT_RUNNING_MS)) return;
       throw new ToolError('EXTENSION_NOT_CONNECTED', await extensionDiagnosis());
     }
     const launched = await launchChrome(log);
     if (!launched.ok) throw new ToolError('CHROME_NOT_RUNNING', launched.reason);
     if (await waitForExtension(EXT_WAIT_LAUNCHED_MS)) return;
-    const after = (await chromePids()).length > 0;
-    if (!after) throw new ToolError('CHROME_NOT_RUNNING', `Chrome was launched from ${launched.exe} but is not running.`);
+    if (!profileInUse()) throw new ToolError('CHROME_NOT_RUNNING', `Chrome was launched from ${launched.exe} but is not running.`);
     throw new ToolError('EXTENSION_NOT_CONNECTED', await extensionDiagnosis());
   })().finally(() => { ensuring = undefined; });
   return ensuring;
@@ -124,7 +123,7 @@ async function extensionDiagnosis() {
 
 async function extRequest(op, params = {}, timeoutMs = OP_MS) {
   await ensureExtension();
-  const id = `r${nextExtId++}`;
+  const id = `r${generation}-${nextExtId++}`;
   const answer = await new Promise(resolve => {
     const timer = setTimeout(() => {
       extPending.delete(id);
@@ -196,7 +195,7 @@ const autoSaved = new Map(); // transfer -> { saved, bytes, at }
 setInterval(() => { for (const [k, v] of autoSaved) if (Date.now() - v.at > 600000) autoSaved.delete(k); }, 60000).unref();
 
 function openIncoming(file, id = `x${randomBytes(4).toString('hex')}`) {
-  const fd = openSync(file, 'w');
+  const fd = openSync(file, 'wx'); // a new file, never one that exists
   const transfer = { id, file, fd, seq: 0, bytes: 0, closed: false };
   incoming.set(id, transfer);
   return transfer;
@@ -224,35 +223,43 @@ function onExtensionEvent({ event, data }) {
 
 // ---------- the desktop helper ----------
 
-const dialogs = []; // dialogs the helper saw: { kind, title, ownerTitle, at, handled, action }
+const dialogs = []; // dialogs the helper saw and that are still open: { id, kind, title, window, at, handled, action }
 const dialogWaiters = new Set();
-// Agent actions that may raise a dialog in the next few seconds: { session, tabId, title, until, dialogs }
+// Agent actions in flight that may raise a dialog: { session, tabId, win, started, until, dialogs, settled }
 const expecting = new Set();
 const helper = new HelperClient({ log, logHelper, onEvent: onHelperEvent });
 
 // Whether a Chrome window the helper describes ({ id, title, rect: [left, top, width, height] in pixels }) is the
-// window the extension describes ({ left, top, width, height } in DIPs, and its active tab's title). Bounds are
-// compared at the display scales Windows offers, as the helper does.
+// window the extension describes ({ left, top, width, height } in DIPs, and its active tab's title). A Save As
+// belongs to the browser window, whichever tab raised it, so the window's active tab is what its title shows. Bounds
+// are compared at the display scales Windows offers, as the helper does.
 const SCALES = [1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3];
 function sameWindow(helperWindow, win) {
   if (!helperWindow || !win) return false;
-  const titled = win.activeTabTitle !== undefined && typeof helperWindow.title === 'string'
+  const titled = typeof win.activeTabTitle === 'string' && typeof helperWindow.title === 'string'
     && helperWindow.title.startsWith(`${win.activeTabTitle} - `);
   const [l, t, w, h] = helperWindow.rect ?? [];
-  const placed = [l, t, w, h].every(Number.isFinite) && SCALES.some(sc =>
-    Math.abs(l - win.left * sc) <= 12 && Math.abs(t - win.top * sc) <= 12 && Math.abs(w - win.width * sc) <= 12 && Math.abs(h - win.height * sc) <= 12);
+  const placed = [l, t, w, h].every(Number.isFinite) && [win.left, win.top, win.width, win.height].every(Number.isFinite)
+    && SCALES.some(sc => Math.abs(l - win.left * sc) <= 12 && Math.abs(t - win.top * sc) <= 12
+      && Math.abs(w - win.width * sc) <= 12 && Math.abs(h - win.height * sc) <= 12);
   return titled && placed;
 }
 
-// The action a dialog belongs to: the one action in flight in the Chrome window that owns the dialog. A dialog
-// whose window is unknown, or that matches no action or several, belongs to nobody and is left for the user.
+// The action a dialog belongs to: the one action in flight, started before the dialog appeared, in the Chrome window
+// that owns the dialog. A dialog whose window is unknown, or that matches no action or several, belongs to nobody
+// and is left for the user.
 function actionFor(dialog) {
   if (!dialog.window) return undefined;
-  const live = [...expecting].filter(e => e.until > Date.now() && sameWindow(dialog.window, e.win));
+  const live = [...expecting].filter(e => e.until > Date.now() && e.started <= dialog.at && sameWindow(dialog.window, e.win));
   return live.length === 1 ? live[0] : undefined;
 }
 
 function onHelperEvent({ event, data }) {
+  if (event === 'dialog.gone') {
+    const i = dialogs.findIndex(d => d.id === data?.id);
+    if (i >= 0) dialogs.splice(i, 1);
+    return;
+  }
   if (event !== 'dialog.appeared') return;
   const dialog = { ...data, at: Date.now() };
   log('dialog appeared', dialog);
@@ -264,24 +271,33 @@ function onHelperEvent({ event, data }) {
   if (!action) return; // the user's own Save As or Open, or one nobody can place: left alone
   dialog.action = action;
   action.dialogs.push(dialog);
-  // A Save As an agent's click raised is answered into Downloads at once, so it never sits unseen
-  if (dialog.kind === 'save') autoSave(dialog);
+  // A Save As is answered only once the action itself shows it started a download. Until then it waits.
+  if (dialog.kind === 'save' && action.settled) maybeAutoSave(dialog);
+}
+
+// The action said a download started (Chrome created a download item while it ran), so a Save As in its window is
+// its own, and it is answered into Downloads at once rather than left sitting unseen.
+function maybeAutoSave(dialog) {
+  const effect = dialog.action?.effect;
+  const started = Boolean(effect?.chromeDownloads?.length);
+  if (!started || dialog.handled || !dialogs.includes(dialog)) return;
+  autoSave(dialog);
 }
 
 async function autoSave(dialog) {
   dialog.handled = { pending: true };
   const folder = await downloadsDir();
   const answer = await helper.request('file_dialog.save', { folder, existing: true, window: dialog.window.id, timeoutMs: 10000 }, 10000);
-  dialog.handled = answer.ok ? { saved: answer.result?.saved } : { error: answer.error };
+  if (answer.ok) {
+    try { dialog.handled = { saved: confirmFile(answer.result?.saved).path }; } catch (error) { dialog.handled = { error: { message: error.message } }; }
+  } else dialog.handled = { error: answer.error };
   log('answered a Save As an agent action raised', dialog.handled);
 }
 
-// Waits for a dialog of this kind in this Chrome window. Returns { promise, cancel }, and the caller cancels when
-// another route wins, so a stale waiter never takes the next dialog.
+// Waits for a dialog of this kind in this Chrome window that appears from now on. Returns { promise, cancel }, and
+// the caller cancels when another route wins, so a stale waiter never takes the next dialog.
 function waitForDialog(kind, ms, win) {
   const matches = d => sameWindow(d.window, win);
-  const recent = dialogs.find(d => d.kind === kind && !d.handled && !d.action && matches(d) && Date.now() - d.at < 5000);
-  if (recent) { recent.handled = { claimed: true }; return { promise: Promise.resolve(recent), cancel() {} }; }
   let waiter;
   const promise = new Promise(resolve => {
     waiter = { kind, matches, resolve: value => { clearTimeout(timer); dialogWaiters.delete(waiter); resolve(value); } };
@@ -293,15 +309,14 @@ function waitForDialog(kind, ms, win) {
 
 // The Chrome window a tab is in, as the helper can find it: its bounds and the title of its active tab
 async function windowOf(id) {
-  try {
-    const { windows = [] } = await extRequest('tabs.list', {}, 5000);
-    for (const w of windows) {
-      if (!(w.tabs ?? []).some(t => t.id === id)) continue;
-      const active = (w.tabs ?? []).find(t => t.active);
-      return { left: w.left, top: w.top, width: w.width, height: w.height, activeTabTitle: active?.title ?? '' };
-    }
-  } catch {}
-  return undefined;
+  const { windows = [] } = await extRequest('tabs.list', {}, 5000);
+  for (const w of windows) {
+    if (!(w.tabs ?? []).some(t => t.id === id)) continue;
+    const active = (w.tabs ?? []).find(t => t.active);
+    if (![w.left, w.top, w.width, w.height].every(Number.isFinite) || !active) break;
+    return { left: w.left, top: w.top, width: w.width, height: w.height, activeTabTitle: active.title ?? '' };
+  }
+  throw new ToolError('DIALOG_UNANSWERED', `The Chrome window of ${tabRef(id)} could not be identified, so no dialog was answered for it.`);
 }
 
 async function helperCall(op, params, timeoutMs = 20000) {
@@ -322,7 +337,8 @@ function parseTab(tab) {
 }
 const tabRef = id => `t${id}`;
 
-// Acting on a tab another agent opened and then left takes it over, so an agent whose harness restarted keeps its tabs
+// Acting on a tab (not just reading it) that another agent opened and then left takes it over, so an agent whose
+// harness restarted keeps its tabs. Its adapter is gone, so the tab is otherwise closed when the grace period ends.
 function touch(session, tabId) {
   const owner = owners.get(tabId);
   if (owner && owner.session !== session && !sessions.get(owner.session)?.connected) {
@@ -339,17 +355,25 @@ function ownership(session, tabId) {
   return sessions.get(owner.session)?.connected ? 'agent' : 'left';
 }
 
+// Closes what an ended session still owns. Ownership and Chrome's run are checked again right before each close,
+// since an agent may take a tab over, or Chrome may restart and reuse the id, while earlier closes run.
 async function closeTabsOf(session) {
+  const run = browserSession;
   const tabs = [...owners].filter(([, o]) => o.session === session && !o.kept).map(([id]) => id);
+  const closed = [];
   for (const id of tabs) {
-    try { await extRequest('tabs.close', { id }, 10000); } catch (error) { if (error.code !== 'TAB_NOT_FOUND') log('could not close a left tab', id, error.message); }
-    owners.delete(id);
+    if (!ext || browserSession !== run) break;
+    const owner = owners.get(id);
+    if (!owner || owner.session !== session || owner.kept || sessions.get(session)?.connected) continue;
+    try { await extRequest('tabs.close', { id }, 10000); closed.push(id); } catch (error) { if (error.code !== 'TAB_NOT_FOUND') { log('could not close a left tab', id, error.message); continue; } }
+    if (owners.get(id)?.session === session) owners.delete(id);
   }
+  if (sessions.get(session)?.connected || [...owners.values()].some(o => o.session === session && !o.kept)) { saveState(); return; }
   for (const watch of watchesBySession.get(session) ?? []) extRequest('watch.stop', { watch }, 5000).catch(() => {});
   watchesBySession.delete(session);
   sessions.delete(session);
   saveState();
-  if (tabs.length) log('closed the tabs of an ended session', session, tabs);
+  if (closed.length) log('closed the tabs of an ended session', session, closed);
 }
 
 setInterval(() => {
@@ -368,7 +392,7 @@ const handlers = {
     const { windows = [] } = await extRequest('tabs.list');
     const data = {
       windows: windows.map(w => ({
-        window: `w${w.id}`, focused: Boolean(w.focused), state: w.state,
+        window: `w${w.id}`, focused: Boolean(w.focused), state: w.state, ...(w.agentWindow ? { agentWindow: true } : {}),
         tabs: (w.tabs ?? []).map(t => ({
           tab: tabRef(t.id), position: t.index + 1, active: Boolean(t.active), title: t.title ?? '', url: t.url ?? '',
           owner: ownership(session, t.id), ...(t.pinned ? { pinned: true } : {}),
@@ -388,6 +412,7 @@ const handlers = {
 
   async close_tab(session, a) {
     const id = parseTab(a.tab);
+    await ensureExtension(); // ownership is decided against the Chrome run the close goes to
     const who = ownership(session, id);
     if (who === 'agent') throw new ToolError('TAB_NOT_OWNED', `${a.tab} belongs to another agent that is still running.`);
     if (who === 'user' && !a.user_tab) throw new ToolError('TAB_NOT_OWNED', `${a.tab} is the user's tab.`);
@@ -425,14 +450,14 @@ const handlers = {
 
   async read_page(session, a) {
     const id = parseTab(a.tab);
-    touch(session, id);
+    // reading never takes a tab over
     const r = await extRequest('page.read', { id, mode: a.mode ?? 'snapshot', scope: a.scope, maxChars: a.max_chars });
     return { tab: tabRef(id), ...r };
   },
 
   async find(session, a) {
     const id = parseTab(a.tab);
-    touch(session, id);
+    // reading never takes a tab over
     return { tab: tabRef(id), ...(await extRequest('page.find', { id, query: a.query })) };
   },
 
@@ -445,28 +470,43 @@ const handlers = {
     touch(session, id);
     const results = [];
     const { news } = await expectDialogs(session, id, async () => {
+      const chromeDownloads = [];
       for (const field of a.fields ?? []) {
         const action = typeof field.value === 'boolean' ? 'check' : 'fill';
         const r = await actOnce(id, { action, ref: field.ref, value: field.value });
+        chromeDownloads.push(...(r.effect?.chromeDownloads ?? []));
         results.push({ ref: field.ref, ...r });
       }
+      return { effect: { chromeDownloads } };
     });
     return { tab: tabRef(id), fields: results, ...news };
   },
 
   async screenshot(session, a) {
     const id = parseTab(a.tab);
-    touch(session, id);
-    const path = a.path ? a.path : join(stateDir, 'screenshots', `${tabRef(id)}-${Date.now()}.png`);
-    if (!isAbsolute(path)) throw new ToolError('INVALID_ARGUMENT', `path must be a full path, not ${a.path}.`);
-    mkdirSync(join(path, '..'), { recursive: true });
-    const transfer = openIncoming(path);
+    // reading never takes a tab over
+    const wanted = a.path ? a.path : join(stateDir, 'screenshots', `${tabRef(id)}-${Date.now()}.png`);
+    if (!isAbsolute(wanted)) throw new ToolError('INVALID_ARGUMENT', `path must be a full path, not ${a.path}.`);
+    const folder = dirname(wanted);
+    mkdirSync(folder, { recursive: true });
+    // The image goes to a new file of its own first, and only a whole PNG takes the name, never over an existing file
+    const transfer = openIncoming(join(folder, `.ebu-${randomBytes(4).toString('hex')}.part`));
+    let r;
     try {
-      const r = await extRequest('page.screenshot', { id, transfer: transfer.id });
+      r = await extRequest('page.screenshot', { id, transfer: transfer.id });
       closeIncoming(transfer, true);
-      const file = confirmFile(path);
-      return { tab: tabRef(id), path, bytes: file.bytes, ...(r.width ? { width: r.width, height: r.height } : {}), image: file.bytes < 1500000 };
     } catch (error) { closeIncoming(transfer, false); throw error; }
+    const head = Buffer.alloc(8);
+    const fd = openSync(transfer.file, 'r');
+    readSync(fd, head, 0, 8, 0);
+    closeSync(fd);
+    if (!head.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+      unlinkSync(transfer.file);
+      throw new ToolError('INTERNAL', 'Chrome sent something that is not a PNG image.');
+    }
+    const path = moveFile(transfer.file, uniquePath(folder, basename(wanted)));
+    const file = confirmFile(path);
+    return { tab: tabRef(id), path, bytes: file.bytes, ...(r.width ? { width: r.width, height: r.height } : {}), image: file.bytes < 1500000 };
   },
 
   async wait_for(session, a) {
@@ -475,7 +515,7 @@ const handlers = {
     let id;
     if (!watch) {
       id = parseTab(a.tab);
-      touch(session, id);
+      // watching never takes a tab over
       const until = {
         text: a.text, textGone: a.text_gone, urlMatches: a.url, titleChanges: a.title_changes,
         anyChange: a.any_change, ref: a.ref, refGone: a.ref_gone,
@@ -510,7 +550,7 @@ const handlers = {
     const transfer = openIncoming(part);
     let fetchError;
     try {
-      const r = await extRequest('download.fetch', { id, ref: a.ref, url: a.url, transfer: transfer.id }, 110000);
+      const r = await extRequest('download.fetch', { id, ref: a.ref, url: a.url, transfer: transfer.id }, 60000);
       closeIncoming(transfer, true);
       const name = filename ?? safeName(r.name ?? transfer.name, 'download');
       const target = uniquePath(folder, name);
@@ -522,10 +562,10 @@ const handlers = {
       fetchError = error;
     }
     // Second route, for files a page makes in script: click and catch Chrome's own download
-    const dialog = waitForDialog('save', 60000, await windowOf(id));
+    const dialog = waitForDialog('save', 45000, await windowOf(id));
     const clickPart = join(folder, `.ebu-${randomBytes(4).toString('hex')}.part`);
     const clickTransfer = openIncoming(clickPart);
-    const clicked = extRequest('download.click', { id, ref: a.ref, transfer: clickTransfer.id }, 60000).then(r => ({ r }), error => ({ error }));
+    const clicked = extRequest('download.click', { id, ref: a.ref, transfer: clickTransfer.id }, 45000).then(r => ({ r }), error => ({ error }));
     const first = await Promise.race([clicked, dialog.promise.then(d => ({ dialog: d }))]);
     if (!first.dialog && !first.r?.saveAsShown) dialog.cancel();
     const keepPart = Boolean(first.r?.transfer && first.r.how === 'page');
@@ -550,7 +590,14 @@ const handlers = {
       const answer = await helperCall('file_dialog.save', { folder, ...(target ? { path: target } : {}), existing: true, window: d.window.id, timeoutMs: 10000 }, 12000);
       return { ...confirmFile(answer.saved), how: 'click_save_as' };
     }
-    if (!r.filename) throw new ToolError('DOWNLOAD_FAILED', 'Chrome reported no file for the download.');
+    // Chrome's own download: only one the extension tied to this click, finished, and in the Downloads folder is moved
+    if (r.how !== 'chrome' || r.state !== 'complete' || !r.downloadId || !r.filename) {
+      throw new ToolError('DOWNLOAD_FAILED', `Chrome reported no finished download for this click${r.state ? ` (state ${r.state})` : ''}.`);
+    }
+    const downloadsRoot = await downloadsDir();
+    if (!r.filename.toLowerCase().startsWith(`${downloadsRoot.toLowerCase()}\\`) && !r.filename.toLowerCase().startsWith(`${downloadsRoot.toLowerCase()}/`)) {
+      throw new ToolError('DOWNLOAD_FAILED', `Chrome saved the file at ${r.filename}, outside Downloads, so it was left where it is.`, { saved: r.filename });
+    }
     const target = uniquePath(folder, filename ?? safeName(r.filename));
     moveFile(r.filename, target);
     return { ...confirmFile(target, r.bytes), how: 'click_download' };
@@ -612,17 +659,17 @@ const handlers = {
   },
 
   async status() {
-    const pids = await chromePids();
+    const chromeRunning = profileInUse();
     const hostManifest = join(stateDir, 'native-host.json');
     const missing = [];
     if (!existsSync(hostManifest)) missing.push('The native host is not set up. Run: node "<skill folder>\\server\\setup.mjs".');
-    if (!pids.length) missing.push('Chrome is closed. The next browser call opens it.');
+    if (!chromeRunning) missing.push('Chrome is closed. The next browser call opens it.');
     else if (!ext) missing.push('The Easy Browser Use extension is not connected in Chrome.');
     const helperState = helper.state();
     if (!helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
     return {
       server: { version: VERSION, pid: process.pid, startedAt },
-      chrome: { running: pids.length > 0 },
+      chrome: { running: chromeRunning },
       extension: ext ? { connected: true, version: ext.hello.extension, browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
       helper: helperState,
       agents: [...sessions.values()].filter(s => s.connected).length,
@@ -652,19 +699,28 @@ async function dialogNews(action) {
   };
 }
 
-// Runs an action that may raise a Save As or an Open dialog, with the window it may come from on record
+// Runs an action that may raise a Save As or an Open dialog, with its window and start time on record. A Save As in
+// that window is answered only when the action's own effect shows Chrome started a download. A failed action is
+// dropped at once, so it can never claim a dialog.
 async function expectDialogs(session, id, run) {
-  const action = { session, tabId: id, win: await windowOf(id), until: Date.now() + 60000, dialogs: [] };
-  expecting.add(action);
+  const action = { session, tabId: id, win: await windowOf(id).catch(() => undefined), started: Date.now(), until: Date.now() + 60000, dialogs: [], settled: false };
+  if (action.win) expecting.add(action);
+  let r;
   try {
-    const r = await run();
-    // A download or a file picker a click starts shows up a moment after the click returns
-    action.until = Date.now() + 3000;
-    if (r?.effect && /download|picker|dialog/.test(JSON.stringify(r.effect))) await sleep(1500);
-    return { r, news: await dialogNews(action) };
-  } finally {
-    setTimeout(() => expecting.delete(action), Math.max(0, action.until - Date.now())).unref();
+    r = await run();
+  } catch (error) {
+    expecting.delete(action);
+    throw error;
   }
+  action.effect = r?.effect;
+  action.settled = true;
+  // A Save As shows up a moment after the click that starts the download returns
+  action.until = Date.now() + 3000;
+  if (action.effect?.chromeDownloads?.length) await sleep(1500);
+  for (const dialog of action.dialogs) if (dialog.kind === 'save') maybeAutoSave(dialog);
+  const news = await dialogNews(action);
+  setTimeout(() => expecting.delete(action), Math.max(0, action.until - Date.now())).unref();
+  return { r, news };
 }
 
 async function act(session, a, params) {

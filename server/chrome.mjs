@@ -1,8 +1,8 @@
 // Finding Chrome, telling whether it runs, and launching it minimized when it is closed, so his session restores as
 // usual without his window jumping in front of what he is doing.
 import { execFile, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, existsSync, openSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 const run = (file, args, timeout = 4000) => new Promise(done =>
   execFile(file, args, { windowsHide: true, timeout }, (error, stdout) => done(error ? '' : String(stdout))));
@@ -10,7 +10,7 @@ const run = (file, args, timeout = 4000) => new Promise(done =>
 const regExe = () => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe');
 
 export async function chromePath() {
-  if (process.env.EBU_CHROME) return process.env.EBU_CHROME;
+  if (process.env.EBU_CHROME) return existsSync(process.env.EBU_CHROME) ? process.env.EBU_CHROME : undefined;
   for (const hive of ['HKCU', 'HKLM']) {
     const out = await run(regExe(), ['query', `${hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe`, '/ve']);
     const match = /REG_SZ\s+(.+\.exe)/i.exec(out);
@@ -24,12 +24,16 @@ export async function chromePath() {
   return guesses.find(file => existsSync(file));
 }
 
-// The process ids of running chrome.exe processes. tasklist answers in about a tenth of a second.
-export async function chromePids() {
-  if (process.platform !== 'win32') return [];
-  const name = process.env.EBU_CHROME_IMAGE ?? 'chrome.exe';
-  const out = await run(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tasklist.exe'), ['/FI', `IMAGENAME eq ${name}`, '/NH', '/FO', 'CSV']);
-  return [...out.matchAll(/^"[^"]+","(\d+)"/gm)].map(m => Number(m[1]));
+// The everyday profile's folder, or the one EBU_CHROME_USER_DATA names for a test profile
+export const userDataDir = () => process.env.EBU_CHROME_USER_DATA
+  ?? join(process.env.LOCALAPPDATA ?? '', 'Google', 'Chrome', 'User Data');
+
+// Whether a Chrome is running on that profile. Chrome holds the profile's lockfile open while it runs, so opening it
+// for writing fails with EBUSY. This tells the everyday profile apart from any other Chrome, and takes a millisecond.
+export function profileInUse(dir = userDataDir()) {
+  const lock = join(dir, 'lockfile');
+  if (!existsSync(lock)) return false;
+  try { closeSync(openSync(lock, 'r+')); return false; } catch (error) { return error.code === 'EBUSY' || error.code === 'EPERM'; }
 }
 
 // Launches Chrome minimized with no arguments of ours, so it opens his everyday profile and restores whatever his
@@ -40,7 +44,7 @@ export async function launchChrome(log = () => {}) {
   const extra = process.env.EBU_CHROME_ARGS ? JSON.parse(process.env.EBU_CHROME_ARGS) : [];
   const child = spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe'),
     ['/d', '/c', 'start', '""', '/min', `"${exe}"`, ...extra.map(a => `"${a}"`)],
-    { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true });
+    { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, cwd: dirname(exe) });
   child.on('error', error => log('could not launch Chrome', error.message));
   child.unref();
   log('launched Chrome', exe);

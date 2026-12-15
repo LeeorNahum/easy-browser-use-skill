@@ -1,7 +1,7 @@
 // A fake extension, a fake helper and an MCP client over an adapter, so the server can be tested without Chrome
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { constants, mkdirSync, mkdtempSync, openSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,13 +19,18 @@ export function testEnv(extra = {}) {
     EBU_PIPE: `\\\\.\\pipe\\ebu-test-${randomBytes(6).toString('hex')}`,
     EBU_FAST: '1',
     EBU_IDLE_EXIT_MS: '4000', // a test server left behind leaves by itself
-    EBU_CHROME_IMAGE: 'node.exe', // tests count as "Chrome is running" because node is
+    EBU_CHROME_USER_DATA: join(dir, 'profile'), // a fake profile whose lockfile the tests hold open
+    EBU_CHROME: join(dir, 'no-chrome-here.exe'), // a test can never launch the real Chrome
     EBU_HELPER_LAUNCH: join(dir, 'launch.json'),
     EBU_DOWNLOADS: join(dir, 'Downloads'),
     EBU_FAKE_DIALOG_TRIGGER: join(dir, 'dialog-trigger.json'),
     ...extra,
   };
   mkdirSync(env.EBU_DOWNLOADS, { recursive: true });
+  // Chrome holds its profile's lockfile open with no sharing while it runs. This test process does the same, so the
+  // server sees "Chrome" running on the fake profile.
+  mkdirSync(env.EBU_CHROME_USER_DATA, { recursive: true });
+  openSync(join(env.EBU_CHROME_USER_DATA, 'lockfile'), constants.O_RDWR | constants.O_CREAT | (constants.UV_FS_O_EXLOCK ?? 0x10000000));
   writeFileSync(env.EBU_HELPER_LAUNCH, JSON.stringify({ command: 'node', args: [join(here, 'fake-helper.mjs')] }));
   return { dir, env };
 }

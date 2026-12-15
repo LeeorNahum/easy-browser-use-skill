@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -15,7 +15,9 @@ export const repoDir = dirname(serverDir);
 // EBU_STATE_DIR and EBU_PIPE exist for tests, so a test server never meets the real one
 export const stateDir = process.env.EBU_STATE_DIR
   ?? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'easy-browser-use', 'v3');
-const user = (process.env.USERNAME ?? process.env.USER ?? 'user').toLowerCase().replace(/[^a-z0-9._-]/g, '_');
+// The account name from Windows itself, so a harness that trims the environment still finds the same server
+const user = (() => { try { return userInfo().username; } catch { return process.env.USERNAME ?? 'user'; } })()
+  .toLowerCase().replace(/[^a-z0-9._-]/g, '_');
 export const pipePath = process.env.EBU_PIPE
   ?? (process.platform === 'win32' ? `\\\\.\\pipe\\easy-browser-use-v3-${user}` : join(stateDir, 'server.sock'));
 export const serverJson = join(stateDir, 'server.json');
@@ -64,16 +66,26 @@ export function onJsonLines(stream, onMessage, onBad = () => {}) {
   });
 }
 
+// Queues one line. True unless the stream is already closed. Node buffers what the pipe cannot take yet, so a full
+// buffer is not a failure, and a broken pipe shows up as the stream's close.
 export function sendLine(stream, message) {
   if (stream.destroyed || stream.writableEnded) return false;
-  return stream.write(`${JSON.stringify(message)}\n`);
+  stream.write(`${JSON.stringify(message)}\n`);
+  return true;
 }
 
 // Starts the server detached and hidden, so it outlives the process that started it. Its stdio goes nowhere: the
 // server keeps its own log. Two starts at once are harmless, since the one that cannot listen exits.
+// What the server keeps of the environment of whoever started it: what Windows, Node and Chrome need, and the
+// EBU_ settings tests use. An agent's own variables, tokens included, stay with that agent.
+const KEEP = /^(SystemRoot|SystemDrive|windir|ComSpec|PATH|PATHEXT|TEMP|TMP|USERPROFILE|USERNAME|USERDOMAIN|HOMEDRIVE|HOMEPATH|LOCALAPPDATA|APPDATA|ProgramData|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|CommonProgramFiles|CommonProgramFiles\(x86\)|PUBLIC|ALLUSERSPROFILE|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|EBU_.*)$/i;
+export const serverEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => KEEP.test(key)));
+
 export function startServer(log = () => {}) {
+  ensureStateDir();
+  // Its own working folder, so a server that runs all day never holds an agent's folder open
   const child = spawn(process.execPath, [join(serverDir, 'server.mjs')], {
-    detached: true, stdio: 'ignore', windowsHide: true, env: process.env,
+    detached: true, stdio: 'ignore', windowsHide: true, env: serverEnv(), cwd: stateDir,
   });
   child.on('error', error => log('could not start the server', error.message));
   child.unref();
