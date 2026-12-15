@@ -347,7 +347,9 @@ namespace EasyBrowserUse.Helper
                 d["answering"] = false;
                 lock (gate)
                 {
-                    if (!seen.ContainsKey(s.Hwnd) || !Native.IsWindowVisible(s.Hwnd)) return;
+                    // Still there, still the same window owning it, and still visible
+                    Seen now;
+                    if (!seen.TryGetValue(s.Hwnd, out now) || now.Browser != s.Browser || !Native.IsWindowVisible(s.Hwnd)) return;
                     lock (reportedBubbles) reportedBubbles.Add(s.Hwnd);
                     emit(Program.Event("dialog.appeared", d));
                 }
