@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { VERSION, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
+import { VERSION, repoDir, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
 import { launchChrome, profileInUse } from './chrome.mjs';
 import { FileError, confirmFile, downloadsDir, moveFile, resolveFolder, safeName, uniquePath } from './files.mjs';
 import { HelperClient } from './helper-client.mjs';
@@ -15,6 +15,22 @@ import * as messages from './messages.mjs';
 import { schemaOf, toolNames } from './tools.mjs';
 
 const log = logTo('server.log');
+// Which code this server runs: the commit of the checkout it runs from when there is one, else the version
+const serverBuild = (() => {
+  try {
+    const head = readFileSync(join(repoDir, '.git'), 'utf8').trim();
+    const gitDir = head.startsWith('gitdir:') ? head.slice(7).trim() : join(repoDir, '.git');
+    const ref = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim();
+    if (!ref.startsWith('ref:')) return ref.slice(0, 7);
+    const name = ref.slice(4).trim();
+    try { return readFileSync(join(gitDir, name), 'utf8').trim().slice(0, 7); } catch {}
+    const common = readFileSync(join(gitDir, 'commondir'), 'utf8').trim();
+    const root = isAbsolute(common) ? common : join(gitDir, common);
+    try { return readFileSync(join(root, name), 'utf8').trim().slice(0, 7); } catch {}
+    const packed = readFileSync(join(root, 'packed-refs'), 'utf8');
+    return packed.split('\n').find(l => l.endsWith(` ${name}`))?.slice(0, 7) ?? VERSION;
+  } catch { return VERSION; }
+})();
 const logHelper = logTo('helper.log');
 const token = newToken();
 const startedAt = new Date().toISOString();
@@ -744,12 +760,17 @@ const handlers2 = {
     for (const d of dialogs.filter(d => d.kind === 'credential')) {
       missing.push(`A Windows sign-in prompt is open${d.title ? ` ("${d.title}")` : ''}, and only the user can answer it.`);
     }
+    // The extension's worker and its page scripts must be one build: after an update in place they can differ
+    const extBuild = ext?.hello?.build;
+    if (ext && ext.hello.contentBuild && extBuild && ext.hello.contentBuild !== extBuild) {
+      missing.push(`The extension's background (${extBuild}) and page scripts (${ext.hello.contentBuild}) are different builds. Reload the extension in chrome://extensions.`);
+    }
     const helperState = helper.state();
     if (!helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
     return {
-      server: { version: VERSION, pid: process.pid, startedAt },
+      server: { version: VERSION, build: serverBuild, pid: process.pid, startedAt },
       chrome: { running: chromeRunning },
-      extension: ext ? { connected: true, version: ext.hello.extension, browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
+      extension: ext ? { connected: true, version: ext.hello.extension, ...(extBuild ? { build: extBuild } : {}), ...(ext.hello.contentBuild ? { contentBuild: ext.hello.contentBuild } : {}), browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
       helper: helperState,
       agents: [...sessions.values()].filter(s => s.connected).length,
       dialogs: dialogs.filter(d => !d.handled).map(d => ({ kind: d.kind, title: d.title, ...(d.window?.title ? { window: d.window.title } : {}) })),
@@ -850,7 +871,7 @@ async function realClick(session, a) {
       }, 20000);
     } catch (error) {
       // The window was already brought forward for the click, and the agent should know that
-      error.detail = `${error.detail ?? error.message} Chrome's window had been brought forward for the click.`;
+      error.detail = `${error.detail ?? error.message} Chrome was asked to bring the tab's window forward before this.`;
       error.data = { ...(error.data ?? {}), windowBroughtForward: true };
       throw error;
     }

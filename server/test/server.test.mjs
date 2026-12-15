@@ -377,3 +377,17 @@ test('agents get the result text, with no structuredContent, unless the test swi
   assert.ok(text(r).includes('t101'), text(r));
   client.kill(); extension.stop();
 });
+
+test('status names the build the server runs and warns when the extension runs two builds at once', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  extension.helloExtra = { build: 'abc1234', contentBuild: 'def5678' };
+  extension.send({ type: 'hello', extension: '3.0.0', browser: 'FakeChrome/1', browserSession: 'b1', build: 'abc1234', contentBuild: 'def5678' });
+  const s = await client.call('status');
+  assert.match(s.structuredContent.server.build, /^([0-9a-f]{7}|3\.\d+\.\d+)$/);
+  assert.equal(s.structuredContent.extension.build, 'abc1234');
+  assert.ok(s.structuredContent.missing.some(m => m.includes('different builds')), JSON.stringify(s.structuredContent.missing));
+  client.kill(); extension.stop();
+});
