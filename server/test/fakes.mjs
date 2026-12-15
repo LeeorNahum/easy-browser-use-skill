@@ -18,6 +18,7 @@ export function testEnv(extra = {}) {
     EBU_STATE_DIR: join(dir, 'state'),
     EBU_PIPE: `\\\\.\\pipe\\ebu-test-${randomBytes(6).toString('hex')}`,
     EBU_FAST: '1',
+    EBU_STRUCTURED_CONTENT: '1', // the tests read results as data
     EBU_IDLE_EXIT_MS: '4000', // a test server left behind leaves by itself
     EBU_CHROME_USER_DATA: join(dir, 'profile'), // a fake profile whose lockfile the tests hold open
     EBU_CHROME: join(dir, 'no-chrome-here.exe'), // a test can never launch the real Chrome
@@ -35,9 +36,13 @@ export function testEnv(extra = {}) {
   return { dir, env };
 }
 
+// Everything a test starts, so teardown stops it even when an assertion fails first
+export const started = new Set();
+
 // An MCP client over one adapter process
 export class Client {
   constructor(env) {
+    started.add(this);
     this.child = spawn(process.execPath, [join(serverDir, 'adapter.mjs')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.next = 1;
     this.pending = new Map();

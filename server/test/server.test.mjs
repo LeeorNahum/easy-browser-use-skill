@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { Client, testEnv, text } from './fakes.mjs';
+import { Client, started as running, testEnv, text } from './fakes.mjs';
 import { FakeExtension } from './fake-extension.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -17,6 +17,7 @@ function setup(extra) {
 }
 
 after(() => {
+  for (const thing of running) { try { thing.kill(); } catch {} }
   for (const { env } of started) {
     try { process.kill(serverPid(env)); } catch {}
   }
@@ -294,10 +295,12 @@ test('a Save As in the acting window is left alone when the action shows no down
     await sleep(400);
     reply({ effect: { did: 'clicked' } });
   };
-  await client.call('status');
+  for (let i = 0; i < 25; i++) { const st = await client.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
   const r = await client.call('click', { tab: 't102', ref: 'e3' });
   assert.ok(!r.isError, text(r));
-  const s = await client.call('status');
+  // The dialog event can land a little after the click returns on a loaded machine: wait for it, up to 5 s
+  let s;
+  for (let i = 0; i < 25; i++) { s = await client.call('status'); if (s.structuredContent.dialogs.length) break; await sleep(200); }
   assert.equal(s.structuredContent.dialogs.length, 1);
   const helperLog = join(env.EBU_STATE_DIR, 'helper.log');
   assert.ok(!existsSync(helperLog) || !readFileSync(helperLog, 'utf8').includes('file_dialog.save'));
@@ -343,5 +346,34 @@ test('files dropped on a control that does not take them fail the upload', async
   extension.handlers['upload.set'] = (p, reply) => reply({ set: 1, how: 'dropped', field: 'button "Help"' });
   const r = await client.call('upload', { tab: 't102', ref: 'e7', paths: [join(dir, 'launch.json')] });
   assert.ok(r.isError && text(r).startsWith('UPLOAD_FAILED'), text(r));
+  client.kill(); extension.stop();
+});
+
+test('a button whose captured file arrives empty fails the download instead of saving 0 bytes', async () => {
+  const { env, dir } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  extension.handlers['download.fetch'] = (p, reply, error) => error('NOT_A_LINK', 'e5 is a button');
+  extension.handlers['download.click'] = async (p, reply, error, fake) => {
+    await fake.request('file.chunk', { transfer: p.transfer, seq: 0, data: '', last: true, name: 'mission.ino' });
+    reply({ transfer: p.transfer, name: 'mission.ino', bytes: 0, how: 'page' });
+  };
+  const folder = join(dir, 'out');
+  const r = await client.call('download', { tab: 't102', ref: 'e5', folder });
+  assert.ok(r.isError && text(r).startsWith('DOWNLOAD_FAILED'), text(r));
+  assert.ok(!existsSync(join(folder, 'mission.ino')) && !existsSync(join(folder, 'download')));
+  client.kill(); extension.stop();
+});
+
+test('agents get the result text, with no structuredContent, unless the test switch is on', async () => {
+  const { env } = setup({ EBU_STRUCTURED_CONTENT: '' });
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  const r = await client.call('list_tabs');
+  assert.ok(!r.isError);
+  assert.equal(r.structuredContent, undefined);
+  assert.ok(text(r).includes('t101'), text(r));
   client.kill(); extension.stop();
 });

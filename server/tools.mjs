@@ -39,7 +39,7 @@ const specs = {
     readOnly: true,
   },
   download: { args: { tab, ref, url: str, folder: str, filename: str }, required: ['tab'], openWorld: true },
-  upload: { args: { tab, ref, paths: { type: 'array', items: str, minItems: 1 } }, required: ['tab', 'paths'], openWorld: true },
+  upload: { args: { tab, ref, paths: { type: 'array', items: str, minItems: 1 }, drop: bool }, required: ['tab', 'paths'], openWorld: true },
   sign_in_with_saved_login: { args: { tab, ref, account: str }, required: ['tab', 'ref'], openWorld: true },
   browser_prompts: { args: { action: { type: 'string', enum: ['list', 'press'] }, title: str, button: str }, required: ['action'] },
   status: { args: {}, readOnly: true },

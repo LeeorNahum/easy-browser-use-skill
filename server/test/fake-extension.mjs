@@ -2,7 +2,7 @@
 // and answers the server's ops from an in-memory set of windows and tabs.
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { serverDir } from './fakes.mjs';
+import { serverDir, started } from './fakes.mjs';
 
 export class FakeExtension {
   constructor(env, { browserSession = 'b1', windows } = {}) {
@@ -20,6 +20,7 @@ export class FakeExtension {
   }
 
   start() {
+    started.add(this);
     this.child = spawn(process.execPath, [join(serverDir, 'native-host.mjs'), 'chrome-extension://fake/'], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = Buffer.alloc(0);
     this.child.stdout.on('data', chunk => {
@@ -44,6 +45,7 @@ export class FakeExtension {
   }
 
   stop() { this.child?.stdin.end(); this.child?.kill(); }
+  kill() { this.stop(); }
 
   tab(id) {
     for (const w of this.windows) for (const t of w.tabs) if (t.id === id) return { w, t };

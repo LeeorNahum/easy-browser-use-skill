@@ -180,6 +180,11 @@ function onExtensionRequest(op, params) {
     transfer.closed = true;
     if (transfer.auto) {
       incoming.delete(transfer.id);
+      if (transfer.bytes === 0) {
+        try { unlinkSync(transfer.file); } catch {}
+        autoSaved.set(transfer.id, { error: 'The file the page built arrived empty, so nothing was saved.', at: Date.now() });
+        return {};
+      }
       try {
         const saved = moveFile(transfer.file, uniquePath(downloadsFolder, safeName(transfer.name, 'download')));
         autoSaved.set(transfer.id, { saved, bytes: transfer.bytes, at: Date.now() });
@@ -323,7 +328,7 @@ async function autoSave(dialog) {
   const folder = await downloadsDir();
   const answer = await helper.request('file_dialog.save', { folder, existing: true, window: dialog.window.id, dialog: dialog.id, timeoutMs: 10000 }, 10000);
   if (answer.ok) {
-    try { dialog.handled = { saved: confirmFile(answer.result?.saved).path }; } catch (error) { dialog.handled = { error: { message: error.message } }; }
+    try { const file = confirmFile(answer.result?.saved); dialog.handled = { saved: file.path, bytes: file.bytes }; } catch (error) { dialog.handled = { error: { message: error.message } }; }
   } else dialog.handled = { error: answer.error };
   log('answered a Save As an agent action raised', dialog.handled);
 }
@@ -625,15 +630,21 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
     } catch (error) {
       dialog.cancel();
       closeIncoming(clickTransfer, false);
-      throw new ToolError(error.code === 'TIMEOUT' ? 'TIMEOUT' : 'DOWNLOAD_FAILED', `Fetching in the page failed (${fetchError.message}) and so did the click: ${error.detail ?? error.message}`);
+      // Codes that say something specific (a timeout, a download that could be someone else's) keep their own name
+      const keep = ['TIMEOUT', 'DOWNLOAD_AMBIGUOUS', 'TAB_NOT_FOUND', 'ELEMENT_NOT_FOUND', 'ELEMENT_STALE', 'NOT_INTERACTABLE', 'EXTENSION_NOT_CONNECTED'];
+      throw new ToolError(keep.includes(error.code) ? error.code : 'DOWNLOAD_FAILED', `Fetching in the page failed (${fetchError.message}) and so did the click: ${error.detail ?? error.message}`, error.data);
     }
     const keepPart = Boolean(r.transfer && r.how === 'page');
     closeIncoming(clickTransfer, keepPart);
     if (keepPart) {
       dialog.cancel();
       // The page built the file and the extension caught its bytes
-      const name = filename ?? safeName(r.name ?? clickTransfer.name, 'download');
+      const name = filename ?? safeName(r.name ?? r.suggestedName ?? clickTransfer.name, 'download');
       if (unwantedPage(clickPart, r.mime ?? clickTransfer.mime, name)) refusePage(clickPart, name);
+      if ((r.bytes ?? clickTransfer.bytes) === 0 || clickTransfer.bytes === 0) {
+        try { unlinkSync(clickPart); } catch {}
+        throw new ToolError('DOWNLOAD_FAILED', `The page's file (${name}) arrived empty, so nothing was saved.`, { reason: 'empty_capture' });
+      }
       const target = uniquePath(folder, name);
       moveFile(clickPart, target);
       return { ...confirmFile(target, r.bytes ?? clickTransfer.bytes), how: 'click_capture' };
@@ -683,7 +694,7 @@ const handlers2 = {
       files.push({ transfer, name: path.split(/[\\/]/).pop(), bytes });
     }
     try {
-      const r = await extRequest('upload.set', { id, ref: a.ref, files });
+      const r = await extRequest('upload.set', { id, ref: a.ref, files, ...(a.drop === true ? { drop: true } : {}) });
       if (r.how === 'dropped') {
         // Files handed over by a drop are only as good as the page's acceptance of them
         if (r.accepted !== true) throw new ToolError('UPLOAD_FAILED', `${r.field ?? 'That control'} is not a file field and did not take the files when they were dropped on it.`, { how: 'dropped', field: r.field });
@@ -782,7 +793,7 @@ async function dialogNews(action) {
   return {
     dialogs: action.dialogs.map(d => ({
       kind: d.kind, title: d.title,
-      ...(d.handled?.saved ? { saved: d.handled.saved } : {}),
+      ...(d.handled?.saved ? { saved: d.handled.saved, bytes: d.handled.bytes } : {}),
       ...(d.handled?.error ? { error: d.handled.error.message } : {}),
       ...(!d.handled ? { waiting: true } : {}),
     })),
@@ -829,13 +840,24 @@ async function realClick(session, a) {
   const { r, news } = await expectDialogs(session, id, async () => {
     await extRequest('tabs.activate', { id, focusWindow: true });
     const place = await extRequest('page.rect', { id, ref: a.ref });
-    const done = await helperCall('input.click', {
-      window: { ...place.window, activeTabTitle: place.title },
-      target: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
-    }, 20000);
+    // The mouse lands wherever the tab's place is on screen, so it must be the tab showing in its window
+    if (place.tabActive === false) throw new ToolError('NOT_VISIBLE', `${tabRef(id)} could not be brought to the front of its window, so the mouse was not used.`);
+    let done;
+    try {
+      done = await helperCall('real_click', {
+        window: { ...place.window, activeTabTitle: place.title },
+        rect: { ...place.rect, devicePixelRatio: place.devicePixelRatio },
+      }, 20000);
+    } catch (error) {
+      // The window was already brought forward for the click, and the agent should know that
+      error.detail = `${error.detail ?? error.message} Chrome's window had been brought forward for the click.`;
+      error.data = { ...(error.data ?? {}), windowBroughtForward: true };
+      throw error;
+    }
     await sleep(800); // let the page answer before looking
     const after = await tabInfo(id);
-    const effect = { did: 'real click', windowBroughtForward: true };
+    // Only the tab's address and title are compared, so what else the page did is not known: read it to see
+    const effect = { did: 'real click', windowBroughtForward: true, confirmed: false };
     if (after && before && (after.url !== before.url)) effect.navigated = { url: after.url, title: after.title };
     else if (after && before && after.title !== before.title) effect.title = after.title;
     return { effect, ...(done.restoredFocus ? { focusRestored: true } : {}) };
@@ -856,7 +878,7 @@ async function act(session, a, params, { takeOver = true } = {}) {
   if (takeOver) touch(session, id);
   const { r, news } = await expectDialogs(session, id, () => actOnce(id, params));
   const caught = r.effect?.download?.transfer && autoSaved.get(r.effect.download.transfer);
-  if (caught) r.effect.download = { ...r.effect.download, saved: caught.saved, bytes: caught.bytes };
+  if (caught) r.effect.download = caught.error ? { ...r.effect.download, error: caught.error } : { ...r.effect.download, saved: caught.saved, bytes: caught.bytes };
   return { tab: tabRef(id), ...r, ...news };
 }
 
