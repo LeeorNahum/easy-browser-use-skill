@@ -165,6 +165,7 @@
       if (t === 'checkbox' || t === 'radio') parts.push(el.checked ? 'checked' : 'unchecked');
       else if (isSecret(el)) parts.push(el.value ? 'value hidden' : 'empty');
       else if (t === 'file') parts.push(el.files && el.files.length ? `${el.files.length} file(s)` : 'no file');
+      else if (['submit', 'button', 'reset', 'image'].includes(t)) { /* the value is its name */ }
       else if (el.value) parts.push(`value "${clean(el.value, 60)}"`);
       else if (el.placeholder && !(nameOf(el) === clean(el.placeholder))) parts.push(`placeholder "${clean(el.placeholder, 40)}"`);
     } else if (el.tagName === 'SELECT') {
@@ -402,7 +403,7 @@
     flush();
     return {
       url: location.href,
-      title: document.title,
+      title: clean(document.title, 200),
       text: lines.join('\n'),
       refs: refCount,
       truncated,
@@ -426,6 +427,32 @@
       if (!ok) continue;
       matches.push({ ref: refFor(el, role, name), role, name, state: stateOf(el, role) });
       if (matches.length >= max) break;
+    }
+    // Words on the page too, such as a message the page showed: each match names the
+    // control it sits in, when there is one, and the line it reads.
+    if (!roleMatch && matches.length < max && document.body) {
+      const seen = new Set(matches.map(m => m.ref));
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n && matches.length < max; n = walker.nextNode()) {
+        if (!n.data.toLowerCase().includes(q)) continue;
+        const host = n.parentElement;
+        if (!host || SKIP_TAGS.has(host.tagName) || !visible(host)) continue;
+        let ctl = null;
+        for (let a = host; a && a !== document.body; a = a.parentElement) {
+          const r = roleOf(a);
+          if (r && isInteractive(a, r)) { ctl = a; break; }
+        }
+        if (ctl) {
+          const r = roleOf(ctl);
+          const ref = refFor(ctl, r, nameOf(ctl));
+          if (seen.has(ref)) continue;
+          seen.add(ref);
+          matches.push({ ref, role: r, name: nameOf(ctl), state: stateOf(ctl, r) });
+        } else {
+          const block = host.closest('p,li,td,th,h1,h2,h3,h4,h5,h6,pre,blockquote,dd,dt,figcaption,label,div') || host;
+          matches.push({ ref: null, role: 'text', name: clean(block.innerText, 160) });
+        }
+      }
     }
     return { matches };
   }
@@ -939,13 +966,24 @@
     }
     let input = fileFieldFor(el);
     let how = 'file field';
-    // Click only a control that says it picks files, never some other button the agent
-    // pointed at by mistake.
-    const label = `${el.innerText || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''} ${el.className && typeof el.className === 'string' ? el.className : ''} ${el.id || ''}`;
-    const looksLikeUpload = /upload|attach|choose|browse|select (a )?file|add (a )?(file|photo|image|picture|video|document)|import|drop (files|here)|\bfiles?\b/i.test(label);
+    // A custom upload button usually hides the page's only file field near it: use that
+    // field without clicking anything.
+    if (!input) {
+      for (let box = el.parentElement; box && !input; box = box.parentElement) {
+        const found = box.querySelectorAll('input[type=file]');
+        if (found.length === 1) input = found[0];
+        else if (found.length > 1) break;
+        if (box === document.body) break;
+      }
+      if (input) how = 'field next to the button';
+    }
+    // Some pages make the field only when their button is clicked. Click only a control
+    // whose own words say it picks files to send, never one that deletes, downloads or
+    // opens something.
+    const label = clean(`${el.innerText || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`, 200).toLowerCase();
+    const looksLikeUpload = /\b(upload|attach|browse|import)\b|\b(choose|select|add|pick) (a |an |your )?(files?|photos?|images?|pictures?|videos?|documents?|attachments?)\b|\bdrop (your )?files\b/.test(label)
+      && !/\b(delete|remove|download|clear|cancel|help|view|open|share|export)\b/.test(label);
     if (!input && opts.armed && looksLikeUpload) {
-      // A custom button that opens a hidden file field: click it (with no user gesture
-      // Chrome opens no picker) and use the field the page tried to open.
       try { click(el, { force: true }); } catch {}
       input = document.querySelector('input[type=file][data-ebu-picked]');
       for (const old of document.querySelectorAll('[data-ebu-picked]')) old.removeAttribute('data-ebu-picked');
@@ -972,7 +1010,7 @@
       }
       return { set: dt.files.length, confirmed: false, accepted, how: 'dropped', field: describe(el) };
     }
-    throw new Fail('NOT_FILE_INPUT', `${describe(el)} is not a file field and does not open one. Pass drop: true to drop the files on it instead.`);
+    throw new Fail('NOT_FILE_INPUT', `${describe(el)} is not a file field and does not open one, so nothing was clicked. Point upload at the page's own upload button or file field.`);
   }
 
   // ---------- downloads read in the page ----------
@@ -1004,7 +1042,7 @@
     try { path = new URL(url).pathname.toLowerCase(); } catch {}
     if (/\.(html?|xhtml|php|aspx?|jsp)$/.test(path)) return;
     const where = res.redirected ? ` after a redirect to ${res.url}` : '';
-    throw new Fail('FETCH_FAILED', `The site answered with a web page instead of the file${where}, which usually means its sign-in expired.`);
+    throw new Fail('DOWNLOAD_FAILED', `The site answered with a web page instead of the file${where}, which usually means its sign-in expired. Sign in again, then download.`);
   }
 
   function bytesToB64(bytes) {

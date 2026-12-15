@@ -435,17 +435,10 @@ async function subFrames(tabId) {
   return live.filter(f => f.frameId !== 0 && shown.has(f.frameId) && (!f.frameType || f.frameType === 'sub_frame') && !f.errorOccurred && /^(https?:|about:blank|about:srcdoc)/.test(f.url)).slice(0, 12);
 }
 
+// All frames at once under one short budget, so slow ad frames cannot hold the read.
 async function inFrames(tabId, frames, budgetMs, fn) {
-  const end = Date.now() + budgetMs;
-  const out = [];
-  for (const f of frames) {
-    const remaining = end - Date.now();
-    if (remaining < 300) return { out, skipped: true };
-    try {
-      out.push({ frame: f, result: await withTimeout(fn(f, remaining), remaining, 'A frame') });
-    } catch {}
-  }
-  return { out, skipped: false };
+  const settled = await Promise.all(frames.map(f => withTimeout(fn(f, budgetMs), budgetMs, 'A frame').then(result => ({ frame: f, result }), () => ({ frame: f, skipped: true }))));
+  return { out: settled.filter(x => !x.skipped), skipped: settled.filter(x => x.skipped).map(x => x.frame) };
 }
 
 async function readPage({ id, mode = 'snapshot', scope, maxChars = 20000 }) {
@@ -454,7 +447,7 @@ async function readPage({ id, mode = 'snapshot', scope, maxChars = 20000 }) {
   const main = await page(tabId, 'read', { mode, scope, maxChars }, frameId);
   if (scope) return main;
   let budget = maxChars - main.text.length;
-  const { out, skipped } = await inFrames(tabId, await subFrames(tabId), 5000, (f, ms) => page(tabId, 'read', { mode, maxChars: Math.max(200, budget) }, f.frameId, ms));
+  const { out, skipped } = await inFrames(tabId, await subFrames(tabId), 2000, (f, ms) => page(tabId, 'read', { mode, maxChars: Math.max(200, budget) }, f.frameId, ms));
   for (const { frame, result: sub } of out) {
     if (!sub.text.trim()) continue;
     if (budget < 200) { main.truncated = true; break; }
@@ -465,14 +458,17 @@ async function readPage({ id, mode = 'snapshot', scope, maxChars = 20000 }) {
     budget -= block.length;
     if (sub.truncated) main.truncated = true;
   }
-  if (skipped) main.framesSkipped = true;
+  if (skipped.length) {
+    main.framesSkipped = skipped.map(f => safeOrigin(f.url) || f.url);
+    main.text += `\n--- ${skipped.length === 1 ? 'a frame' : `${skipped.length} frames`} not read, too slow to answer: ${[...new Set(main.framesSkipped)].join(', ')} ---`;
+  }
   return main;
 }
 
 async function findInPage({ id, query }) {
   const tabId = Number(id);
   const main = await page(tabId, 'find', { query });
-  const { out } = await inFrames(tabId, await subFrames(tabId), 4000, (f, ms) => page(tabId, 'find', { query }, f.frameId, ms));
+  const { out } = await inFrames(tabId, await subFrames(tabId), 2000, (f, ms) => page(tabId, 'find', { query }, f.frameId, ms));
   for (const { result } of out) main.matches.push(...result.matches);
   main.matches = main.matches.slice(0, 30);
   return main;
@@ -526,7 +522,7 @@ chrome.downloads.onChanged.addListener(delta => {
 
 function describeDownload(d) {
   return {
-    downloadId: d.id, filename: d.filename || '', bytes: d.fileSize || d.bytesReceived || d.totalBytes || 0,
+    downloadId: d.id, filename: d.filename || '', bytes: d.state === 'complete' ? (d.fileSize || d.bytesReceived || d.totalBytes || 0) : (d.bytesReceived || 0), totalBytes: d.totalBytes > 0 ? d.totalBytes : null,
     state: d.state, url: d.finalUrl || d.url, mime: d.mime || null, error: d.error || null, referrer: d.referrer || null,
   };
 }
@@ -609,7 +605,10 @@ async function act(params) {
     if (allOpened.length) effect.openedTabs = allOpened;
 
     const mine = downloadsFor(t0, pageUrls, link);
-    if (mine.length) effect.chromeDownloads = mine.map(describeDownload);
+    if (mine.length) {
+      const fresh = await Promise.all(mine.map(d => chrome.downloads.search({ id: d.id }).then(r => r[0] || d, () => d)));
+      effect.chromeDownloads = fresh.map(describeDownload);
+    }
 
     if (pageInfo) {
       const ev = pageInfo.events;
@@ -665,7 +664,7 @@ async function streamFromWorker(transfer, url, filename) {
     let path = '';
     try { path = new URL(url).pathname.toLowerCase(); } catch {}
     if (type.startsWith('text/html') && !/attachment/i.test(res.headers.get('content-disposition') || '') && !/\.(html?|xhtml|php|aspx?|jsp)$/.test(path)) {
-      throw new Fail('FETCH_FAILED', `The site answered with a web page instead of the file${res.redirected ? ` after a redirect to ${res.url}` : ''}, which usually means its sign-in expired.`);
+      throw new Fail('DOWNLOAD_FAILED', `The site answered with a web page instead of the file${res.redirected ? ` after a redirect to ${res.url}` : ''}, which usually means its sign-in expired. Sign in again, then download.`);
     }
   }
   const buf = new Uint8Array(await res.arrayBuffer());
@@ -713,9 +712,13 @@ async function downloadFetch({ id, ref, url, transfer, filename }) {
   // The page may not read a file from another site, but the extension can, with the
   // browser's own cookies. A file another route already began sending cannot restart.
   if (pageError.code === 'TRANSFER_STARTED') throw new Fail('FETCH_FAILED', pageError.message);
+  // A sign-in page instead of the file is final: fetching again or clicking the link
+  // would only lead to the same page.
+  if (pageError.code === 'DOWNLOAD_FAILED') throw pageError;
   try {
     return { ...(await streamFromWorker(transfer, target, filename)), pageUrl: (await getTab(tabId)).url };
   } catch (e) {
+    if (e.code === 'DOWNLOAD_FAILED') throw e;
     throw new Fail('FETCH_FAILED', `The page could not fetch the file (${pageError.message}) and neither could the extension (${e.message}).`);
   }
 }
