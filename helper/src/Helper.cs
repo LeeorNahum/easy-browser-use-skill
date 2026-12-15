@@ -617,7 +617,9 @@ namespace EasyBrowserUse.Helper
                 case "prompts.press": return Desktop(req, () => Prompts.Press(req, watcher));
                 case "window.front": return Desktop(req, () => Focus.Bring(req));
                 case "saved_login.pick": return Desktop(req, () => SavedLogin.Pick(req, watcher));
-                case "input.click": return Desktop(req, () => RealClick.Click(req));
+                case "input.click":
+                case "real_click": // the same op under its earlier name
+                    return Desktop(req, () => RealClick.Click(req));
                 case "prompts.inspect":
                     if (!diagnostics) throw new HelperError("INVALID_ARGUMENT", "prompts.inspect runs only when the helper is started with --diagnostics");
                     return SavedLogin.Inspect(req, watcher);
