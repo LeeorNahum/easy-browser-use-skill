@@ -823,6 +823,26 @@ async function actOnce(id, params) {
 // The whole text a Chrome prompt shows, since its title alone can stop mid-sentence ("... wants to")
 const promptText = d => (Array.isArray(d.text) ? d.text.join(' ') : typeof d.text === 'string' ? d.text : '').trim();
 
+// Chrome's bubbles (such as "wants to download multiple files") send no event, so after an action that started a
+// download or showed nothing, the helper lists prompts once, and those that appeared in this window since the action
+// started are reported with their whole text and buttons
+async function promptsRaised(action, win) {
+  const e = action.effect ?? {};
+  const quiet = !e.navigated && !e.changed && !e.newText && !e.download && !e.dialogs?.length;
+  if (!e.chromeDownloads?.length && !quiet) return [];
+  if (!helper.state().running) return [];
+  const answer = await helper.request('prompts.list', {}, 3000);
+  if (!answer.ok) return [];
+  let windows;
+  try { ({ windows = [] } = await extRequest('tabs.list', {}, 5000)); } catch { return []; }
+  const mine = windows.find(w => w.id === win.windowId);
+  if (!mine) return [];
+  return (answer.result?.prompts ?? [])
+    .filter(p => !['save', 'open', 'folder', 'credential'].includes(p.kind))
+    .filter(p => p.window && sameWindow(p.window, describeWindow(mine)) && (!p.firstSeen || p.firstSeen >= action.started - 250))
+    .map(p => ({ kind: p.kind, title: p.title, ...(promptText(p) ? { text: promptText(p) } : {}), ...(p.buttons?.length ? { buttons: p.buttons } : {}) }));
+}
+
 // What happened to dialogs this action raised, so the agent hears about a Save As or an Open dialog it caused
 async function dialogNews(action) {
   if (!action.dialogs.length) return {};
@@ -861,6 +881,8 @@ async function expectDialogs(session, id, run) {
     if (action.effect?.chromeDownloads?.length || action.effect?.filePicker) await sleep(1500);
     for (const dialog of action.dialogs) if (dialog.kind === 'save') maybeAutoSave(dialog);
     const news = await dialogNews(action);
+    const raised = win ? await promptsRaised(action, win) : [];
+    if (raised.length) news.prompts = raised;
     setTimeout(() => expecting.delete(action), Math.max(0, action.until - Date.now())).unref();
     // Without the window, nothing could tie a dialog to this action, and the agent hears that
     return { r, news: win ? news : { ...news, dialogsWatched: false } };

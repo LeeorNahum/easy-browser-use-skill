@@ -27,7 +27,11 @@ process.stdin.on('data', chunk => {
       const path = params.path ?? join(params.folder, 'suggested.bin');
       writeFileSync(path, 'saved by the fake helper');
       send({ type: 'response', id, ok: true, result: { saved: path } });
-    } else if (op === 'prompts.list') send({ type: 'response', id, ok: true, result: { prompts: [] } });
+    } else if (op === 'prompts.list') {
+      const file = process.env.EBU_FAKE_PROMPTS;
+      const prompts = file && existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+      send({ type: 'response', id, ok: true, result: { prompts } });
+    }
     else send({ type: 'response', id, ok: false, error: { code: 'UNSUPPORTED', message: `fake has no ${op}` } });
   }
 });
