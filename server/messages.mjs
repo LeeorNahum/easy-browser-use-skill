@@ -236,8 +236,12 @@ function action(verb) {
   return data => {
     const { tab, fields, dialogs = [] } = data
     const lines = []
+    const noChange = data.real && data.effect?.observed === 'none'
     if (data.real) {
-      lines.push(data.effect?.windowBroughtForward ? 'Chrome came forward and the helper used the mouse.' : 'The helper used the mouse.')
+      const mouse = data.effect?.windowBroughtForward ? 'Chrome came forward and the helper used the mouse' : 'The helper used the mouse'
+      lines.push(noChange
+        ? `${mouse}, but no change was seen on the page. The click may not have landed. Check with read_page before trying again.`
+        : `${mouse}.`)
       if (data.focusRestored) lines.push('Focus returned to the previous window.')
     }
     const before = lines.length
@@ -273,8 +277,8 @@ function action(verb) {
       else prompts.push(d)
     }
     const shown = promptLines(prompts)
-    if (data.real && !data.effect?.newText?.length) {
-      lines.push('Use read_page to verify the outcome before repeating the click.')
+    if (data.real) {
+      if (!noChange && !data.effect?.newText?.length) lines.push('Use read_page to verify the outcome before repeating the click.')
     } else if (!shown.length && lines.length === before) {
       const changed = (fields ?? [data]).map(item => item.effect?.changed)
       const observation = changed.some(Boolean) ? 'Page activity detected without a specific outcome.'
@@ -284,7 +288,7 @@ function action(verb) {
         : `${observation} Check with read_page or wait_for before repeating the action.`)
     }
     const target = fields ? fields.map(item => item.ref && `[${item.ref}]`).filter(Boolean).join(', ')
-      : line(data.effect?.did?.clicked) || (data.real && data.ref ? `[${line(data.ref)}]` : '')
+      : line(data.control) || line(data.effect?.did?.clicked) || (data.real && data.ref ? `[${line(data.ref)}]` : '')
     const summary = [tab, [verb, target].filter(Boolean).join(' '), ...new Set(lines)].join(' | ')
     return [summary, ...shown].join('\n')
   }
@@ -308,7 +312,7 @@ function promptBody(title, text) {
 
 const promptLabels = { prompt: 'Chrome prompt', system: 'Windows prompt', box: 'Windows message', folder: 'Folder picker' }
 
-function promptLines(prompts, { exactTitle = false } = {}) {
+function promptLines(prompts) {
   const seen = new Map()
   for (const p of prompts) {
     const kind = p.kind === 'bubble' ? 'prompt' : line(p.kind) || 'prompt'
@@ -326,9 +330,7 @@ function promptLines(prompts, { exactTitle = false } = {}) {
     if (kind === 'save' || kind === 'open') return fileDialog(p)
     const label = promptLabels[kind] ?? 'Prompt'
     // A press needs the exact title from browser_prompts, even if it ends mid-sentence.
-    const question = !exactTitle && body && /\bwants to$/i.test(title)
-      ? JSON.stringify(`${title} ${body}`)
-      : [title, body].filter(Boolean).map(s => JSON.stringify(s)).join(' | ')
+    const question = [title, body].filter(Boolean).map(s => JSON.stringify(s)).join(' | ')
     const choices = buttons.length ? ` (${buttons.join(' / ')})` : ''
     const next = kind === 'system' ? 'Leave it for the user.'
       : kind === 'folder' ? 'Check which task opened this folder picker.'
@@ -401,6 +403,6 @@ export const results = {
   sign_in_with_saved_login: ({ tab, picked }) => `${tab}: Selected ${line(picked) || 'the saved login'}. Submit if needed and verify the name or email on the site.`,
   browser_prompts: ({ pressed, title, prompts = [] }) => pressed
     ? `Pressed ${JSON.stringify(line(pressed))}${title ? ' in ' + JSON.stringify(line(title)) : ''}. Check the result.`
-    : promptLines(prompts, { exactTitle: true }).join('\n') || 'No Chrome prompts found.',
+    : promptLines(prompts).join('\n') || 'No Chrome prompts found.',
   status,
 }
