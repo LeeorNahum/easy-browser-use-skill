@@ -273,6 +273,7 @@ namespace EasyBrowserUse.Helper
         {
             var appeared = new List<Seen>();
             var gone = new List<Seen>();
+            var changed = new List<Seen>();
             lock (gate)
             {
                 var now = Program.NowMs();
@@ -287,8 +288,11 @@ namespace EasyBrowserUse.Helper
                     Seen old;
                     if (seen.TryGetValue(kv.Key, out old))
                     {
-                        // A dialog's controls can arrive after its window, so its kind can change
-                        old.Title = kv.Value.Title; old.Kind = kv.Value.Kind; old.Browser = kv.Value.Browser;
+                        // A dialog's controls can arrive after its window, so its kind or owner can
+                        // change. The entry is replaced, never changed in place, and a change is reported.
+                        kv.Value.FirstSeen = old.FirstSeen;
+                        seen[kv.Key] = kv.Value;
+                        if (old.Kind != kv.Value.Kind || old.Browser != kv.Value.Browser) changed.Add(kv.Value);
                         continue;
                     }
                     // What was already open when the helper started has an unknown age, so it
@@ -308,6 +312,14 @@ namespace EasyBrowserUse.Helper
                     var filter = Program.AnsweringFilter;
                     data["answering"] = filter != null && filter(s);
                     emit(Program.Event("dialog.appeared", data));
+                }
+                foreach (var s in changed)
+                {
+                    if (s.Kind == "bubble") continue;
+                    var data = s.ToJson();
+                    var filter = Program.AnsweringFilter;
+                    data["answering"] = filter != null && filter(s);
+                    emit(Program.Event("dialog.changed", data));
                 }
                 foreach (var s in gone)
                 {
@@ -330,10 +342,14 @@ namespace EasyBrowserUse.Helper
                 object b; object items;
                 if (!d.TryGetValue("buttons", out b) || ((System.Collections.ICollection)b).Count == 0) return;
                 if (d.TryGetValue("items", out items)) return;
-                lock (reportedBubbles) reportedBubbles.Add(s.Hwnd);
                 d["kind"] = "prompt";
                 d["answering"] = false;
-                emit(Program.Event("dialog.appeared", d));
+                lock (gate)
+                {
+                    if (!seen.ContainsKey(s.Hwnd) || !Native.IsWindowVisible(s.Hwnd)) return;
+                    lock (reportedBubbles) reportedBubbles.Add(s.Hwnd);
+                    emit(Program.Event("dialog.appeared", d));
+                }
             });
         }
 
@@ -487,6 +503,7 @@ namespace EasyBrowserUse.Helper
             desktop = new Mutex(false, "Local\\easy-browser-use-helper-desktop", out created);
 
             watcher = new Watcher(Emit);
+            watcher.Poll();   // what is open now is the baseline, before the helper says it is ready
             watcher.Start();
 
             var ready = new Dictionary<string, object>();
@@ -611,13 +628,13 @@ namespace EasyBrowserUse.Helper
             bool held = false;
             try
             {
-                int wait = (int)Math.Min(Math.Max(Long(req, "timeoutMs", 15000), 1000), 30000);
-                var t0 = Environment.TickCount;
+                // One deadline for the whole request, set before waiting for the desktop
+                long limit = Long(req, "timeoutMs", 15000);
+                req["__deadline"] = (long)(Environment.TickCount + limit);
+                int wait = (int)Math.Min(Math.Max(limit - 500, 0), 30000);
                 try { held = desktop.WaitOne(wait); } catch (AbandonedMutexException) { held = true; }
                 if (!held) throw new HelperError("DESKTOP_BUSY", "Another helper held the desktop for " + wait + " ms");
-                // What the wait used comes off the request's own limit
-                var used = Environment.TickCount - t0;
-                if (req.ContainsKey("timeoutMs")) req["timeoutMs"] = Math.Max(1000, Long(req, "timeoutMs", 15000) - used);
+                NoUserOnlyPrompt();
                 return work();
             }
             finally { if (held) desktop.ReleaseMutex(); }

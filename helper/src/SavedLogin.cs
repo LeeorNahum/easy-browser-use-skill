@@ -37,18 +37,17 @@ namespace EasyBrowserUse.Helper
             result["window"] = Windows.Describe(browser);
             IntPtr previous = IntPtr.Zero;
             var started = Program.NowMs();
+            var point = FieldPoint(req, browser);
+            if (point == null) throw new HelperError("INVALID_ARGUMENT", "saved_login.pick needs field, the field's rect from page.rect");
 
             try
             {
                 // A list already open is taken only when it opened in the last few seconds, which is
                 // the extension having just focused the field. Otherwise the helper clicks the field
                 // itself and takes only a list that opens after that click.
-                var popup = FindList(watcher, browser, timeout, 300, started - RecentMs);
+                var popup = FindList(watcher, browser, timeout, 300, started - RecentMs, point);
                 if (popup == null)
                 {
-                    var point = FieldPoint(req, browser);
-                    if (point == null)
-                        throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome's saved-login list is not open, and no field position was given to open it. Click the field first, or pass field.");
                     previous = Native.GetForegroundWindow();
                     bool moved = Focus.Forward(browser);
                     result["broughtForward"] = moved;
@@ -56,13 +55,13 @@ namespace EasyBrowserUse.Helper
                     var clickedAt = Program.NowMs();
                     Input.ClickAt(browser, point[0], point[1]);
                     result["clickedField"] = true;
-                    popup = FindList(watcher, browser, timeout, openWait, clickedAt);
+                    popup = FindList(watcher, browser, timeout, openWait, clickedAt, point);
                     if (popup == null && Native.GetForegroundWindow() == browser && Input.PageAt(browser, point[0], point[1]))
                     {
                         // Chrome also opens the list on the down arrow in the field just clicked
                         Keys(browser, Input.VK_DOWN);
                         result["pressedDown"] = true;
-                        popup = FindList(watcher, browser, timeout, openWait, clickedAt);
+                        popup = FindList(watcher, browser, timeout, openWait, clickedAt, point);
                     }
                     if (popup == null)
                         throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome showed no saved-login list for the field. Chrome may have no saved login for this site, the field may not be a sign-in field, or another window took the front.")
@@ -125,6 +124,9 @@ namespace EasyBrowserUse.Helper
                         throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome closed its list before a login was chosen, so no key was sent. Try again.");
                     var now = Rows(popup.Hwnd, timeout);
                     var sel = now.FirstOrDefault(r => r.Selected);
+                    // Reading the rows takes a moment, so check again that the list is still there
+                    if (!Native.IsWindowVisible(popup.Hwnd))
+                        throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome closed its list before a login was chosen, so no key was sent. Try again.");
                     if (sel != null && sel.Name == target.Name)
                     {
                         Keys(browser, Input.VK_RETURN);
@@ -174,18 +176,29 @@ namespace EasyBrowserUse.Helper
 
         // Chrome's list is a popup owned by the browser window that holds a List with rows, first
         // seen no earlier than notBefore
-        static Seen FindList(Watcher watcher, IntPtr browser, int timeout, int waitMs, long notBefore)
+        static Seen FindList(Watcher watcher, IntPtr browser, int timeout, int waitMs, long notBefore, int[] field)
         {
             var until = Environment.TickCount + waitMs;
             while (true)
             {
-                foreach (var s in watcher.Snapshot().Where(x => x.Kind == "bubble" && x.Browser == browser && x.FirstSeen >= notBefore))
+                foreach (var s in watcher.Snapshot().Where(x => x.Kind == "bubble" && x.Browser == browser && x.FirstSeen >= notBefore && AtField(x.Hwnd, field)))
                 {
                     try { if (Rows(s.Hwnd, timeout).Count > 0) return s; } catch (HelperError) { }
                 }
                 if (Environment.TickCount >= until) return null;
                 Thread.Sleep(100);
             }
+        }
+
+        // Chrome opens its list right under the field, or above it near the bottom of the screen,
+        // starting near the field's left edge
+        static bool AtField(IntPtr popup, int[] field)
+        {
+            var r = Native.Rect(popup);
+            bool across = field[0] >= r[0] - 400 && field[0] <= r[0] + r[2] + 40;
+            bool below = r[1] >= field[1] - 10 && r[1] <= field[1] + 80;
+            bool above = r[1] + r[3] <= field[1] + 10 && r[1] + r[3] >= field[1] - 80;
+            return across && (below || above);
         }
 
         static List<Row> Rows(IntPtr popup, int timeout)
@@ -289,7 +302,10 @@ namespace EasyBrowserUse.Helper
         public static bool PageAt(IntPtr browser, int x, int y)
         {
             var under = WindowFromPoint(new POINT { X = x, Y = y });
-            return Windows.Root(under) == browser && (Native.Class(under) == "Chrome_RenderWidgetHostHWND" || under == browser || Native.Class(under) == "Intermediate D3D Window");
+            // Chrome may answer for its page area with the browser window itself or with a child.
+            // Its own popups, such as the address bar's list, are separate windows and fail this.
+            return under == browser || (Windows.Root(under) == browser &&
+                (Native.Class(under) == "Chrome_RenderWidgetHostHWND" || Native.Class(under) == "Intermediate D3D Window"));
         }
 
         // The page area is the largest visible Chrome_RenderWidgetHostHWND inside the window
@@ -316,7 +332,7 @@ namespace EasyBrowserUse.Helper
                 throw new HelperError("NO_FOCUS", "The Chrome window is not in front, so no click was sent");
             POINT was; GetCursorPos(out was);
             POINT at;
-            if (!SetCursorPos(x, y) || !GetCursorPos(out at) || at.X != x || at.Y != y || Native.GetForegroundWindow() != browser)
+            if (!SetCursorPos(x, y) || !GetCursorPos(out at) || at.X != x || at.Y != y || Native.GetForegroundWindow() != browser || !PageAt(browser, x, y))
             {
                 SetCursorPos(was.X, was.Y);
                 throw new HelperError("NO_FOCUS", "The pointer or the front window changed before the click, so no click was sent");
