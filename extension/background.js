@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.7';
+const BUILD = '3.0.0-2026-12-15.9';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -330,18 +330,50 @@ function openInAgentWindow(url, active) {
       try {
         await chrome.windows.get(agentWindowId);
         const tab = await chrome.tabs.create({ url, windowId: agentWindowId, active: !!active });
+        const win = await chrome.windows.get(agentWindowId).catch(() => null);
         if (active) await chrome.windows.update(agentWindowId, { state: 'normal', focused: true });
+        else if (win && win.state === 'minimized') await chrome.windows.update(agentWindowId, { state: 'normal', focused: false }).catch(() => {});
         return tab;
       } catch {
         await rememberAgentWindow(null);
       }
     }
-    const w = await chrome.windows.create({ url, type: 'normal', ...(active ? { focused: true } : { focused: false, state: 'minimized' }) });
+    // Not minimized: Chrome stops loading and running pages in a minimized window, so
+    // agents' pages there would never answer. The window opens without taking focus.
+    const w = await chrome.windows.create({ url, type: 'normal', focused: !!active });
     await rememberAgentWindow(w.id);
     return w.tabs[0];
   });
   agentWindowQueue = run.catch(() => {});
   return run;
+}
+
+// page.observe: arm the same hooks around a click someone else makes (the desktop
+// helper's real click), then report the same effect act reports.
+const observations = new Map();
+async function observe({ id, phase, transfer, dialogs, waitDownloadMs }) {
+  const tabId = Number(id);
+  if (phase === 'start') {
+    const arm = { ms: 20000, dialogs: dialogs === 'accept' ? 'accept' : 'dismiss' };
+    let before;
+    try {
+      before = await page(tabId, 'observeStart', { arm }, 0);
+    } catch (e) {
+      if (e.code !== 'NEED_HOOKS') throw e;
+      await injectHooks(tabId, 0);
+      before = await page(tabId, 'observeStart', { arm }, 0);
+    }
+    observations.set(tabId, { tabBefore: await getTab(tabId), t0: Date.now(), before });
+    return { observing: true };
+  }
+  if (phase === 'end') {
+    const o = observations.get(tabId);
+    if (!o) throw new Fail('INVALID_ARGUMENT', 'page.observe end came without a start for this tab.');
+    observations.delete(tabId);
+    return collect({ tabId, frameId: 0, tabBefore: o.tabBefore, t0: o.t0, did: { realClick: true }, before: o.before,
+      params: { transfer, waitDownloadMs: waitDownloadMs || 3000 }, deadline: Date.now() + 20000, isClick: true });
+  }
+  throw new Fail('INVALID_ARGUMENT', 'page.observe needs phase start or end.');
 }
 
 async function frameError(tabId) {
@@ -593,6 +625,13 @@ async function act(params) {
     acted = await page(tabId, 'act', { ...params, arm }, frameId, Math.min(PAGE_TIMEOUT_MS, left()));
   }
   const { did, before } = acted;
+  return collect({ tabId, frameId, tabBefore, t0, did, before, params, deadline, isClick });
+}
+
+// What followed an action: navigation, new tabs, downloads, dialogs, new text. Used after
+// the extension's own action, and after a real click the desktop helper made.
+async function collect({ tabId, frameId, tabBefore, t0, did, before, params, deadline, isClick }) {
+  const left = () => Math.max(500, deadline - Date.now());
 
   // From here the action has run. Whatever goes wrong next, the caller gets what is
   // known, marked partial, so it never repeats an action that already happened.
@@ -1056,6 +1095,7 @@ const OPS = {
   'page.read': readPage,
   'page.find': findInPage,
   'page.act': act,
+  'page.observe': observe,
   async 'page.rect'({ id, ref }) {
     if (refFrame(ref)) throw new Fail('UNSUPPORTED', `${ref} is inside a frame, and its position on screen cannot be given yet.`);
     const r = await page(Number(id), 'rect', { ref }, refFrame(ref));
@@ -1085,6 +1125,19 @@ const OPS = {
     await chrome.downloads.cancel(Number(downloadId));
     const [d] = await chrome.downloads.search({ id: Number(downloadId) });
     return { state: d ? d.state : 'gone' };
+  },
+  async 'agentWindow.state'({ state = 'minimized', focused = false }) {
+    await loadAgentWindow();
+    if (agentWindowId == null) return { none: true };
+    await chrome.windows.update(agentWindowId, { state, ...(state === 'minimized' ? {} : { focused }) });
+    const w = await chrome.windows.get(agentWindowId);
+    return { state: w.state, focused: w.focused };
+  },
+  async 'agentWindow.minimize'() {
+    await loadAgentWindow();
+    if (agentWindowId == null) return { minimized: false, none: true };
+    await chrome.windows.update(agentWindowId, { state: 'minimized' });
+    return { minimized: true, windowId: agentWindowId };
   },
   async 'extension.info'() {
     return { version: VERSION, build: BUILD, id: chrome.runtime.id, browser: navigator.userAgent };
