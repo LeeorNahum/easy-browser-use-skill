@@ -844,9 +844,9 @@ async function realClick(session, a) {
     if (place.tabActive === false) throw new ToolError('NOT_VISIBLE', `${tabRef(id)} could not be brought to the front of its window, so the mouse was not used.`);
     let done;
     try {
-      done = await helperCall('real_click', {
+      done = await helperCall('input.click', {
         window: { ...place.window, activeTabTitle: place.title },
-        rect: { ...place.rect, devicePixelRatio: place.devicePixelRatio },
+        target: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
       }, 20000);
     } catch (error) {
       // The window was already brought forward for the click, and the agent should know that
