@@ -31,21 +31,25 @@ async function registeredPath() {
 }
 
 if (process.platform !== 'win32') {
-  console.log('easy-browser-use 3 runs on Windows only for now.');
+  console.log('Easy Browser Use needs Windows. Run setup on the Windows computer that runs Chrome.');
   process.exit(1);
 }
 
 if (mode === 'remove') {
   await run(['delete', KEY, '/f']);
   for (const file of [manifestFile, launcherFile]) { try { unlinkSync(file); } catch {} }
-  console.log('Removed the native host registration and its files.');
+  if (await registeredPath()) {
+    console.log(`The native host is still registered. Check write access to ${KEY} and run node server/setup.mjs --remove again.`);
+    process.exit(1);
+  }
+  console.log('The native host is no longer registered.');
   process.exit(0);
 }
 
 const id = extensionId();
 if (mode === 'setup') {
   if (!id) {
-    console.log(`Missing: the extension id. ${join(repoDir, 'extension', 'extension-id.txt')} is not there.`);
+    console.log('The extension id is missing. Restore extension/extension-id.txt from this version of the skill and run setup again.');
     process.exit(1);
   }
   ensureStateDir();
@@ -59,34 +63,37 @@ if (mode === 'setup') {
     allowed_origins: [`chrome-extension://${id}/`],
   }, null, 2));
   const added = await run(['add', KEY, '/ve', '/t', 'REG_SZ', '/d', manifestFile, '/f']);
-  if (!added.ok) { console.log(`Missing: could not write ${KEY}.`); process.exit(1); }
+  if (!added.ok) { console.log(`Could not register the native host. Check write access to ${KEY} and run setup again.`); process.exit(1); }
 }
 
 // Check
 const missing = [];
-if (!(await chromePath())) missing.push('Chrome is not installed where Windows records it');
+if (!(await chromePath())) missing.push('Chrome could not be found. Check the Windows installation of Chrome and rerun setup.');
 const registered = await registeredPath();
-if (!registered) missing.push('the native host is not registered (run node server/setup.mjs)');
-else if (!existsSync(registered)) missing.push(`the native host manifest at ${registered} is gone (run node server/setup.mjs)`);
+if (!registered) missing.push('The native host is not registered. Run node server/setup.mjs.');
+else if (!existsSync(registered)) missing.push(`The native host manifest at ${registered} is missing. Run node server/setup.mjs.`);
 else {
   // A manifest or launcher that cannot be read is a stale registration, reported in one line like the rest
   let manifest, script;
   try { manifest = JSON.parse(readFileSync(registered, 'utf8')); script = readFileSync(manifest.path, 'utf8'); } catch {
-    missing.push(`the native host registration at ${registered} is stale or unreadable (run node server/setup.mjs)`);
+    missing.push(`The native host registration at ${registered} is stale or unreadable. Run node server/setup.mjs.`);
   }
   if (script !== undefined) {
-    if (!script.includes(join(serverDir, 'native-host.mjs'))) missing.push('the native host points at another copy of the skill (run node server/setup.mjs from this one)');
-    if (id && !manifest.allowed_origins?.includes(`chrome-extension://${id}/`)) missing.push('the native host allows another extension id (run node server/setup.mjs)');
+    if (!script.includes(join(serverDir, 'native-host.mjs'))) missing.push('The native host points at another copy of the skill. Run node server/setup.mjs from this copy.');
+    if (id && !manifest.allowed_origins?.includes(`chrome-extension://${id}/`)) missing.push('The native host expects a different extension id. Run node server/setup.mjs.');
   }
 }
-if (!id) missing.push('the extension id file is missing');
+if (!id) missing.push('The extension id is missing. Restore extension/extension-id.txt from this version of the skill and rerun setup.');
 
 const adapter = join(serverDir, 'adapter.mjs');
 // The registration lines only once nothing is missing, so nobody registers a tool that cannot work yet
-if (missing.length) { console.log(`Missing: ${missing.join('. ')}.`); process.exit(1); }
-console.log('Set up. Install the extension in Chrome if it is not there yet, then register the adapter in each harness:');
+if (missing.length) { console.log(missing.join(' ')); process.exit(1); }
+console.log('Native host registered. In the everyday Chrome profile, check chrome://extensions for Easy Browser Use.');
+console.log(`If missing, turn on Developer mode and use Load unpacked to select "${join(repoDir, 'extension')}".`);
+console.log('Run the command for each harness you use.');
 console.log(`  claude mcp add --scope user easy-browser-use -- node "${adapter}"`);
 console.log(`  codex mcp add easy-browser-use -- node "${adapter}"`);
-console.log('  then, in Codex\'s config.toml under [mcp_servers.easy-browser-use], add: default_tools_approval_mode = "approve"');
-console.log('  (without it Codex asks before each browser action, and codex exec cancels those calls)');
+console.log('For Codex, add this line under [mcp_servers.easy-browser-use] in config.toml so codex exec can run actions without a prompt.');
+console.log('  default_tools_approval_mode = "approve"');
+console.log('Reload the tools or start a new session. Run status, then list_tabs to check the profile.');
 process.exit(0);

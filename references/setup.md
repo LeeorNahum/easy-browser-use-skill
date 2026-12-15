@@ -36,4 +36,4 @@ Run `node .\server\setup.mjs --check` to check registration without changing it.
 
 - **Tools missing.** Run `claude mcp get easy-browser-use` or `codex mcp get easy-browser-use` and check the adapter path. Reload the tools in the harness that lost them.
 - **Extension disconnected or familiar tabs missing.** Check the profile and extension in Chrome. If you moved the files, rerun setup from the new location, update the adapter path and reload the extension.
-- **Desktop helper unavailable.** Check `status` and `server.log` for the startup error. The helper writes additional details to `helper.log` when available. Both logs use the server's state folder, normally `%LOCALAPPDATA%\easy-browser-use\v3`.
+- **Desktop helper unavailable.** Page tools can still run. For real mouse clicks, saved logins, file dialogs and Chrome prompts, check `status` and `server.log` for the startup error. Additional details may appear in `helper.log`. Both logs use the server's state folder, normally `%LOCALAPPDATA%\easy-browser-use\v3`.
