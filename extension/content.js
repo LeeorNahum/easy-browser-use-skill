@@ -3,7 +3,7 @@
 // no-op, so element refs live as long as the document does, across server and worker
 // restarts. Nothing here uses page timers, since a background tab throttles them.
 (() => {
-  const BUILD = '3.0.0-2026-12-15.11';
+  const BUILD = '3.0.0-2026-12-15.12';
   // A page keeps the content script it was first given. When the extension is newer,
   // this copy takes over and the old one's refs are dropped.
   if (globalThis.__ebu && globalThis.__ebu.build === BUILD) return;
@@ -584,10 +584,7 @@
     if (!inView) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   }
 
-  function hitTarget(el) {
-    const { x, y, r } = center(el);
-    if (r.width === 0 || r.height === 0) throw new Fail('NOT_INTERACTABLE', `${describe(el)} has no size on the page, so it cannot be clicked. It may be hidden.`);
-    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return { target: el, x, y, offscreen: true };
+  function hitAt(el, x, y) {
     let hit = document.elementFromPoint(x, y);
     while (hit && hit.shadowRoot) {
       const inner = hit.shadowRoot.elementFromPoint(x, y);
@@ -599,7 +596,26 @@
     // A label for the control, or an element the control contains, counts as the control.
     if (hit.tagName === 'LABEL' && hit.control === el) return { target: hit, x, y };
     if (hit.contains(el)) return { target: el, x, y };
-    return { target: el, x, y, coveredBy: describe(hit) || hit.tagName.toLowerCase() };
+    return { target: el, x, y, coveredBy: hit };
+  }
+
+  function hitTarget(el) {
+    const { x, y, r } = center(el);
+    if (r.width === 0 || r.height === 0) throw new Fail('NOT_INTERACTABLE', `${describe(el)} has no size on the page, so it cannot be clicked. It may be hidden.`);
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return { target: el, x, y, offscreen: true };
+    const first = hitAt(el, x, y);
+    if (!first.coveredBy) return first;
+    // A badge or icon laid over part of a link covers only that part: try other points
+    // across each line of the element before calling it covered.
+    for (const rect of el.getClientRects()) {
+      for (const fx of [0.15, 0.35, 0.65, 0.85]) {
+        const px = rect.left + rect.width * fx, py = rect.top + rect.height / 2;
+        if (px < 0 || py < 0 || px > innerWidth || py > innerHeight) continue;
+        const h = hitAt(el, px, py);
+        if (!h.coveredBy) return h;
+      }
+    }
+    return { target: el, x, y, coveredBy: describe(first.coveredBy) || first.coveredBy.tagName.toLowerCase() };
   }
 
   function mouse(target, type, x, y, extra = {}) {
@@ -1128,7 +1144,7 @@
 
   function evalWatch(w) {
     const u = w.until;
-    if (u.text != null && textNow().toLowerCase().includes(String(u.text).toLowerCase())) return `text "${clean(u.text, 60)}" appeared`;
+    if (u.text != null && textNow().toLowerCase().includes(String(u.text).toLowerCase())) return w.armed ? `text "${clean(u.text, 60)}" appeared` : `text "${clean(u.text, 60)}" was already on the page`;
     if (u.textGone != null && !textNow().toLowerCase().includes(String(u.textGone).toLowerCase())) return `text "${clean(u.textGone, 60)}" is gone`;
     if (u.ref) {
       try {
@@ -1173,6 +1189,7 @@
     watchers.set(watch, w);
     const what = evalWatch(w);
     if (what) w.fired = what;
+    w.armed = true;
     return { fired: w.fired, baseline: w.baseline };
   }
 
