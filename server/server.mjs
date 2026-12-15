@@ -641,6 +641,7 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
     const clickPart = join(folder, `.ebu-${randomBytes(4).toString('hex')}.part`);
     const clickTransfer = openIncoming(clickPart);
     let r;
+    actionsInFlight++; // bytes the page builds may arrive under a transfer id of the extension's own
     try {
       r = await extRequest('download.click', { id, ref: a.ref, transfer: clickTransfer.id }, 45000);
     } catch (error) {
@@ -649,6 +650,19 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
       // Codes that say something specific (a timeout, a download that could be someone else's) keep their own name
       const keep = ['TIMEOUT', 'DOWNLOAD_AMBIGUOUS', 'TAB_NOT_FOUND', 'ELEMENT_NOT_FOUND', 'ELEMENT_STALE', 'NOT_INTERACTABLE', 'EXTENSION_NOT_CONNECTED'];
       throw new ToolError(keep.includes(error.code) ? error.code : 'DOWNLOAD_FAILED', `Fetching in the page failed (${fetchError.message}) and so did the click: ${error.detail ?? error.message}`, error.data);
+    } finally { actionsInFlight--; }
+    // The capture came under another transfer id, so its file went to Downloads first: move it where it was asked
+    if (r.transfer && r.how === 'page' && r.transfer !== clickTransfer.id) {
+      closeIncoming(clickTransfer, false);
+      dialog.cancel();
+      const caught = autoSaved.get(r.transfer);
+      if (!caught) throw new ToolError('DOWNLOAD_FAILED', 'The page built a file, but its bytes did not arrive, so nothing was saved.', { reason: 'capture_lost' });
+      if (caught.error) throw new ToolError('DOWNLOAD_FAILED', caught.error, { reason: 'empty_capture' });
+      autoSaved.delete(r.transfer);
+      const name = filename ?? basename(caught.saved);
+      if (unwantedPage(caught.saved, r.mime, name)) refusePage(caught.saved, name);
+      const target = dirname(caught.saved).toLowerCase() === folder.toLowerCase() && !filename ? caught.saved : moveFile(caught.saved, uniquePath(folder, name));
+      return { ...confirmFile(target, caught.bytes), how: 'click_capture' };
     }
     const keepPart = Boolean(r.transfer && r.how === 'page');
     closeIncoming(clickTransfer, keepPart);

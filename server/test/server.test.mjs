@@ -391,3 +391,21 @@ test('status names the build the server runs and warns when the extension runs t
   assert.ok(s.structuredContent.missing.some(m => m.includes('different builds')), JSON.stringify(s.structuredContent.missing));
   client.kill(); extension.stop();
 });
+
+test('a page-built file that arrives under the extension\'s own transfer id still reaches the named folder', async () => {
+  const { env, dir } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  extension.handlers['download.fetch'] = (p, reply, error) => error('NOT_A_LINK', 'e6 is a button');
+  extension.handlers['download.click'] = async (p, reply, error, fake) => {
+    await fake.request('file.chunk', { transfer: 'c1own', seq: 0, data: Buffer.from('a,b\n1,2\n').toString('base64'), last: true, name: 'export.csv', mime: 'text/csv' });
+    reply({ transfer: 'c1own', name: 'export.csv', bytes: 8, how: 'page' });
+  };
+  const folder = join(dir, 'out');
+  const r = await client.call('download', { tab: 't102', ref: 'e6', folder });
+  assert.ok(!r.isError, text(r));
+  assert.equal(readFileSync(join(folder, 'export.csv'), 'utf8'), 'a,b\n1,2\n');
+  assert.ok(!existsSync(join(env.EBU_DOWNLOADS, 'export.csv')));
+  client.kill(); extension.stop();
+});
