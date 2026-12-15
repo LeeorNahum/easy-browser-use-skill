@@ -3,9 +3,13 @@
 // no-op, so element refs live as long as the document does, across server and worker
 // restarts. Nothing here uses page timers, since a background tab throttles them.
 (() => {
-  if (globalThis.__ebu) return;
+  const BUILD = '3.0.0-2026-12-15.5';
+  // A page keeps the content script it was first given. When the extension is newer,
+  // this copy takes over and the old one's refs are dropped.
+  if (globalThis.__ebu && globalThis.__ebu.build === BUILD) return;
 
   const E = (globalThis.__ebu = {});
+  E.build = BUILD;
   const refs = new Map(); // ref -> { el: WeakRef, fp }
   const refOf = new WeakMap(); // element -> ref
   // Each document numbers its refs from its own random base, so a ref read on an earlier
@@ -493,14 +497,22 @@
   // this content script has an action armed count, and only a few of each.
   let armNonce = null;
   let armUntil = 0;
+  let armedAt = 0;
+  let savesBegun = 0;
   const MAX_CAPTURE_BYTES = 512 * 1024 * 1024;
-  const KINDS = new Set(['download', 'download-error', 'file-picker', 'popup-blocked', 'popup-opened', 'dialog']);
+  const KINDS = new Set(['download', 'download-pending', 'download-error', 'file-picker', 'popup-blocked', 'popup-opened', 'dialog']);
   const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : null);
 
   window.addEventListener('message', ev => {
     if (ev.source !== window || !ev.data || ev.data.__ebuHook !== true) return;
     const d = ev.data;
-    if (!armNonce || d.nonce !== armNonce || Date.now() > armUntil || !KINDS.has(d.kind)) return;
+    if (!armNonce || d.nonce !== armNonce || !KINDS.has(d.kind)) return;
+    // A save the page began while armed may finish later, so its bytes are taken for
+    // up to 30 s after arming. Everything else must arrive while armed.
+    const late = (d.kind === 'download' || d.kind === 'download-error') && savesBegun > 0 && Date.now() - armedAt < 30000;
+    if (Date.now() > armUntil && !late) return;
+    if (d.kind === 'download-pending') savesBegun++;
+    if (d.kind === 'download' || d.kind === 'download-error') savesBegun = Math.max(0, savesBegun - 1);
     if (pageEvents.length >= 20) return;
     if (d.kind === 'download') {
       if (!(d.buffer instanceof ArrayBuffer) || d.buffer.byteLength > MAX_CAPTURE_BYTES || pendingDownloads.length >= 5) return;
@@ -508,6 +520,8 @@
       const source = d.source === 'save picker' ? 'save picker' : 'link';
       pendingDownloads.push({ name, mime: str(d.mime, 100) || 'application/octet-stream', buffer: d.buffer, source });
       pageEvents.push({ kind: 'download', name, bytes: d.buffer.byteLength, source });
+    } else if (d.kind === 'download-pending') {
+      pageEvents.push({ kind: 'download-pending', source: d.source === 'save picker' ? 'save picker' : 'link' });
     } else if (d.kind === 'download-error') {
       pageEvents.push({ kind: 'download-error', message: str(d.message, 200) || 'failed' });
     } else if (d.kind === 'dialog') {
@@ -537,6 +551,8 @@
     linesBefore = pageLines();
     armNonce = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join('');
     armUntil = Date.now() + ms;
+    armedAt = Date.now();
+    savesBegun = 0;
     pageEvents.length = 0;
     pendingDownloads.length = 0;
     document.dispatchEvent(new CustomEvent('__ebu-arm', { detail: JSON.stringify({ arm: true, ms, nonce: armNonce, dialogs }) }));
@@ -628,7 +644,7 @@
       if (t && !['_self', '_parent', '_top'].includes(t) && /^https?:/i.test(a.href)) out.newTabLink = a.href;
     }
     const label = `${el.innerText || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''} ${a ? a.getAttribute('href') || '' : ''}`;
-    if ((a && a.hasAttribute('download')) || /download|save|export|\.(?!html?\b|php\b|aspx?\b|jsp\b)[a-z0-9]{1,5}\b/i.test(label)) out.mayDownload = true;
+    if ((a && a.hasAttribute('download')) || /download|save|export|generate|create file|print|pdf|csv|zip|backup|\.(?!html?\b|php\b|aspx?\b|jsp\b)[a-z0-9]{1,5}\b/i.test(label)) out.mayDownload = true;
     return out;
   }
 
@@ -958,8 +974,10 @@
 
   function fileFieldFor(el) {
     if (el.tagName === 'INPUT' && el.type === 'file') return el;
-    if (el.tagName === 'LABEL' && el.control && el.control.type === 'file') return el.control;
-    return el.querySelector('input[type=file]');
+    const label = el.tagName === 'LABEL' ? el : el.closest('label');
+    if (label && label.control && label.control.type === 'file') return label.control;
+    const inside = el.querySelectorAll('input[type=file]');
+    return inside.length === 1 ? inside[0] : null;
   }
 
   function setFiles(el, files, opts = {}) {
@@ -981,16 +999,12 @@
     }
     let input = fileFieldFor(el);
     let how = 'file field';
-    // A custom upload button usually hides the page's only file field near it: use that
-    // field without clicking anything.
+    // A control tied to a file field by the page itself: aria-controls, or a label's for.
     if (!input) {
-      for (let box = el.parentElement; box && !input; box = box.parentElement) {
-        const found = box.querySelectorAll('input[type=file]');
-        if (found.length === 1) input = found[0];
-        else if (found.length > 1) break;
-        if (box === document.body) break;
+      for (const id of (el.getAttribute('aria-controls') || '').split(/\s+/).filter(Boolean)) {
+        const t = document.getElementById(id);
+        if (t && t.tagName === 'INPUT' && t.type === 'file') { input = t; how = 'field the control names'; break; }
       }
-      if (input) how = 'field next to the button';
     }
     // Some pages make the field only when their button is clicked. Click only a control
     // whose own words say it picks files to send, never one that deletes, downloads or
@@ -1086,11 +1100,11 @@
 
   // Every file the page saved during the action, each in its own transfer named c...,
   // the prefix the server takes as a capture to save in Downloads.
-  async function sendCaptured() {
+  async function sendCaptured(first) {
     const out = [];
     while (pendingDownloads.length) {
       const d = pendingDownloads.shift();
-      const transfer = `c${Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join('')}`;
+      const transfer = first && !out.length ? first : `c${Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join('')}`;
       try {
         out.push({ transfer, ...(await streamOut(transfer, d)), source: d.source });
       } catch (e) {
@@ -1223,7 +1237,7 @@
     }
   }
   Object.assign(ops, {
-    async sendCaptured() { return sendCaptured(); },
+    async sendCaptured(p) { return sendCaptured(p && p.transfer); },
     async rect(p) { return rectOf(resolve(p.ref)); },
     async focusField(p) {
       const el = resolve(p.ref);
@@ -1253,7 +1267,7 @@
     try {
       const fn = ops[msg.op];
       if (!fn) throw new Fail('INVALID_ARGUMENT', `Unknown page op ${msg.op}.`);
-      return { ok: true, result: await fn(msg.params || {}) };
+      return { ok: true, build: BUILD, result: await fn(msg.params || {}) };
     } catch (e) {
       return { ok: false, error: { code: e.code || 'INTERNAL', message: e.message || String(e), ...(e.extra || {}) } };
     }
