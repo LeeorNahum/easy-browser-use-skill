@@ -461,7 +461,7 @@ async function page(tabId, op, params = {}, frameId = 0, timeoutMs = PAGE_TIMEOU
   const r = results && results[0] && results[0].result;
   if (!r || r.missing) throw new Fail('ELEMENT_STALE', 'The page navigated while the extension worked on it. Read the page again.');
   if (r.build && r.build !== BUILD && !params.__retried) {
-    if (r.build < BUILD) {
+    if (buildRank(r.build) < buildRank(BUILD)) {
       // The page holds an older content script: give it this one and run the op again.
       await ensureInjected(tabId, [frameId]);
       return page(tabId, op, { ...params, __retried: true }, frameId, Math.max(1000, deadline - Date.now()));
@@ -471,6 +471,12 @@ async function page(tabId, op, params = {}, frameId = 0, timeoutMs = PAGE_TIMEOU
   }
   if (!r.ok) throw new Fail(r.error.code, r.error.message);
   return r.result;
+}
+
+// Builds are 3.0.0-YYYY-MM-DD.N. Compared by date, then by N as a number.
+function buildRank(b) {
+  const m = /(\d{4})-(\d{2})-(\d{2})\.(\d+)$/.exec(b || '');
+  return m ? Number(`${m[1]}${m[2]}${m[3]}`) * 10000 + Number(m[4]) : 0;
 }
 
 async function reloadForNewerFiles(found) {
