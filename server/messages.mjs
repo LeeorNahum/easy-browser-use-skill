@@ -17,7 +17,7 @@ export const tools = {
   },
   open_tab: {
     title: 'Open a tab',
-    description: `Open a tab in the user's everyday Chrome. By default, agents share a window that starts minimized. Start here unless the task concerns an existing tab. ${route} ${cleanup}`,
+    description: `Open a tab in the user's everyday Chrome. By default, agents share a separate window that opens without taking focus. Start here unless the task concerns an existing tab. ${route} ${cleanup}`,
     args: {
       url: 'Full address to open.',
       new_window: 'Open a separate Chrome window in the same profile.',
@@ -272,7 +272,7 @@ function action(verb) {
     }
     const shown = promptLines(prompts)
     if (data.real && !data.effect?.newText?.length) {
-      lines.push('Only the address and title were checked on the page. Use read_page to verify the outcome.')
+      lines.push('Use read_page to verify the outcome before repeating the click.')
     } else if (!shown.length && lines.length === before) {
       const changed = (fields ?? [data]).map(item => item.effect?.changed)
       const observation = changed.some(Boolean) ? 'Page activity detected without a specific outcome.'

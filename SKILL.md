@@ -17,7 +17,7 @@ Search the harness's tools for `easy-browser-use` if they aren't visible. For in
 
 ## Working in a tab
 
-- For an existing tab, call `list_tabs`. Count within the intended window, check the title and URL, and say which tab you chose. Otherwise use `open_tab`. Agents share a window that starts minimized.
+- For an existing tab, call `list_tabs`. Count within the intended window, check the title and URL, and say which tab you chose. Otherwise use `open_tab`. By default, agents share a separate window that opens without taking focus.
 - For cleanup, close only tabs you opened. Use `keep_tab` to leave one for the user. Pass `user_tab: true` to `close_tab` only when the user asked you to close that specific tab. Another active agent's tab returns `TAB_NOT_OWNED` even with the flag.
 - Use `read_page` or `find` for references. Read again for a stale reference, or list tabs again if one disappeared.
 - Even a timed-out click can take effect. If nothing visible happens, check with `read_page` or `wait_for` and leave the result unconfirmed if still unclear. Use `click` with `real: true` only when the page says it refused the scripted click or needs a mouse click. This brings Chrome forward and briefly uses the mouse.
