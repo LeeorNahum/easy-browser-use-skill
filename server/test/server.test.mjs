@@ -151,10 +151,10 @@ test('a Save As nobody\'s action raised is left alone', async () => {
   const client = new Client(env);
   await client.init();
   const extension = new FakeExtension(env).start();
-  await client.call('status');
+  for (let i = 0; i < 25; i++) { const st = await client.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
   writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 78, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800] }));
-  await sleep(800);
-  const s = await client.call('status');
+  let s;
+  for (let i = 0; i < 25; i++) { s = await client.call('status'); if (s.structuredContent.dialogs.length) break; await sleep(200); }
   assert.equal(s.structuredContent.dialogs.length, 1);
   const helperLog = join(env.EBU_STATE_DIR, 'helper.log');
   assert.ok(!existsSync(helperLog) || !readFileSync(helperLog, 'utf8').includes('file_dialog.save'));
