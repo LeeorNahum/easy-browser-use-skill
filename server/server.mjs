@@ -324,8 +324,9 @@ async function onHelperEvent({ event, data }) {
   const live = [...expecting].filter(e => e.windowId === windowId && e.until > Date.now() && e.started <= dialog.at);
   // Actions in one window run one at a time, so the one still running is the likeliest owner. One that finished a
   // moment ago only owns the dialog when nothing else could.
+  // That preference is for prompts only: a Save As still needs exactly one action that could have raised it.
   const running = live.filter(e => !e.settled);
-  const owners = running.length ? running : live;
+  const owners = dialog.kind === 'prompt' && running.length ? running : live;
   if (waiters.length + owners.length !== 1) {
     // A prompt nobody can be sure of is named in the next result from this window, so a quick second click still
     // hears about it. A file dialog is never answered on a guess.
