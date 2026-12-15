@@ -3,7 +3,7 @@
 // no-op, so element refs live as long as the document does, across server and worker
 // restarts. Nothing here uses page timers, since a background tab throttles them.
 (() => {
-  const BUILD = '3.0.0-2026-12-15.6';
+  const BUILD = '3.0.0-2026-12-15.9';
   // A page keeps the content script it was first given. When the extension is newer,
   // this copy takes over and the old one's refs are dropped.
   if (globalThis.__ebu && globalThis.__ebu.build === BUILD) return;
@@ -1212,6 +1212,11 @@
       }
       const did = await doAction(el, p);
       return p.arm ? { did, before } : did;
+    },
+    async observeStart(p) {
+      if (!hooksPresent()) throw new Fail('NEED_HOOKS', 'The page hooks are not in this document yet.');
+      arm(p.arm.ms, p.arm.dialogs);
+      return pageState();
     },
     async events(p) {
       const out = pageEvents.splice(0);

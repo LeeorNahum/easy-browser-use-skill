@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.6';
+const BUILD = '3.0.0-2026-12-15.9';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -75,8 +75,9 @@ function connect() {
 
 // One id per run of Chrome, since tab and window ids start over when Chrome restarts.
 // Session storage keeps it while the worker sleeps and wakes. When session storage is
-// empty, either Chrome just started (a new id) or the extension was reloaded or updated
-// in a running Chrome (the same id, kept in local storage).
+// empty, the extension was either reloaded or updated in a running Chrome, or Chrome
+// itself just started. Tab ids tell the two apart: Chrome hands out new ones each run,
+// so a tab recorded earlier that is still open means the same run.
 let startupKind = null;
 let sessionPromise = null;
 function browserSession() {
@@ -84,17 +85,28 @@ function browserSession() {
   sessionPromise = (async () => {
     const cur = await chrome.storage.session.get('browserSession').catch(() => ({}));
     if (cur.browserSession) return cur.browserSession;
-    // Let onStartup or onInstalled say why the worker started.
-    for (let i = 0; i < 10 && !startupKind; i++) await sleep(50);
+    const saved = await chrome.storage.local.get(['browserSession', 'sessionTabs']).catch(() => ({}));
     let id = null;
-    if (startupKind === 'update') id = (await chrome.storage.local.get('browserSession').catch(() => ({}))).browserSession || null;
+    if (saved.browserSession && Array.isArray(saved.sessionTabs) && saved.sessionTabs.length) {
+      const live = await chrome.tabs.query({}).catch(() => []);
+      const now = new Set(live.map(t => `${t.id}:${t.windowId}`));
+      if (saved.sessionTabs.some(k => now.has(k))) id = saved.browserSession;
+    }
     if (!id) id = `b${crypto.getRandomValues(new Uint32Array(2)).join('')}`;
     await chrome.storage.session.set({ browserSession: id }).catch(() => {});
     await chrome.storage.local.set({ browserSession: id }).catch(() => {});
+    rememberSessionTabs();
     return id;
   })();
   return sessionPromise;
 }
+async function rememberSessionTabs() {
+  const live = await chrome.tabs.query({}).catch(() => []);
+  const keys = live.slice(-20).map(t => `${t.id}:${t.windowId}`);
+  await chrome.storage.local.set({ sessionTabs: keys }).catch(() => {});
+}
+chrome.tabs.onCreated.addListener(() => { rememberSessionTabs(); });
+chrome.tabs.onRemoved.addListener(() => { rememberSessionTabs(); });
 
 function scheduleReconnect(reason) {
   clearTimeout(reconnectTimer);
@@ -318,18 +330,50 @@ function openInAgentWindow(url, active) {
       try {
         await chrome.windows.get(agentWindowId);
         const tab = await chrome.tabs.create({ url, windowId: agentWindowId, active: !!active });
+        const win = await chrome.windows.get(agentWindowId).catch(() => null);
         if (active) await chrome.windows.update(agentWindowId, { state: 'normal', focused: true });
+        else if (win && win.state === 'minimized') await chrome.windows.update(agentWindowId, { state: 'normal', focused: false }).catch(() => {});
         return tab;
       } catch {
         await rememberAgentWindow(null);
       }
     }
-    const w = await chrome.windows.create({ url, type: 'normal', ...(active ? { focused: true } : { focused: false, state: 'minimized' }) });
+    // Not minimized: Chrome stops loading and running pages in a minimized window, so
+    // agents' pages there would never answer. The window opens without taking focus.
+    const w = await chrome.windows.create({ url, type: 'normal', focused: !!active });
     await rememberAgentWindow(w.id);
     return w.tabs[0];
   });
   agentWindowQueue = run.catch(() => {});
   return run;
+}
+
+// page.observe: arm the same hooks around a click someone else makes (the desktop
+// helper's real click), then report the same effect act reports.
+const observations = new Map();
+async function observe({ id, phase, transfer, dialogs, waitDownloadMs }) {
+  const tabId = Number(id);
+  if (phase === 'start') {
+    const arm = { ms: 20000, dialogs: dialogs === 'accept' ? 'accept' : 'dismiss' };
+    let before;
+    try {
+      before = await page(tabId, 'observeStart', { arm }, 0);
+    } catch (e) {
+      if (e.code !== 'NEED_HOOKS') throw e;
+      await injectHooks(tabId, 0);
+      before = await page(tabId, 'observeStart', { arm }, 0);
+    }
+    observations.set(tabId, { tabBefore: await getTab(tabId), t0: Date.now(), before });
+    return { observing: true };
+  }
+  if (phase === 'end') {
+    const o = observations.get(tabId);
+    if (!o) throw new Fail('INVALID_ARGUMENT', 'page.observe end came without a start for this tab.');
+    observations.delete(tabId);
+    return collect({ tabId, frameId: 0, tabBefore: o.tabBefore, t0: o.t0, did: { realClick: true }, before: o.before,
+      params: { transfer, waitDownloadMs: waitDownloadMs || 3000 }, deadline: Date.now() + 20000, isClick: true });
+  }
+  throw new Fail('INVALID_ARGUMENT', 'page.observe needs phase start or end.');
 }
 
 async function frameError(tabId) {
@@ -581,6 +625,13 @@ async function act(params) {
     acted = await page(tabId, 'act', { ...params, arm }, frameId, Math.min(PAGE_TIMEOUT_MS, left()));
   }
   const { did, before } = acted;
+  return collect({ tabId, frameId, tabBefore, t0, did, before, params, deadline, isClick });
+}
+
+// What followed an action: navigation, new tabs, downloads, dialogs, new text. Used after
+// the extension's own action, and after a real click the desktop helper made.
+async function collect({ tabId, frameId, tabBefore, t0, did, before, params, deadline, isClick }) {
+  const left = () => Math.max(500, deadline - Date.now());
 
   // From here the action has run. Whatever goes wrong next, the caller gets what is
   // known, marked partial, so it never repeats an action that already happened.
@@ -1044,6 +1095,7 @@ const OPS = {
   'page.read': readPage,
   'page.find': findInPage,
   'page.act': act,
+  'page.observe': observe,
   async 'page.rect'({ id, ref }) {
     if (refFrame(ref)) throw new Fail('UNSUPPORTED', `${ref} is inside a frame, and its position on screen cannot be given yet.`);
     const r = await page(Number(id), 'rect', { ref }, refFrame(ref));
@@ -1073,6 +1125,19 @@ const OPS = {
     await chrome.downloads.cancel(Number(downloadId));
     const [d] = await chrome.downloads.search({ id: Number(downloadId) });
     return { state: d ? d.state : 'gone' };
+  },
+  async 'agentWindow.state'({ state = 'minimized', focused = false }) {
+    await loadAgentWindow();
+    if (agentWindowId == null) return { none: true };
+    await chrome.windows.update(agentWindowId, { state, ...(state === 'minimized' ? {} : { focused }) });
+    const w = await chrome.windows.get(agentWindowId);
+    return { state: w.state, focused: w.focused };
+  },
+  async 'agentWindow.minimize'() {
+    await loadAgentWindow();
+    if (agentWindowId == null) return { minimized: false, none: true };
+    await chrome.windows.update(agentWindowId, { state: 'minimized' });
+    return { minimized: true, windowId: agentWindowId };
   },
   async 'extension.info'() {
     return { version: VERSION, build: BUILD, id: chrome.runtime.id, browser: navigator.userAgent };
