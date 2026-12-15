@@ -281,10 +281,12 @@ const describeWindow = w => {
 async function chromeWindowOf(dialog) {
   if (!dialog.window) return undefined;
   try {
-    const { windows = [] } = await extRequest('tabs.list', {}, 5000);
+    // His Chrome can take several seconds to answer when it is busy, and a timeout here would leave a Save As unseen
+    const { windows = [] } = await extRequest('tabs.list', {}, 15000);
     const hits = windows.filter(w => sameWindow(dialog.window, describeWindow(w)));
+    if (hits.length !== 1) log('dialog window not tied', hits.length, dialog.window, windows.map(describeWindow));
     return hits.length === 1 ? hits[0].id : undefined;
-  } catch { return undefined; }
+  } catch (error) { log('dialog window lookup failed', error.message); return undefined; }
 }
 
 // Actions that can raise a dialog run one at a time per Chrome window, so a dialog in a window has at most one
@@ -395,7 +397,7 @@ function waitForDialog(kind, ms, win) {
 
 // The Chrome window a tab is in: its id, and its bounds, state and active tab's title, as the helper can find it
 async function windowOf(id) {
-  const { windows = [] } = await extRequest('tabs.list', {}, 5000);
+  const { windows = [] } = await extRequest('tabs.list', {}, 15000);
   const w = windows.find(x => (x.tabs ?? []).some(t => t.id === id));
   const win = w && describeWindow(w);
   if (win && typeof win.activeTabTitle === 'string' && (win.state === 'minimized' || [win.left, win.top, win.width, win.height].every(Number.isFinite))) return win;
@@ -494,7 +496,9 @@ const handlers1 = {
   },
 
   async open_tab(session, a) {
-    const r = await extRequest('tabs.open', { url: a.url, newWindow: Boolean(a.new_window), active: Boolean(a.focus) });
+    // By default a background tab in the window he used last. where: "agents" asks for the shared agents' window,
+    // and new_window wins over both.
+    const r = await extRequest('tabs.open', { url: a.url, newWindow: Boolean(a.new_window), active: Boolean(a.focus), ...(a.where === 'agents' && !a.new_window ? { where: 'agents' } : {}) });
     owners.set(r.id, { session, opened: Date.now() });
     saveState();
     if (a.focus) await extRequest('tabs.activate', { id: r.id, focusWindow: true }).catch(() => {});

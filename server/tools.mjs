@@ -10,7 +10,7 @@ const ref = { type: 'string', pattern: '^(f\\d+)?e\\d+$' }; // e14, or f3e14 for
 // readOnly: reads and changes nothing. openWorld: reaches the web.
 const specs = {
   list_tabs: { args: {}, readOnly: true },
-  open_tab: { args: { url: str, new_window: bool, focus: bool }, required: ['url'], openWorld: true },
+  open_tab: { args: { url: str, new_window: bool, focus: bool, where: { type: 'string', enum: ['agents'] } }, required: ['url'], openWorld: true },
   close_tab: { args: { tab, user_tab: bool }, required: ['tab'], destructive: true },
   keep_tab: { args: { tab }, required: ['tab'], idempotent: true },
   focus_tab: { args: { tab }, required: ['tab'], idempotent: true },
