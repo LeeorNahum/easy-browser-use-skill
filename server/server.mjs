@@ -981,7 +981,7 @@ async function realClick(session, a) {
     };
     log('real click asks the helper', request);
     // The extension watches the page around a click it does not make itself, as it does around its own
-    const observing = await extRequest('page.observe', { id, phase: 'start' }, 10000).then(() => true, () => false);
+    const observing = await extRequest('page.observe', { id, phase: 'start', ...(a.confirm_dialogs === true ? { dialogs: 'accept' } : {}) }, 10000).then(() => true, () => false);
     try {
       done = await helperCall('input.click', request, 20000);
       log('real click done', done);
