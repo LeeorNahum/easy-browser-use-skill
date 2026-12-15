@@ -385,7 +385,8 @@ test('status names the build the server runs and warns when the extension runs t
   const extension = new FakeExtension(env).start();
   extension.helloExtra = { build: 'abc1234', contentBuild: 'def5678' };
   extension.send({ type: 'hello', extension: '3.0.0', browser: 'FakeChrome/1', browserSession: 'b1', build: 'abc1234', contentBuild: 'def5678' });
-  const s = await client.call('status');
+  let s;
+  for (let i = 0; i < 25; i++) { s = await client.call('status'); if (s.structuredContent.extension.build) break; await sleep(200); }
   assert.match(s.structuredContent.server.build, /^([0-9a-f]{7}|3\.\d+\.\d+)$/);
   assert.equal(s.structuredContent.extension.build, 'abc1234');
   assert.ok(s.structuredContent.missing.some(m => m.includes('different builds')), JSON.stringify(s.structuredContent.missing));
@@ -407,5 +408,25 @@ test('a page-built file that arrives under the extension\'s own transfer id stil
   assert.ok(!r.isError, text(r));
   assert.equal(readFileSync(join(folder, 'export.csv'), 'utf8'), 'a,b\n1,2\n');
   assert.ok(!existsSync(join(env.EBU_DOWNLOADS, 'export.csv')));
+  client.kill(); extension.stop();
+});
+
+test('a click that raises a Chrome bubble in its window names it, with its whole text', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  for (let i = 0; i < 25; i++) { const st = await client.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
+  extension.handlers['page.act'] = async (p, reply) => {
+    writeFileSync(env.EBU_FAKE_PROMPTS, JSON.stringify([
+      { kind: 'bubble', title: 'http://127.0.0.1:47391 wants to', text: ['http://127.0.0.1:47391 wants to', 'Download multiple files'], buttons: ['Block', 'Allow'], firstSeen: Date.now(), window: { id: 77, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800] } },
+      { kind: 'bubble', title: 'Elsewhere', firstSeen: Date.now(), window: { id: 79, title: 'Mail - Google Chrome', rect: [1920, 0, 1000, 800] } },
+    ]));
+    reply({ effect: { did: 'clicked' } });
+  };
+  const r = await client.call('click', { tab: 't102', ref: 'e3' });
+  assert.ok(!r.isError, text(r));
+  assert.equal(r.structuredContent.prompts?.length, 1, JSON.stringify(r.structuredContent));
+  assert.match(r.structuredContent.prompts[0].text, /Download multiple files/);
   client.kill(); extension.stop();
 });
