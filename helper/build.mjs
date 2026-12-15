@@ -62,9 +62,42 @@ export async function ensureHelper() {
         else resolve();
       });
     });
-    try { fs.renameSync(tmp, dir); } catch (e) { if (!fs.existsSync(exe)) throw e; }
+    try {
+      fs.renameSync(tmp, dir);
+    } catch (e) {
+      // The folder exists already: another build won, or the exe was removed from it, for
+      // example by antivirus. Move the new exe in under a unique name, then rename it into place.
+      if (!fs.existsSync(exe)) {
+        fs.mkdirSync(dir, { recursive: true });
+        const part = path.join(dir, `ebu-helper.${randomUUID().slice(0, 8)}.part`);
+        fs.copyFileSync(path.join(tmp, 'ebu-helper.exe'), part);
+        for (let i = 0; ; i++) {
+          try { fs.renameSync(part, exe); break; } catch (err) {
+            if (fs.existsSync(exe)) { fs.rmSync(part, { force: true }); break; }
+            if (i >= 5) { fs.rmSync(part, { force: true }); throw err; }
+            await new Promise((r) => setTimeout(r, 200));
+          }
+        }
+      }
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+  prune(path.dirname(dir), path.basename(dir));
   return exe;
+}
+
+// Removes builds of older sources and folders left by a build that was killed. A build still
+// running holds its exe open, so removing it fails and it is left for next time.
+function prune(base, keep) {
+  for (const name of fs.readdirSync(base)) {
+    if (name === keep) continue;
+    const full = path.join(base, name);
+    try {
+      if (name.endsWith('.tmp') && Date.now() - fs.statSync(full).mtimeMs < 3600000) continue;
+      const exe = path.join(full, 'ebu-helper.exe');
+      if (fs.existsSync(exe)) fs.renameSync(exe, `${exe}.old`); // fails while that helper runs
+      fs.rmSync(full, { recursive: true, force: true });
+    } catch {}
+  }
 }

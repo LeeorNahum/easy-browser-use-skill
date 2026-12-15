@@ -97,49 +97,36 @@ namespace EasyBrowserUse.Helper
         }
     }
 
-    // Processes that show the Windows prompts a browser can raise. Names cached per process id.
-    static class SystemProcs
+    // A process's image name by its id, cached for a few seconds per id, since the watcher asks
+    // four times a second and listing every process costs far more
+    static class Procs
     {
-        static readonly string[] Names = { "PickerHost", "CredentialUIBroker" };
-        static readonly Dictionary<uint, bool> cache = new Dictionary<uint, bool>();
-        public static bool Is(uint pid)
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder name, ref int size);
+        static readonly Dictionary<uint, KeyValuePair<string, int>> cache = new Dictionary<uint, KeyValuePair<string, int>>();
+        public static string ChromeName = "chrome";
+
+        public static string Name(uint pid)
         {
             lock (cache)
             {
-                bool v;
-                if (cache.TryGetValue(pid, out v)) return v;
-                try { using (var p = Process.GetProcessById((int)pid)) v = Names.Contains(p.ProcessName, StringComparer.OrdinalIgnoreCase); }
-                catch { v = false; }
-                if (cache.Count > 4096) cache.Clear();
-                cache[pid] = v;
-                return v;
-            }
-        }
-    }
-
-    // Which processes are Chrome. Cached for a second, since the watcher asks often.
-    static class ChromeProcs
-    {
-        static HashSet<uint> cache = new HashSet<uint>();
-        static DateTime at = DateTime.MinValue;
-        public static string Name = "chrome";
-        static readonly object gate = new object();
-        public static bool Is(uint pid)
-        {
-            lock (gate)
-            {
-                if ((DateTime.UtcNow - at).TotalMilliseconds > 1000 || !cache.Contains(pid))
+                KeyValuePair<string, int> hit;
+                if (cache.TryGetValue(pid, out hit) && Environment.TickCount - hit.Value < 5000) return hit.Key;
+                string name = "";
+                var h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+                if (h != IntPtr.Zero)
                 {
-                    if ((DateTime.UtcNow - at).TotalMilliseconds > 150)
-                    {
-                        var set = new HashSet<uint>();
-                        foreach (var p in Process.GetProcessesByName(Name)) { set.Add((uint)p.Id); p.Dispose(); }
-                        cache = set; at = DateTime.UtcNow;
-                    }
+                    var sb = new StringBuilder(1024); int size = sb.Capacity;
+                    if (QueryFullProcessImageName(h, 0, sb, ref size)) name = Path.GetFileNameWithoutExtension(sb.ToString());
+                    CloseHandle(h);
                 }
-                return cache.Contains(pid);
+                if (cache.Count > 4096) cache.Clear();
+                cache[pid] = new KeyValuePair<string, int>(name, Environment.TickCount);
+                return name;
             }
         }
+        public static bool IsChrome(uint pid) { return string.Equals(Name(pid), ChromeName, StringComparison.OrdinalIgnoreCase); }
     }
 
     // A native window Chrome owns that is not a browser window: a file dialog, a box over one,
@@ -147,7 +134,8 @@ namespace EasyBrowserUse.Helper
     sealed class Seen
     {
         public IntPtr Hwnd;
-        public string Kind;      // save, open, folder, box, bubble
+        public string Kind;      // save, open, folder, box, bubble, system, credential
+        public string Process;   // set for system and credential prompts
         public string Title;
         public IntPtr Browser;   // the browser window it belongs to, when known
         public long FirstSeen;   // Unix ms
@@ -155,7 +143,8 @@ namespace EasyBrowserUse.Helper
         {
             var d = new Dictionary<string, object>();
             d["id"] = Hwnd.ToInt64();
-            d["kind"] = Kind;
+            d["kind"] = Kind == "bubble" ? "prompt" : Kind;
+            if (Process != null) d["process"] = Process;
             d["title"] = Title;
             d["firstSeen"] = FirstSeen;
             if (Browser != IntPtr.Zero) { d["window"] = Windows.Describe(Browser); }
@@ -168,7 +157,7 @@ namespace EasyBrowserUse.Helper
     {
         public const string BrowserClass = "Chrome_WidgetWin_1";
 
-        public static bool IsChrome(IntPtr h) { return ChromeProcs.Is(Native.Pid(h)); }
+        public static bool IsChrome(IntPtr h) { return Procs.IsChrome(Native.Pid(h)); }
 
         // A browser window: a visible, unowned Chrome_WidgetWin_1 window of Chrome with a title.
         public static bool IsBrowser(IntPtr h)
@@ -187,6 +176,7 @@ namespace EasyBrowserUse.Helper
             var d = new Dictionary<string, object>();
             d["id"] = h.ToInt64();
             d["title"] = Native.Text(h);
+            d["chromePid"] = (long)Native.Pid(h);
             d["rect"] = Native.Rect(h);
             d["minimized"] = Native.IsIconic(h);
             d["foreground"] = Native.GetForegroundWindow() == h;
@@ -203,15 +193,23 @@ namespace EasyBrowserUse.Helper
         public static Seen Classify(IntPtr h)
         {
             if (!Native.IsWindowVisible(h)) return null;
-            if (!IsChrome(h))
+            // The class first, since it costs nothing, then the process for the few that qualify
+            string cls = Native.Class(h);
+            bool chromeClass = cls == "#32770" || cls.StartsWith("Chrome_WidgetWin_");
+            if (!chromeClass && cls != "Credential Dialog Xaml Host" && cls != "Shell_SystemDialog") return null;
+            var proc = Procs.Name(Native.Pid(h));
+            if (!string.Equals(proc, Procs.ChromeName, StringComparison.OrdinalIgnoreCase))
             {
-                // Windows' own prompts that Chrome raises: location consent, and the Windows
-                // Security dialog for passkeys and security keys
-                if (SystemProcs.Is(Native.Pid(h)) && Native.Text(h).Length > 0)
-                    return new Seen { Hwnd = h, Kind = "system", Title = Native.Text(h) };
+                // Windows' own prompts. A sign-in prompt only the user can answer, such as Windows
+                // Security, and the location consent prompt. Windows does not say which program
+                // raised either.
+                if (Native.Text(h).Length == 0) return null;
+                if (string.Equals(proc, "CredentialUIBroker", StringComparison.OrdinalIgnoreCase) || string.Equals(proc, "consent", StringComparison.OrdinalIgnoreCase))
+                    return new Seen { Hwnd = h, Kind = "credential", Title = Native.Text(h), Process = proc };
+                if (string.Equals(proc, "PickerHost", StringComparison.OrdinalIgnoreCase))
+                    return new Seen { Hwnd = h, Kind = "system", Title = Native.Text(h), Process = proc };
                 return null;
             }
-            string cls = Native.Class(h);
             IntPtr owner = Native.GetWindow(h, Native.GW_OWNER);
             if (cls == "#32770")
             {
@@ -246,12 +244,14 @@ namespace EasyBrowserUse.Helper
     }
 
     // Polls the desktop four times a second for native Chrome windows, remembers when each was
-    // first seen, and reports each one that appears or goes.
+    // first seen, and reports each one that appears or goes. One poll runs at a time.
     sealed class Watcher
     {
         readonly Dictionary<IntPtr, Seen> seen = new Dictionary<IntPtr, Seen>();
+        readonly HashSet<IntPtr> reportedBubbles = new HashSet<IntPtr>();
         readonly object gate = new object();
         readonly Action<Dictionary<string, object>> emit;
+        bool first = true;
         public Watcher(Action<Dictionary<string, object>> emit) { this.emit = emit; }
 
         public void Start()
@@ -271,45 +271,87 @@ namespace EasyBrowserUse.Helper
 
         public void Poll()
         {
-            var now = Program.NowMs();
-            var current = new Dictionary<IntPtr, Seen>();
-            foreach (var h in Native.TopWindows())
-            {
-                var s = Classify(h);
-                if (s != null) current[h] = s;
-            }
             var appeared = new List<Seen>();
             var gone = new List<Seen>();
+            var changed = new List<Seen>();
             lock (gate)
             {
+                var now = Program.NowMs();
+                var current = new Dictionary<IntPtr, Seen>();
+                foreach (var h in Native.TopWindows())
+                {
+                    var s = Windows.Classify(h);
+                    if (s != null) current[h] = s;
+                }
                 foreach (var kv in current)
                 {
                     Seen old;
-                    if (seen.TryGetValue(kv.Key, out old)) { old.Title = kv.Value.Title; continue; }
-                    kv.Value.FirstSeen = now;
+                    if (seen.TryGetValue(kv.Key, out old))
+                    {
+                        // A dialog's controls can arrive after its window, so its kind or owner can
+                        // change. The entry is replaced, never changed in place, and a change is reported.
+                        kv.Value.FirstSeen = old.FirstSeen;
+                        seen[kv.Key] = kv.Value;
+                        if (old.Kind != kv.Value.Kind || old.Browser != kv.Value.Browser) changed.Add(kv.Value);
+                        continue;
+                    }
+                    // What was already open when the helper started has an unknown age, so it
+                    // never counts as appearing after a click
+                    kv.Value.FirstSeen = first ? 0 : now;
                     seen[kv.Key] = kv.Value;
-                    appeared.Add(kv.Value);
+                    if (!first) appeared.Add(kv.Value);
                 }
                 foreach (var k in seen.Keys.ToList())
                     if (!current.ContainsKey(k)) { gone.Add(seen[k]); seen.Remove(k); }
-            }
-            foreach (var s in appeared)
-            {
-                if (s.Kind == "bubble" && !Program.ReportBubbles) continue;
-                var data = s.ToJson();
-                var answering = Program.Answering;
-                data["answering"] = answering != null && (answering == s.Kind || (answering == "open" && s.Kind == "folder"));
-                emit(Program.Event("dialog.appeared", data));
-            }
-            foreach (var s in gone)
-            {
-                if (s.Kind == "bubble" && !Program.ReportBubbles) continue;
-                var data = new Dictionary<string, object>(); data["id"] = s.Hwnd.ToInt64(); data["kind"] = s.Kind; data["title"] = s.Title;
-                emit(Program.Event("dialog.gone", data));
+                first = false;
+
+                foreach (var s in appeared)
+                {
+                    if (s.Kind == "bubble") { if (Program.ReportBubbles) QueueBubble(s); continue; }
+                    var data = s.ToJson();
+                    var filter = Program.AnsweringFilter;
+                    data["answering"] = filter != null && filter(s);
+                    emit(Program.Event("dialog.appeared", data));
+                }
+                foreach (var s in changed)
+                {
+                    if (s.Kind == "bubble") continue;
+                    var data = s.ToJson();
+                    var filter = Program.AnsweringFilter;
+                    data["answering"] = filter != null && filter(s);
+                    emit(Program.Event("dialog.changed", data));
+                }
+                foreach (var s in gone)
+                {
+                    if (s.Kind == "bubble") { lock (reportedBubbles) if (!reportedBubbles.Remove(s.Hwnd)) continue; }
+                    var data = new Dictionary<string, object>(); data["id"] = s.Hwnd.ToInt64(); data["kind"] = s.Kind == "bubble" ? "prompt" : s.Kind; data["title"] = s.Title;
+                    emit(Program.Event("dialog.gone", data));
+                }
             }
         }
 
-        static Seen Classify(IntPtr h) { return Windows.Classify(h); }
+        // A bubble is reported only once it has settled and shows buttons: a permission request,
+        // a save-password offer, a restore-pages prompt. Tab previews and suggestion lists are not.
+        void QueueBubble(Seen s)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Thread.Sleep(300);
+                if (!Native.IsWindow(s.Hwnd) || !Native.IsWindowVisible(s.Hwnd)) return;
+                var d = Prompts.Read(s, 1500, false);
+                object b; object items;
+                if (!d.TryGetValue("buttons", out b) || ((System.Collections.ICollection)b).Count == 0) return;
+                if (d.TryGetValue("items", out items)) return;
+                d["kind"] = "prompt";
+                d["answering"] = false;
+                lock (gate)
+                {
+                    if (!seen.ContainsKey(s.Hwnd) || !Native.IsWindowVisible(s.Hwnd)) return;
+                    lock (reportedBubbles) reportedBubbles.Add(s.Hwnd);
+                    emit(Program.Event("dialog.appeared", d));
+                }
+            });
+        }
 
         public List<Seen> Snapshot()
         {
@@ -326,7 +368,24 @@ namespace EasyBrowserUse.Helper
         static int abandoned;
         public const int MaxAbandoned = 4;
 
-        public static T Run<T>(string what, int ms, Func<T> work)
+        // For a call that changes something, such as pressing a button: if it times out, it may still
+        // act later, so the helper replies that the outcome is unknown and then exits, which ends it
+        public static T Act<T>(string what, int ms, Func<T> work)
+        {
+            try { return Run(what, ms, work); }
+            catch (HelperError e)
+            {
+                if (e.Code != "TIMEOUT") throw;
+                Program.ExitAfterReply = true;
+                throw new HelperError("TIMEOUT", what + " did not answer within " + ms + " ms, so whether it acted is unknown. The helper restarts. Check the page and prompts.list before trying again.")
+                    .With("outcomeUnknown", true);
+            }
+        }
+
+        public static T Run<T>(string what, int ms, Func<T> work) { return Run(what, ms, true, work); }
+
+        // counted false is for the watcher's own reads, which must never end the helper
+        public static T Run<T>(string what, int ms, bool counted, Func<T> work)
         {
             T result = default(T);
             Exception error = null;
@@ -341,21 +400,18 @@ namespace EasyBrowserUse.Helper
             t.Start();
             if (!done.WaitOne(ms))
             {
+                if (!counted) throw new HelperError("TIMEOUT", what + " did not answer within " + ms + " ms");
                 int n = Interlocked.Increment(ref abandoned);
                 // The abandoned thread lowers the count again if it ever finishes
                 new Thread(() => { t.Join(); Interlocked.Decrement(ref abandoned); }) { IsBackground = true }.Start();
-                if (n >= MaxAbandoned)
-                {
-                    var why = new Dictionary<string, object>(); why["reason"] = "too many Windows calls did not return in time";
-                    Program.Emit(Program.Event("restarting", why));
-                    Environment.Exit(75);
-                }
+                // Too many stuck calls: answer this request, then end, so the owner starts a fresh helper
+                if (n >= MaxAbandoned) Program.ExitAfterReply = true;
                 throw new HelperError("TIMEOUT", what + " did not answer within " + ms + " ms");
             }
             if (error != null)
             {
                 if (error is HelperError) throw error;
-                throw new HelperError("ERROR", what + " failed: " + error.Message);
+                throw new HelperError("INTERNAL", what + " failed: " + error.Message);
             }
             return result;
         }
@@ -397,9 +453,14 @@ namespace EasyBrowserUse.Helper
 
     sealed class Program
     {
-        public static bool ReportBubbles = false;
-        // The kind of file dialog a running request is waiting for, so its dialog is not also reported as unasked
-        public static volatile string Answering;
+        public static bool ReportBubbles = true;
+        // Matches the dialog a running file_dialog request will answer, so only that one is reported
+        // as being answered
+        public static volatile Func<Seen, bool> AnsweringFilter;
+        public static volatile bool ExitAfterReply;
+        // Windows that window.front may bring back: those it moved away from
+        public static readonly HashSet<IntPtr> Previous = new HashSet<IntPtr>();
+        static bool diagnostics;
         static readonly object outGate = new object();
         static JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
         static Watcher watcher;
@@ -424,15 +485,17 @@ namespace EasyBrowserUse.Helper
         {
             Console.InputEncoding = new UTF8Encoding(false);
             Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = false });
-            int parent = 0;
+            var parents = new List<int>();
             for (int i = 0; i < args.Length; i++)
             {
-                if (args[i] == "--parent" && i + 1 < args.Length) int.TryParse(args[++i], out parent);
-                else if (args[i] == "--process-name" && i + 1 < args.Length) ChromeProcs.Name = args[++i];
-                else if (args[i] == "--bubble-events") ReportBubbles = true;
+                int parent;
+                if (args[i] == "--parent" && i + 1 < args.Length) { if (int.TryParse(args[++i], out parent)) parents.Add(parent); }
+                else if (args[i] == "--diagnostics") diagnostics = true;
+                else if (args[i] == "--process-name" && i + 1 < args.Length) Procs.ChromeName = args[++i];
+                else if (args[i] == "--no-prompt-events") ReportBubbles = false;
                 else if (args[i] == "--version") { Console.Out.Write(Version + "\n"); Console.Out.Flush(); return 0; }
             }
-            if (parent > 0) WatchParent(parent);
+            foreach (var p in parents) WatchParent(p);
             Focus.DpiAware();
 
             // One desktop action at a time across every helper this Windows user runs
@@ -440,21 +503,33 @@ namespace EasyBrowserUse.Helper
             desktop = new Mutex(false, "Local\\easy-browser-use-helper-desktop", out created);
 
             watcher = new Watcher(Emit);
+            watcher.Poll();   // what is open now is the baseline, before the helper says it is ready
             watcher.Start();
 
             var ready = new Dictionary<string, object>();
             ready["type"] = "ready"; ready["version"] = Version; ready["pid"] = Process.GetCurrentProcess().Id;
             Emit(ready);
 
-            var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
-            string line;
-            while ((line = stdin.ReadLine()) != null)
+            // Requests are read on their own thread, so a closed stdin ends the helper at once, even
+            // in the middle of a request: its owner is gone and a new one will start a new helper
+            var queue = new System.Collections.Concurrent.BlockingCollection<string>();
+            new Thread(() =>
             {
-                line = line.Trim();
-                if (line.Length == 0) continue;
+                var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+                string l;
+                try { while ((l = stdin.ReadLine()) != null) { l = l.Trim(); if (l.Length > 0) queue.Add(l); } } catch { }
+                Environment.Exit(0);
+            }) { IsBackground = true, Name = "stdin" }.Start();
+            foreach (var line in queue.GetConsumingEnumerable())
+            {
                 Handle(line);
+                if (ExitAfterReply)
+                {
+                    var why = new Dictionary<string, object>(); why["reason"] = "a Windows call did not return in time, so the helper restarts";
+                    Emit(Event("restarting", why));
+                    Environment.Exit(75);
+                }
             }
-            // Stdin closed: the owner is gone, so the helper ends with it
             return 0;
         }
 
@@ -493,7 +568,7 @@ namespace EasyBrowserUse.Helper
                 reply["ok"] = false;
                 var err = new Dictionary<string, object>();
                 err["code"] = e.Code; err["message"] = e.Message;
-                foreach (var kv in e.Extra) err[kv.Key] = kv.Value;
+                if (e.Extra.Count > 0) err["data"] = e.Extra;
                 reply["error"] = err;
             }
             catch (Exception e)
@@ -501,7 +576,7 @@ namespace EasyBrowserUse.Helper
                 reply["ok"] = false;
                 var err = new Dictionary<string, object>();
                 err["code"] = "INTERNAL";
-                err["message"] = e.GetType().Name + ": " + e.Message + ". Any dialog it was answering is left open, so check with prompts.list.";
+                err["message"] = e.GetType().Name + ": " + e.Message + ". Check prompts.list for anything this request may have left open.";
                 reply["error"] = err;
             }
             reply["id"] = id;
@@ -518,8 +593,8 @@ namespace EasyBrowserUse.Helper
                     d["version"] = Version; d["pid"] = Process.GetCurrentProcess().Id; d["now"] = NowMs();
                     return d;
                 case "windows": return ListWindows();
-                case "file_dialog.save": req["kind"] = "save"; return Desktop(req, () => Answering_(req, "save"));
-                case "file_dialog.open": req["kind"] = "open"; return Desktop(req, () => Answering_(req, "open"));
+                case "file_dialog.save": req["kind"] = "save"; return Desktop(req, () => FileDialogs.Answer(req, watcher));
+                case "file_dialog.open": req["kind"] = "open"; return Desktop(req, () => FileDialogs.Answer(req, watcher));
                 case "file_dialog.cancel":
                     req["cancel"] = true; req["existing"] = true;
                     if (!req.ContainsKey("timeoutMs")) req["timeoutMs"] = 2000;
@@ -528,25 +603,38 @@ namespace EasyBrowserUse.Helper
                 case "prompts.press": return Desktop(req, () => Prompts.Press(req, watcher));
                 case "window.front": return Desktop(req, () => Focus.Bring(req));
                 case "saved_login.pick": return Desktop(req, () => SavedLogin.Pick(req, watcher));
-                case "prompts.inspect": return SavedLogin.Inspect(req, watcher);
+                case "prompts.inspect":
+                    if (!diagnostics) throw new HelperError("INVALID_ARGUMENT", "prompts.inspect runs only when the helper is started with --diagnostics");
+                    return SavedLogin.Inspect(req, watcher);
                 default: throw new HelperError("INVALID_ARGUMENT", "Unknown op '" + op + "'");
             }
         }
 
-        static object Answering_(Dictionary<string, object> req, string kind)
+        // A Windows sign-in prompt is answered only by the user, and while it is open Chrome may not
+        // respond, so every desktop op stops at once and names it instead of waiting behind it
+        public static void NoUserOnlyPrompt()
         {
-            Answering = kind;
-            try { return FileDialogs.Answer(req, watcher); }
-            finally { Answering = null; }
+            var c = watcher.Snapshot().FirstOrDefault(x => x.Kind == "credential");
+            if (c == null) return;
+            var prompt = new Dictionary<string, object>();
+            prompt["kind"] = "windows_security"; prompt["title"] = c.Title; prompt["process"] = c.Process; prompt["id"] = c.Hwnd.ToInt64();
+            throw new HelperError("USER_ONLY_PROMPT", "A Windows sign-in prompt titled '" + c.Title + "' is open. Only the user can answer it, so nothing was done.")
+                .With("prompt", prompt);
         }
 
         static object Desktop(Dictionary<string, object> req, Func<object> work)
         {
+            NoUserOnlyPrompt();
             bool held = false;
             try
             {
-                try { held = desktop.WaitOne(30000); } catch (AbandonedMutexException) { held = true; }
-                if (!held) throw new HelperError("DESKTOP_BUSY", "Another helper has held the desktop for 30 seconds");
+                // One deadline for the whole request, set before waiting for the desktop
+                long limit = Long(req, "timeoutMs", 15000);
+                req["__deadline"] = (long)(Environment.TickCount + limit);
+                int wait = (int)Math.Min(Math.Max(limit - 500, 0), 30000);
+                try { held = desktop.WaitOne(wait); } catch (AbandonedMutexException) { held = true; }
+                if (!held) throw new HelperError("DESKTOP_BUSY", "Another helper held the desktop for " + wait + " ms");
+                NoUserOnlyPrompt();
                 return work();
             }
             finally { if (held) desktop.ReleaseMutex(); }

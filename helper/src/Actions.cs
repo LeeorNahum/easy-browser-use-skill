@@ -15,53 +15,61 @@ namespace EasyBrowserUse.Helper
     {
         static readonly double[] Scales = { 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3 };
 
+        // Every selector the request gives must agree: the id, the title, the bounds and the Chrome
+        // process. A selector that matches nothing is an error, never a reason to look wider.
+        // Returns Zero only when the request names no window at all and none is required.
         public static IntPtr Browser(Dictionary<string, object> req, bool required)
         {
-            var browsers = Windows.Browsers();
-            // The window may be named by the id "windows" gave, or by what the extension knows of it:
-            // { left, top, width, height, activeTabTitle }
+            var candidates = Windows.Browsers();
+            bool named = false;
             object w; req.TryGetValue("window", out w);
             var wd = w as Dictionary<string, object>;
+            long id = 0; string title = Program.Str(req, "windowTitle", null); double[] bounds = null;
             if (wd != null)
             {
-                req = new Dictionary<string, object>(req);
-                req.Remove("window");
-                if (wd.ContainsKey("activeTabTitle") && !req.ContainsKey("windowTitle")) req["windowTitle"] = wd["activeTabTitle"];
-                if (wd.ContainsKey("left") && wd.ContainsKey("width") && !req.ContainsKey("bounds"))
-                    req["bounds"] = new object[] { wd["left"], wd["top"], wd["width"], wd["height"] };
-            }
-            long chromePid = Program.Long(req, "chromePid", 0);
-            if (chromePid != 0) browsers = browsers.Where(h => Native.Pid(h) == (uint)chromePid).ToList();
-            long id = Program.Long(req, "window", 0);
-            if (id != 0)
-            {
-                var h = new IntPtr(id);
-                if (browsers.Contains(h)) return h;
-                throw new HelperError("NO_WINDOW", "No Chrome window has id " + id + ". It may have closed.");
-            }
-            string title = Program.Str(req, "windowTitle", null);
-            if (!string.IsNullOrEmpty(title))
-            {
-                var hits = browsers.Where(h => TitleMatches(Native.Text(h), title)).ToList();
-                if (hits.Count == 1) return hits[0];
-                if (hits.Count > 1)
+                if (wd.ContainsKey("id")) id = Program.Long(wd, "id", 0);
+                if (title == null) title = Program.Str(wd, "activeTabTitle", null);
+                if (wd.ContainsKey("left") || wd.ContainsKey("top") || wd.ContainsKey("width") || wd.ContainsKey("height"))
                 {
-                    var narrowed = ByBounds(req, hits);
-                    if (narrowed != IntPtr.Zero) return narrowed;
-                    throw new HelperError("AMBIGUOUS", hits.Count + " Chrome windows are titled '" + title + "'")
-                        .With("windows", hits.Select(h => (object)Windows.Describe(h)).ToList());
+                    if (!(wd.ContainsKey("left") && wd.ContainsKey("top") && wd.ContainsKey("width") && wd.ContainsKey("height")))
+                        throw new HelperError("INVALID_ARGUMENT", "window bounds need left, top, width and height");
+                    bounds = new[] { Convert.ToDouble(wd["left"]), Convert.ToDouble(wd["top"]), Convert.ToDouble(wd["width"]), Convert.ToDouble(wd["height"]) };
                 }
             }
-            var byBounds = ByBounds(req, browsers);
-            if (byBounds != IntPtr.Zero) return byBounds;
-            if (!string.IsNullOrEmpty(title))
-                throw new HelperError("NO_WINDOW", "No Chrome window is titled '" + title + "'")
-                    .With("windows", browsers.Select(h => (object)Windows.Describe(h)).ToList());
-            if (!required) return IntPtr.Zero;
-            if (browsers.Count == 1) return browsers[0];
-            if (browsers.Count == 0) throw new HelperError("NO_WINDOW", "No Chrome window is open");
-            throw new HelperError("AMBIGUOUS", browsers.Count + " Chrome windows are open and the request names none")
-                .With("windows", browsers.Select(h => (object)Windows.Describe(h)).ToList());
+            else if (w != null)
+            {
+                id = Program.Long(req, "window", 0);
+                if (id == 0) throw new HelperError("INVALID_ARGUMENT", "window is an id from windows, or { left, top, width, height, activeTabTitle, tabs }");
+            }
+            object bv;
+            if (bounds == null && req.TryGetValue("bounds", out bv) && bv != null)
+            {
+                var arr = ((System.Collections.IEnumerable)bv).Cast<object>().Select(x => Convert.ToDouble(x)).ToArray();
+                if (arr.Length != 4) throw new HelperError("INVALID_ARGUMENT", "bounds takes [left, top, width, height]");
+                bounds = arr;
+            }
+            long chromePid = Program.Long(req, "chromePid", 0);
+            List<string> tabs = wd != null ? Program.Strings(wd, "tabs") : new List<string>();
+
+            if (chromePid != 0) { named = true; candidates = candidates.Where(h => Native.Pid(h) == (uint)chromePid).ToList(); }
+            if (id != 0) { named = true; candidates = candidates.Where(h => h.ToInt64() == id).ToList(); }
+            if (!string.IsNullOrEmpty(title)) { named = true; candidates = candidates.Where(h => TitleMatches(Native.Text(h), title)).ToList(); }
+            if (bounds != null) { named = true; candidates = candidates.Where(h => BoundsMatch(h, bounds)).ToList(); }
+            // Windows alike in title and size are told apart by their tab strips, read only when needed
+            if (tabs.Count > 0) { named = true; candidates = candidates.Where(h => TabsMatch(h, tabs)).ToList(); }
+
+            if (!named)
+            {
+                if (!required) return IntPtr.Zero;
+                if (candidates.Count == 1) return candidates[0];
+            }
+            if (candidates.Count == 1) return candidates[0];
+            var all = Windows.Browsers().Select(h => (object)Windows.Describe(h)).ToList();
+            if (candidates.Count == 0)
+                throw new HelperError("NO_WINDOW", named ? "No Chrome window matches every detail given. It may have closed or changed tabs." : "No Chrome window is open")
+                    .With("windows", all);
+            throw new HelperError("AMBIGUOUS", candidates.Count + " Chrome windows match. Name one by id.")
+                .With("windows", candidates.Select(h => (object)Windows.Describe(h)).ToList());
         }
 
         // A window title is the visible tab's title followed by " - Google Chrome" and sometimes a
@@ -72,25 +80,38 @@ namespace EasyBrowserUse.Helper
             return windowTitle.StartsWith(wanted + " - ", StringComparison.Ordinal);
         }
 
-        // The extension reports bounds in CSS pixels, and Windows in device pixels, so try each
-        // common display scale and take the single window within a few pixels.
-        static IntPtr ByBounds(Dictionary<string, object> req, List<IntPtr> among)
+        // The window's tab titles in tab-bar order, read from its tab strip only
+        public static List<string> TabTitles(IntPtr h)
         {
-            object v;
-            if (!req.TryGetValue("bounds", out v) || v == null) return IntPtr.Zero;
-            var arr = ((System.Collections.IEnumerable)v).Cast<object>().Select(x => Convert.ToDouble(x)).ToArray();
-            if (arr.Length != 4) throw new HelperError("INVALID_ARGUMENT", "bounds takes [left, top, width, height]");
-            var hits = new List<IntPtr>();
-            foreach (var h in among)
+            return Bounded.Run("Reading a window's tab strip", 3000, () =>
             {
-                var r = Native.Rect(h);
-                foreach (var s in Scales)
-                {
-                    if (Math.Abs(r[0] - arr[0] * s) <= 12 && Math.Abs(r[1] - arr[1] * s) <= 12 &&
-                        Math.Abs(r[2] - arr[2] * s) <= 12 && Math.Abs(r[3] - arr[3] * s) <= 12) { hits.Add(h); break; }
-                }
-            }
-            return hits.Count == 1 ? hits[0] : IntPtr.Zero;
+                var root = AutomationElement.FromHandle(h);
+                var strip = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Tab));
+                if (strip == null) return new List<string>();
+                return strip.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem))
+                    .Cast<AutomationElement>().Select(e => e.Current.Name).ToList();
+            });
+        }
+
+        static bool TabsMatch(IntPtr h, List<string> wanted)
+        {
+            List<string> have;
+            try { have = TabTitles(h); } catch (HelperError) { return false; }
+            if (have.Count != wanted.Count) return false;
+            // A tab strip names a tab by its title, sometimes with more after it, such as a state
+            for (int i = 0; i < have.Count; i++) if (!have[i].StartsWith(wanted[i], StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        // The extension reports bounds in CSS pixels, and Windows in device pixels, so try each
+        // common display scale and accept a window within a few pixels
+        static bool BoundsMatch(IntPtr h, double[] arr)
+        {
+            var r = Native.Rect(h);
+            foreach (var s in Scales)
+                if (Math.Abs(r[0] - arr[0] * s) <= 12 && Math.Abs(r[1] - arr[1] * s) <= 12 &&
+                    Math.Abs(r[2] - arr[2] * s) <= 12 && Math.Abs(r[3] - arr[3] * s) <= 12) return true;
+            return false;
         }
     }
 
@@ -102,12 +123,15 @@ namespace EasyBrowserUse.Helper
         public static object Bring(Dictionary<string, object> req)
         {
             IntPtr h;
-            long id = Program.Long(req, "window", 0);
-            // Any visible top-level window may be named by id, so focus can go back where it was
-            if (id != 0 && !Windows.IsBrowser(new IntPtr(id)))
+            long id = req.ContainsKey("window") && !(req["window"] is Dictionary<string, object>) ? Program.Long(req, "window", 0) : 0;
+            bool back;
+            lock (Program.Previous) back = id != 0 && Program.Previous.Contains(new IntPtr(id));
+            // A window other than Chrome's may be named only to give focus back to one this helper
+            // moved away from
+            if (back && !Windows.IsBrowser(new IntPtr(id)))
             {
                 h = new IntPtr(id);
-                if (!Native.IsWindow(h) || !Native.IsWindowVisible(h)) throw new HelperError("NO_WINDOW", "No visible window has id " + id);
+                if (!Native.IsWindow(h) || !Native.IsWindowVisible(h)) throw new HelperError("NO_WINDOW", "That window has closed");
             }
             else h = Target.Browser(req, true);
             var prev = Native.GetForegroundWindow();
@@ -115,7 +139,7 @@ namespace EasyBrowserUse.Helper
             var r = new Dictionary<string, object>();
             r["window"] = Windows.IsBrowser(h) ? Windows.Describe(h) : Describe(h);
             r["broughtForward"] = moved;
-            if (moved) r["previous"] = Describe(prev);
+            if (moved) { r["previous"] = Describe(prev); lock (Program.Previous) Program.Previous.Add(prev); }
             return r;
         }
 
@@ -127,13 +151,22 @@ namespace EasyBrowserUse.Helper
         }
 
         // Brings a window to the front and confirms it. Returns false when it already was.
+        [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
+
         public static bool Forward(IntPtr h)
+        {
+            if (IsHungAppWindow(h)) throw new HelperError("NOT_RESPONDING", "'" + Native.Text(h) + "' is not responding, so it was not brought forward");
+            return Bounded.Act("Bringing a window forward", 3000, () => ForwardNow(h));
+        }
+
+        static bool ForwardNow(IntPtr h)
         {
             if (Native.GetForegroundWindow() == h && !Native.IsIconic(h)) return false;
             if (Native.IsIconic(h)) Native.ShowWindow(h, Native.SW_RESTORE);
             var fg = Native.GetForegroundWindow();
             uint me = Native.GetCurrentThreadId();
-            uint fgThread = fg == IntPtr.Zero ? 0 : Native.Thread(fg);
+            // Joining the input of a window that stopped responding can stall, so skip it then
+            uint fgThread = fg == IntPtr.Zero || IsHungAppWindow(fg) ? 0 : Native.Thread(fg);
             bool attached = fgThread != 0 && fgThread != me && Native.AttachThreadInput(me, fgThread, true);
             try
             {
@@ -178,14 +211,24 @@ namespace EasyBrowserUse.Helper
             string folderOnly = Program.Str(req, "folder", null);
             if (folderOnly != null && paths.Count == 0) paths.Add(folderOnly.TrimEnd('\\') + "\\");
             bool cancel = Program.Bool(req, "cancel", false);
-            bool existing = Program.Bool(req, "existing", false);
-            string kind = Program.Str(req, "kind", "any");
             long since = Program.Long(req, "since", 0);
+            // Without since, a dialog already open counts too, as INTERFACES says. With since, only
+            // one first seen after it.
+            bool existing = Program.Bool(req, "existing", since == 0);
+            string kind = Program.Str(req, "kind", "any");
+            long dialogId = Program.Long(req, "dialog", 0);
             int timeout = (int)Program.Long(req, "timeoutMs", 15000);
-            int confirmMs = (int)Program.Long(req, "confirmMs", 3000);
+            // One deadline for the whole op: the wait for the dialog leaves time to fill it, see it
+            // close and look for the file
+            var opDeadline = (int)Program.Long(req, "__deadline", Environment.TickCount + timeout);
+            timeout = Math.Max(0, opDeadline - Environment.TickCount);
+            var waitStarted = Environment.TickCount;
+            int afterMs = Math.Min(6500, Math.Max(timeout / 2, 1000));
+            int confirmMs = (int)Math.Min(Program.Long(req, "confirmMs", 1500), afterMs / 3);
             if (kind != "any" && kind != "save" && kind != "open")
                 throw new HelperError("INVALID_ARGUMENT", "kind is save, open or any");
             if (!cancel && paths.Count == 0) throw new HelperError("BAD_PATH", "Give path, paths, or cancel. Nothing was touched.");
+            var started = DateTime.Now;
             foreach (var p in paths)
             {
                 if (string.IsNullOrWhiteSpace(p)) throw new HelperError("BAD_PATH", "A path is empty. Nothing was touched.");
@@ -198,48 +241,63 @@ namespace EasyBrowserUse.Helper
             if (kind == "save" && paths.Count > 1) throw new HelperError("BAD_PATH", "A Save As dialog takes one path. Nothing was touched.");
             if (kind != "save" && folderOnly != null) throw new HelperError("INVALID_ARGUMENT", "folder is for a Save As only");
             if (kind == "open")
-                foreach (var p in paths) if (!File.Exists(p) && !Directory.Exists(p))
+                foreach (var p in paths) if (!Exists(p))
                         throw new HelperError("BAD_PATH", "'" + p + "' does not exist. Nothing was touched.");
-            IntPtr browser = Target.Browser(req, false);
+            if (kind == "save") CheckSavePath(paths[0]);
+            // The Chrome process filters dialogs directly. The window, when named, must match too.
+            long chromePid = Program.Long(req, "chromePid", 0);
+            var forWindow = new Dictionary<string, object>(req); forWindow.Remove("chromePid");
+            IntPtr browser = Target.Browser(forWindow, false);
             if (!existing && since == 0) since = Program.NowMs();
+            Func<Seen, bool> mine = s =>
+                (s.Kind == "save" || s.Kind == "open" || s.Kind == "folder") &&
+                (kind == "any" || s.Kind == kind || (kind == "open" && s.Kind == "folder")) &&
+                (existing || s.FirstSeen >= since) &&
+                // Chrome draws file dialogs from a child process, so the browser process is the one
+                // that owns the window the dialog sits on
+                (chromePid == 0 || (s.Browser != IntPtr.Zero && Native.Pid(s.Browser) == (uint)chromePid)) &&
+                (dialogId == 0 || s.Hwnd.ToInt64() == dialogId) &&
+                (browser == IntPtr.Zero || s.Browser == browser);
 
-            // Wait for the dialog
+            // Wait for the dialog. While waiting, a dialog this request will take is reported as
+            // being answered, so the server does not answer it too.
             Seen dialog = null;
-            var until = Environment.TickCount + timeout;
+            var until = cancel ? opDeadline : opDeadline - afterMs;
+            Program.AnsweringFilter = cancel ? null : mine;
+            try
+            {
             while (true)
             {
-                var hits = watcher.Snapshot().Where(s =>
-                    (s.Kind == "save" || s.Kind == "open" || s.Kind == "folder") &&
-                    (kind == "any" || s.Kind == kind || (kind == "open" && s.Kind == "folder")) &&
-                    (existing || s.FirstSeen >= since) &&
-                    (browser == IntPtr.Zero || s.Browser == browser)).ToList();
+                var hits = watcher.Snapshot().Where(mine).ToList();
                 if (hits.Count > 1)
-                    throw new HelperError("AMBIGUOUS", hits.Count + " file dialogs match, and each is left open. Name the window.")
+                    throw new HelperError("AMBIGUOUS", hits.Count + " file dialogs match, and each is left open. Name one by its id as dialog.")
                         .With("dialogs", hits.Select(s => (object)s.ToJson()).ToList());
                 if (hits.Count == 1) { dialog = hits[0]; break; }
                 if (Environment.TickCount >= until)
                 {
                     var open = watcher.Snapshot().Where(s => s.Kind == "save" || s.Kind == "open" || s.Kind == "folder").ToList();
                     var err = new HelperError("NO_DIALOG", (existing ? "No" : "No new") + " " + (kind == "any" ? "file" : kind) +
-                        " dialog appeared within " + timeout + " ms");
+                        " dialog appeared in the " + (Environment.TickCount - waitStarted) + " ms this request had left");
                     if (open.Count > 0) err.With("otherDialogs", open.Select(s => (object)s.ToJson()).ToList());
                     throw err;
                 }
                 Thread.Sleep(100);
             }
+            }
+            finally { Program.AnsweringFilter = null; }
 
             var h = dialog.Hwnd;
             var result = new Dictionary<string, object>();
             result["dialog"] = dialog.ToJson();
             var over = OwnedBoxes(h);
             if (over.Count > 0)
-                throw new HelperError("BLOCKED", "A box titled '" + Native.Text(over[0]) + "' is over the dialog. Both are left open.")
+                throw new HelperError("BLOCKED", "A box titled '" + Native.Text(over[0]) + "' is over the dialog. Both are left open. Read what it says, then answer it with prompts.press and its id.")
                     .With("box", BoxInfo(over[0])).With("dialog", dialog.ToJson());
 
             if (cancel)
             {
                 Post(h, Native.IDCANCEL);
-                if (WaitGone(h, 5000)) { result["cancelled"] = true; return result; }
+                if (WaitGone(h, Math.Max(1000, opDeadline - Environment.TickCount))) { result["cancelled"] = true; return result; }
                 throw new HelperError("OPEN", "The dialog did not close after Cancel").With("dialog", dialog.ToJson());
             }
 
@@ -256,17 +314,22 @@ namespace EasyBrowserUse.Helper
                     throw new HelperError("NOT_SET", "Chrome suggested no usable file name ('" + suggested + "'), so give a path. The dialog is left open.").With("dialog", dialog.ToJson());
                 paths[0] = Path.Combine(paths[0], suggested);
                 result["suggestedName"] = suggested;
+                CheckSavePath(paths[0]);
             }
             if (!isOpen)
             {
-                if (File.Exists(paths[0]))
+                if (Exists(paths[0]))
                     throw new HelperError("TAKEN", "'" + paths[0] + "' already exists. The dialog is left open.").With("dialog", dialog.ToJson());
                 var folder = Path.GetDirectoryName(paths[0]);
-                if (!Directory.Exists(folder)) { Directory.CreateDirectory(folder); result["createdFolder"] = folder; }
+                if (!Directory.Exists(folder))
+                {
+                    try { Directory.CreateDirectory(folder); result["createdFolder"] = folder; }
+                    catch (Exception e) { throw new HelperError("BAD_PATH", "The folder '" + folder + "' could not be made (" + e.Message + "). The dialog is left open.").With("dialog", dialog.ToJson()); }
+                }
             }
             else
             {
-                foreach (var p in paths) if (!File.Exists(p) && !Directory.Exists(p))
+                foreach (var p in paths) if (!Exists(p))
                         throw new HelperError("NOT_SET", "'" + p + "' does not exist. The dialog is left open.").With("dialog", dialog.ToJson());
             }
             string text = paths.Count > 1 ? string.Join(" ", paths.Select(p => "\"" + p + "\"")) : paths[0];
@@ -276,33 +339,47 @@ namespace EasyBrowserUse.Helper
             if (ReadBox(edit) != text) throw new HelperError("NOT_SET", "The file name box does not hold the path. The dialog is left open.");
 
             // Posted, not sent: a rejected name raises a modal box, and a sent message would wait on it
+            var before = isOpen ? new HashSet<string>() : Siblings(paths[0]);
             Post(h, Native.IDOK);
-            var deadline = Environment.TickCount + 5000;
+            var deadline = Math.Max(Environment.TickCount + 1000, opDeadline - confirmMs);
             while (Environment.TickCount < deadline)
             {
                 Thread.Sleep(150);
                 if (!Native.IsWindow(h) || !Native.IsWindowVisible(h))
                 {
                     if (!WaitGone(h, 1500)) continue;
-                    if (isOpen) result["opened"] = paths.Count;
-                    else { result["saved"] = paths[0]; Confirm(paths[0], confirmMs, result); }
+                    // The dialog closing means Chrome took the paths. Whether the file landed, or
+                    // the page got the files, is for the caller to confirm: "confirmed" says only
+                    // what the helper itself saw on disk.
+                    if (isOpen) { result["opened"] = paths.Count; result["confirmed"] = false; }
+                    else
+                    {
+                        result["saved"] = paths[0];
+                        Confirm(paths[0], confirmMs, result);
+                        if (!(bool)result["fileExists"])
+                        {
+                            // Windows adds the dialog's file type to a name whose extension differs,
+                            // so mission.ino can land as mission.ino.txt. Report where it went.
+                            var renamed = Renamed(paths[0], before);
+                            if (renamed != null)
+                            {
+                                result["requested"] = paths[0]; result["saved"] = renamed; result["renamed"] = true;
+                                result["fileExists"] = true; result["bytes"] = new FileInfo(renamed).Length;
+                            }
+                        }
+                        result["confirmed"] = result["fileExists"];
+                    }
                     result["paths"] = paths;
                     return result;
                 }
                 var boxes = OwnedBoxes(h);
                 if (boxes.Count == 0) continue;
+                // A box over the dialog, such as an error for the name or a question about
+                // replacing a file. It is never answered blindly: both stay open, with what it says.
                 var box = boxes[0];
                 var info = BoxInfo(box);
-                // The dialog's own error for a name it cannot use: its title and a single button
-                if (boxes.Count == 1 && Native.Text(box) == Native.Text(h) && ButtonCount(box) == 1)
-                {
-                    Post(box, Native.IDOK);
-                    if (!WaitGone(box, 3000)) throw new HelperError("BLOCKED", "The dialog's error box did not close. Both are left open.").With("box", info);
-                    Post(h, Native.IDCANCEL);
-                    if (WaitGone(h, 5000)) throw new HelperError("REJECTED", "The dialog could not use the path, so it was cancelled").With("box", info);
-                    throw new HelperError("OPEN", "The dialog refused the path and did not close after Cancel").With("box", info);
-                }
-                throw new HelperError("BLOCKED", "A box titled '" + Native.Text(box) + "' is over the dialog. Both are left open.").With("box", info);
+                throw new HelperError("BLOCKED", "A box titled '" + Native.Text(box) + "' came up over the dialog. Both are left open.")
+                    .With("box", info).With("dialog", dialog.ToJson());
             }
             throw new HelperError("OPEN", "The dialog did not close. It is left open.").With("dialog", dialog.ToJson());
         }
@@ -314,10 +391,22 @@ namespace EasyBrowserUse.Helper
             var until = Environment.TickCount + ms;
             while (true)
             {
-                if (File.Exists(path))
+                if (Exists(path))
                 {
+                    // Chrome can create the file empty and write it after, so wait for its size to
+                    // hold still before reporting it
+                    long size = -1;
+                    while (true)
+                    {
+                        long now = new FileInfo(path).Length;
+                        if (now == size && now > 0) break;
+                        size = now;
+                        if (Environment.TickCount >= until) break;
+                        Thread.Sleep(250);
+                    }
                     result["fileExists"] = true;
-                    result["bytes"] = new FileInfo(path).Length;
+                    result["bytes"] = size;
+                    if (size == 0) result["stillWriting"] = true;
                     return;
                 }
                 if (Environment.TickCount >= until) break;
@@ -329,7 +418,42 @@ namespace EasyBrowserUse.Helper
         static void Post(IntPtr h, int id)
         {
             if (!Native.PostMessage(h, Native.WM_COMMAND, new IntPtr(id), IntPtr.Zero))
-                throw new HelperError("ERROR", "PostMessage failed with Win32 error " + Marshal.GetLastWin32Error());
+                throw new HelperError("INTERNAL", "PostMessage failed with Win32 error " + Marshal.GetLastWin32Error());
+        }
+
+        // A file saved after the request began, named the requested path plus one more extension
+        static readonly string[] Unfinished = { ".crdownload", ".tmp", ".part", ".partial", ".download" };
+
+        static HashSet<string> Siblings(string path)
+        {
+            try { return new HashSet<string>(Directory.GetFiles(Path.GetDirectoryName(path), Path.GetFileName(path) + ".*"), StringComparer.OrdinalIgnoreCase); }
+            catch { return new HashSet<string>(); }
+        }
+
+        // A finished file that was not there before, named the path plus exactly one more extension
+        static string Renamed(string path, HashSet<string> before)
+        {
+            var name = Path.GetFileName(path);
+            var hits = Siblings(path).Where(f => !before.Contains(f) &&
+                !Unfinished.Any(u => f.EndsWith(u, StringComparison.OrdinalIgnoreCase)) &&
+                Path.GetFileName(f).Substring(name.Length).LastIndexOf('.') == 0).ToList();
+            return hits.Count == 1 ? hits[0] : null;
+        }
+
+        // Before anything is watched: the drive or share must exist and the path must fit
+        static void CheckSavePath(string p)
+        {
+            if (p.Length > 259) throw new HelperError("BAD_PATH", "'" + p + "' is longer than Windows allows (259 characters). Nothing was touched.");
+            var root = Path.GetPathRoot(p);
+            if (!Exists(root)) throw new HelperError("BAD_PATH", "'" + root + "' does not exist or did not answer. Nothing was touched.");
+        }
+
+        // A network path can take a long time to answer, so its checks run under a time limit
+        static bool Exists(string p)
+        {
+            if (!p.StartsWith("\\\\")) return File.Exists(p) || Directory.Exists(p);
+            try { return Bounded.Run("Checking " + p, 3000, () => File.Exists(p) || Directory.Exists(p)); }
+            catch (HelperError) { throw new HelperError("BAD_PATH", "'" + p + "' did not answer within 3 s. Nothing more was done."); }
         }
 
         public static bool WaitGone(IntPtr h, int ms)
@@ -360,6 +484,20 @@ namespace EasyBrowserUse.Helper
                 if (t.Length == 0) continue;
                 if (cls == "Button") buttons.Add(t);
                 else if (cls == "Static" || cls == "DirectUIHWND") lines.Add(t);
+            }
+            // A newer box draws its text where window messages cannot read it, and can take a
+            // moment to show it, so read it through UI Automation, trying a few times
+            for (int attempt = 0; lines.Count == 0 && attempt < 4; attempt++)
+            {
+                if (attempt > 0) Thread.Sleep(200);
+                try
+                {
+                    var more = Bounded.Run("Reading a box", 1500, () =>
+                        Uia.Walk(AutomationElement.FromHandle(box), 60).Where(e => e.Current.ControlType == ControlType.Text)
+                            .Select(e => e.Current.Name).Where(n => !string.IsNullOrEmpty(n)).Distinct().ToList());
+                    lines.AddRange(more);
+                }
+                catch (HelperError) { break; }
             }
             d["text"] = lines; d["buttons"] = buttons;
             return d;
@@ -407,14 +545,19 @@ namespace EasyBrowserUse.Helper
             return r;
         }
 
-        public static Dictionary<string, object> Read(Seen s, int timeout)
+        public static Dictionary<string, object> Read(Seen s, int timeout) { return Read(s, timeout, true); }
+
+        // Reads one prompt's own window and nothing else. A browser window is never read this way,
+        // since it holds the user's pages and lists.
+        public static Dictionary<string, object> Read(Seen s, int timeout, bool counted)
         {
             var d = s.ToJson();
             if (s.Kind == "box") { var info = FileDialogs.BoxInfo(s.Hwnd); d["text"] = info["text"]; d["buttons"] = info["buttons"]; return d; }
-            if (s.Kind == "save" || s.Kind == "open" || s.Kind == "folder") { d["buttons"] = new[] { "answer with file_dialog" }; return d; }
+            if (s.Kind == "save" || s.Kind == "open" || s.Kind == "folder") { d["buttons"] = new string[0]; d["answerWith"] = "file_dialog"; return d; }
+            if (Windows.IsBrowser(s.Hwnd)) { d["readProblem"] = "a browser window is not read"; return d; }
             try
             {
-                var read = Bounded.Run("Reading a Chrome prompt", timeout, () =>
+                var read = Bounded.Run("Reading a Chrome prompt", timeout, counted, () =>
                 {
                     var texts = new List<string>(); var buttons = new List<object>(); var items = new List<object>();
                     foreach (var e in Roots(s).SelectMany(r => Uia.Walk(r, 300)))
@@ -451,7 +594,7 @@ namespace EasyBrowserUse.Helper
             var open = watcher.Snapshot();
             var hits = open.Where(x => (id == 0 || x.Hwnd.ToInt64() == id) &&
                 (title == null || string.Equals(x.Title, title, StringComparison.OrdinalIgnoreCase)) &&
-                (kind == null || x.Kind == kind)).ToList();
+                (kind == null || x.Kind == (kind == "prompt" ? "bubble" : kind))).ToList();
             if (id == 0 && title == null && kind == null)
             {
                 // No prompt named: take the one prompt that has a button of that name
@@ -463,6 +606,13 @@ namespace EasyBrowserUse.Helper
                 .With("prompts", hits.Select(x => (object)Read(x, timeout)).ToList());
             var s = hits[0];
             var h = s.Hwnd;
+            if (s.Kind == "credential") Program.NoUserOnlyPrompt();
+            if (s.Kind == "system")
+                throw new HelperError("NOT_CHROME", "'" + s.Title + "' is a Windows prompt. The helper reports it but does not answer it, since it cannot tell which program raised it.")
+                    .With("prompt", s.ToJson());
+            if (s.Kind == "save" || s.Kind == "open" || s.Kind == "folder")
+                throw new HelperError("INVALID_ARGUMENT", "A file dialog is answered with file_dialog, not prompts.press").With("prompt", s.ToJson());
+            if (Windows.IsBrowser(h)) throw new HelperError("NO_PROMPT", "That is a browser window, not a prompt");
             var result = new Dictionary<string, object>();
             result["prompt"] = s.ToJson();
             if (s.Kind == "box")
@@ -471,11 +621,12 @@ namespace EasyBrowserUse.Helper
                     string.Equals(Native.Text(c).Replace("&", ""), button, StringComparison.OrdinalIgnoreCase));
                 if (target == IntPtr.Zero)
                     throw new HelperError("NO_BUTTON", "The box has no button named '" + button + "'").With("box", FileDialogs.BoxInfo(h));
-                Native.PostMessage(h, Native.WM_COMMAND, new IntPtr(Native.GetDlgCtrlID(target)), target);
+                if (!Native.PostMessage(h, Native.WM_COMMAND, new IntPtr(Native.GetDlgCtrlID(target)), target))
+                    throw new HelperError("NO_BUTTON", "Windows refused the press (error " + Marshal.GetLastWin32Error() + ")").With("box", FileDialogs.BoxInfo(h));
             }
             else
             {
-                var names = Bounded.Run("Pressing a button in a Chrome prompt", timeout, () =>
+                var names = Bounded.Act("Pressing a button in a Chrome prompt", timeout, () =>
                 {
                     var all = Roots(s).SelectMany(r => Uia.Walk(r, 300)).Where(e =>
                     {
