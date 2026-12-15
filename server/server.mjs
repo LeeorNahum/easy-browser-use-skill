@@ -389,7 +389,7 @@ async function autoSave(dialog) {
   const folder = await downloadsDir();
   const answer = await helper.request('file_dialog.save', { folder, existing: true, window: dialog.window.id, dialog: dialog.id, timeoutMs: 10000 }, 10000);
   if (answer.ok) {
-    try { const file = confirmFile(answer.result?.saved); dialog.handled = { saved: file.path, bytes: file.bytes }; } catch (error) { dialog.handled = { error: { message: error.message } }; }
+    try { const file = await confirmSaved(answer.result); dialog.handled = { saved: file.path, bytes: file.bytes }; } catch (error) { dialog.handled = { error: { message: error.message } }; }
   } else dialog.handled = { error: answer.error };
   log('answered a Save As an agent action raised', dialog.handled);
 }
@@ -418,6 +418,18 @@ async function windowOf(id) {
 // The helper takes a window as its own id, or as bounds and a title. Its own id is better when a dialog gave one.
 // The tab titles in tab-bar order let the helper tell apart windows with the same title and bounds
 const helperWindow = win => ({ left: win.left, top: win.top, width: win.width, height: win.height, activeTabTitle: win.activeTabTitle, ...(win.tabs ? { tabs: win.tabs } : {}) });
+
+// A Save As answer is confirmed on disk. When Chrome is still writing the file (the helper says downloading), the
+// file appears once Chrome renames its .crdownload, so it is waited for, up to 90 s (inside the adapter's 150 s limit for a download), before giving up.
+async function confirmSaved(result) {
+  const deadline = Date.now() + (result?.downloading ? 90000 : 0);
+  for (;;) {
+    try { return confirmFile(result?.saved); } catch (error) {
+      if (Date.now() >= deadline) throw new ToolError('DOWNLOAD_FAILED', result?.downloading ? `Chrome was still writing ${result?.saved} after 90 s.` : error.message, { reason: 'not_on_disk' });
+    }
+    await sleep(500);
+  }
+}
 
 async function helperCall(op, params, timeoutMs = 20000) {
   const answer = await helper.request(op, params, timeoutMs);
@@ -653,7 +665,7 @@ const handlers1 = {
       // Answer a Save As that is already open, or one that appears shortly
       const win = await windowOf(id);
       const r = await helperCall('file_dialog.save', { folder, ...(filename ? { path: join(folder, filename) } : {}), existing: true, window: helperWindow(win), timeoutMs: 15000 }, 17000);
-      return { ...confirmFile(r.saved), how: 'save_as' };
+      return { ...(await confirmSaved(r)), how: 'save_as' };
     }
     // First route: fetch inside the signed-in page, so cookies and sign-in come along
     const part = join(folder, `.ebu-${randomBytes(4).toString('hex')}.part`);
@@ -738,7 +750,7 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
       if (!d) throw new ToolError('DIALOG_UNANSWERED', 'Chrome asked where to save, but no Save As window could be tied to this tab\'s window, so none was answered.');
       const target = filename ? join(folder, filename) : undefined;
       const answer = await helperCall('file_dialog.save', { folder, ...(target ? { path: target } : {}), existing: true, window: d.window.id, dialog: d.id, timeoutMs: 10000 }, 12000);
-      return { ...confirmFile(answer.saved), how: 'click_save_as' };
+      return { ...(await confirmSaved(answer)), how: 'click_save_as' };
     }
     dialog.cancel();
     // Chrome's own download: only one the extension tied to this click, finished, and in the Downloads folder is moved
