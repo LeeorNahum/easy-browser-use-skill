@@ -174,11 +174,12 @@ export const errors = {
 const line = value => String(value ?? '').replace(/\s+/g, ' ').trim()
 
 export function errorText(code, detail, data) {
-  const text = formatError(code, detail, data)
+  const prompts = promptLines(data?.prompts ?? [])
+  const text = [formatError(code, detail, data, prompts.length > 0), ...prompts].join(' ')
   return data?.windowBroughtForward && !text.includes('brought forward') ? `${text} Chrome was brought forward.` : text
 }
 
-function formatError(code, detail, data) {
+function formatError(code, detail, data, hasPrompts) {
   const { message, hint } = Object.hasOwn(errors, code) ? errors[code] : errors.INTERNAL
   const reason = line(detail)
   if (code === 'DOWNLOAD_AMBIGUOUS') {
@@ -193,7 +194,7 @@ function formatError(code, detail, data) {
     return `${code}: The site returned a web page${url ? ` at ${url}` : ''} instead of the file. Nothing was saved. Check that the tab is signed in and use a fresh download link.`
   }
   if (code === 'DOWNLOAD_FAILED' && data?.reason === 'empty_capture') {
-    const name = line(data.filename) || reason.match(/^The page's file \((.+)\) arrived empty/)?.[1]
+    const name = line(data.filename)
     return `${code}: No bytes arrived${name ? ' for ' + JSON.stringify(name) : ''}. Nothing was saved. Check the export on the page before trying download again.`
   }
   if (code === 'UPLOAD_FAILED' && data?.reason === 'not_file_input') {
@@ -210,11 +211,8 @@ function formatError(code, detail, data) {
     : []
   const offered = names.length ? `Chrome offered ${names.join(', ')}.` : ''
   const extra = reason && reason !== message ? reason.replace(/([^.!?])$/, '$1.') : ''
-  if (code === 'DOWNLOAD_FAILED' && data?.prompts?.length) {
-    const prompts = promptLines(data.prompts)
-    if (prompts.length) return [`${code}: ${message}`, extra, ...prompts, 'Check the destination before retrying.'].filter(Boolean).join(' ')
-  }
-  return [`${line(code) || 'INTERNAL'}: ${message}`, extra, offered, hint].filter(Boolean).join(' ')
+  const next = code === 'DOWNLOAD_FAILED' && hasPrompts ? 'Check the destination before retrying.' : hint
+  return [`${line(code) || 'INTERNAL'}: ${message}`, extra, offered, next].filter(Boolean).join(' ')
 }
 
 const heading = ({ tab, title, url }) => [tab, line(title), line(url)].filter(Boolean).join(' | ')
@@ -316,9 +314,12 @@ function promptLines(prompts, { exactTitle = false } = {}) {
     const body = promptBody(title, p.text)
     const buttons = [...new Set((p.buttons ?? []).map(line).filter(Boolean))]
     const key = JSON.stringify([kind, title, body, line(p.window?.title ?? p.window)])
-    if (!seen.has(key) || buttons.length > seen.get(key).buttons.length) seen.set(key, { p, kind, title, body, buttons })
+    const previous = seen.get(key)
+    const choices = previous && previous.buttons.length > buttons.length ? previous.buttons : buttons
+    const unclaimed = previous?.unclaimed || p.possiblyAnotherAgents
+    seen.set(key, { p, kind, title, body, buttons: choices, unclaimed })
   }
-  return [...seen.values()].map(({ p, kind, title, body, buttons }) => {
+  return [...seen.values()].map(({ p, kind, title, body, buttons, unclaimed }) => {
     if (kind === 'credential' || kind === 'windows_security') return `Windows sign-in prompt | ${errorText('USER_ONLY_PROMPT', '', { prompt: p })}`
     if (kind === 'save' || kind === 'open') return fileDialog(p)
     const label = promptLabels[kind] ?? 'Prompt'
@@ -329,6 +330,7 @@ function promptLines(prompts, { exactTitle = false } = {}) {
     const choices = buttons.length ? ` (${buttons.join(' / ')})` : ''
     const next = kind === 'system' ? 'Leave it for the user.'
       : kind === 'folder' ? 'Check which task opened this folder picker.'
+      : unclaimed ? 'Another agent may have triggered this prompt. Check browser_prompts and leave it alone unless the site and request match your task.'
       : buttons.length ? 'Use browser_prompts to answer only if the site and request match your task.' : 'Check browser_prompts for available buttons.'
     return `${label} | ${question}${choices} | ${next}`
   })
@@ -339,16 +341,11 @@ function status({ server, chrome, extension, helper, agents, missing = [], dialo
   if (server.build) parts.push(`server build ${line(server.build)}`)
   if (chrome.running) parts.push('Chrome running')
   if (extension.connected) parts.push(`extension ${extension.version} connected`)
-  const warning = missing.find(item => item.includes('different builds'))
-  if (extension.build && !warning?.includes(`(${extension.build})`)) parts.push(`extension build ${line(extension.build)}`)
-  if (extension.contentBuild && !warning?.includes(`(${extension.contentBuild})`)) parts.push(`page script build ${line(extension.contentBuild)}`)
+  if (extension.build) parts.push(`extension build ${line(extension.build)}`)
+  if (extension.contentBuild) parts.push(`page script build ${line(extension.contentBuild)}`)
   if (helper.running) parts.push('desktop helper running')
   parts.push(`${agents} ${agents === 1 ? 'session' : 'sessions'}`)
-  const mismatch = extension.contentBuild && extension.build && extension.contentBuild !== extension.build
   const advice = missing.map(line).filter(item => !(item.startsWith('A Windows sign-in prompt is open') && dialogs.some(d => d.kind === 'credential')))
-  if (mismatch && !warning) {
-    advice.push('The extension and page scripts have different builds. Reload Easy Browser Use in chrome://extensions and check status again.')
-  }
   if (chrome.running && !extension.connected && !advice.some(item => item.includes('setup.mjs'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
   if (!helper.running) {
     if (!helper.lastError) advice.push('The desktop helper is unavailable.')
