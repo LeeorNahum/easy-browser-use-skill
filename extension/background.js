@@ -630,6 +630,7 @@ async function act(params) {
         const bad = got.find(g => g.error);
         if (bad) effect.downloadError = bad.error;
       }
+      if (!effect.navigated && pageInfo.newText && pageInfo.newText.length) effect.newText = pageInfo.newText;
       if (!effect.navigated) {
         const st = pageInfo.state;
         effect.changed = st.mutations !== before.mutations || st.textLength !== before.textLength || st.title !== before.title;

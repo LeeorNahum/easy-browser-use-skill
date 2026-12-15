@@ -519,7 +519,22 @@
     }
   });
 
+  // The page's visible lines before an action, so the result can name the lines it added,
+  // such as "Saved" or "Refused: please click it yourself".
+  let linesBefore = null;
+  const pageLines = () => new Set(((document.body && document.body.innerText) || '').split('\n').map(l => l.trim()).filter(Boolean).slice(0, 5000));
+  function newLines() {
+    if (!linesBefore) return [];
+    const out = [];
+    for (const l of pageLines()) {
+      if (!linesBefore.has(l)) out.push(clean(l, 160));
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+
   function arm(ms, dialogs) {
+    linesBefore = pageLines();
     armNonce = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join('');
     armUntil = Date.now() + ms;
     pageEvents.length = 0;
@@ -1186,7 +1201,7 @@
     },
     async events(p) {
       const out = pageEvents.splice(0);
-      const result = { events: out, state: pageState(), downloads: pendingDownloads.length };
+      const result = { events: out, state: pageState(), downloads: pendingDownloads.length, newText: newLines() };
       if (p && p.disarm) disarm();
       return result;
     },
