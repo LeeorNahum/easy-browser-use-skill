@@ -174,6 +174,11 @@ export const errors = {
 const line = value => String(value ?? '').replace(/\s+/g, ' ').trim()
 
 export function errorText(code, detail, data) {
+  const text = formatError(code, detail, data)
+  return data?.windowBroughtForward && !text.includes('brought forward') ? `${text} Chrome was brought forward.` : text
+}
+
+function formatError(code, detail, data) {
   const { message, hint } = Object.hasOwn(errors, code) ? errors[code] : errors.INTERNAL
   const reason = line(detail)
   if (code === 'DOWNLOAD_AMBIGUOUS') {
