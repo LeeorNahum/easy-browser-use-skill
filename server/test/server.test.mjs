@@ -94,7 +94,6 @@ test('an adapter killed mid-session: its tabs are closed after the grace period,
   const drop = (await a.call('open_tab', { url: 'https://b/' })).structuredContent.tab;
   a.kill();
   await sleep(300);
-  await sleep(1200); // past the time a session is held for its own adapter to reconnect
   const b = new Client(env); // the same agent after its harness restarted
   await b.init();
   const peek = await b.call('read_page', { tab: drop }); // reading does not take a tab over

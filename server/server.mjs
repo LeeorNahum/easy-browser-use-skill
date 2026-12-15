@@ -40,7 +40,8 @@ let browserSession = saved.browserSession;
 // tab id -> { session, opened, kept }
 const owners = new Map(Object.entries(saved.owners ?? {}).map(([tab, o]) => [Number(tab), o]));
 // session id -> { connected, lastSeen, harness }
-const sessions = new Map(Object.entries(saved.sessions ?? {}).map(([id, s]) => [id, { ...s, connected: false, lastSeen: Date.now() }]));
+// Sessions read back after a restart are marked restored: their adapters are reconnecting, so their tabs are held
+const sessions = new Map(Object.entries(saved.sessions ?? {}).map(([id, s]) => [id, { ...s, connected: false, restored: true, lastSeen: Date.now() }]));
 // Written at once, not batched, so a server killed right after a call keeps what that call changed
 function saveState() {
   try {
@@ -371,9 +372,10 @@ const tabRef = id => `t${id}`;
 
 // Acting on a tab (not just reading it) that another agent opened and then left takes it over, so an agent whose
 // harness restarted keeps its tabs. Its adapter is gone, so the tab is otherwise closed when the grace period ends.
-// A session seen in the last 30 s counts as present: its adapter may be reconnecting after a server restart
+// A session restored after a server restart counts as present for 30 s, while its adapter reconnects. One whose
+// adapter closed while this server ran is gone at once: that adapter died, and its agent comes back as a new session.
 const RECONNECT_MS = fast ? 1000 : 30000;
-const present = id => { const s = sessions.get(id); return Boolean(s && (s.connected || Date.now() - s.lastSeen < RECONNECT_MS)); };
+const present = id => { const s = sessions.get(id); return Boolean(s && (s.connected || (s.restored && Date.now() - s.lastSeen < RECONNECT_MS))); };
 
 function touch(session, tabId) {
   const owner = owners.get(tabId);
@@ -716,7 +718,7 @@ const handlers2 = {
     const chromeRunning = profileInUse();
     const hostManifest = join(stateDir, 'native-host.json');
     const missing = [];
-    if (!existsSync(hostManifest)) missing.push('The native host is not set up. Run: node "<skill folder>\\server\\setup.mjs".');
+    if (!ext && !existsSync(hostManifest)) missing.push('The native host is not set up. Run: node "<skill folder>\\server\\setup.mjs".');
     if (!chromeRunning) missing.push('Chrome is closed. The next browser call opens it.');
     else if (!ext) missing.push('The Easy Browser Use extension is not connected in Chrome.');
     for (const d of dialogs.filter(d => d.kind === 'credential')) {
@@ -873,7 +875,7 @@ function onClient(socket) {
     if (role === 'adapter') {
       adapters--;
       const s = sessions.get(session);
-      if (s) { s.connected = false; s.lastSeen = Date.now(); saveState(); }
+      if (s) { s.connected = false; s.restored = false; s.lastSeen = Date.now(); saveState(); }
       log('adapter disconnected', session);
     }
     if (role === 'host') extDisconnected(socket);
