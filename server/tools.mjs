@@ -5,7 +5,7 @@ import * as messages from './messages.mjs';
 const str = { type: 'string' };
 const bool = { type: 'boolean' };
 const tab = { type: 'string', pattern: '^t?\\d+$' };
-const ref = { type: 'string', pattern: '^e\\d+$' };
+const ref = { type: 'string', pattern: '^(f\\d+)?e\\d+$' }; // e14, or f3e14 for an element inside a frame
 
 // readOnly: reads and changes nothing. openWorld: reaches the web.
 const specs = {
