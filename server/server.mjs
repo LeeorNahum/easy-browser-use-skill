@@ -198,7 +198,7 @@ function onExtensionRequest(op, params) {
       incoming.delete(transfer.id);
       if (transfer.bytes === 0) {
         try { unlinkSync(transfer.file); } catch {}
-        autoSaved.set(transfer.id, { error: 'The file the page built arrived empty, so nothing was saved.', at: Date.now() });
+        autoSaved.set(transfer.id, { error: 'The download capture received no bytes. Nothing was saved.', at: Date.now() });
         return {};
       }
       try {
