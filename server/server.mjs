@@ -761,7 +761,8 @@ const handlers2 = {
       return { pressed: a.button, ...(a.title ? { title: a.title } : {}) };
     }
     const r = await helperCall('prompts.list', {});
-    return { prompts: r.prompts ?? [] };
+    // Only what asks something: a prompt with buttons, or a file dialog, never Chrome's download list
+    return { prompts: (r.prompts ?? []).filter(p => ['save', 'open', 'folder', 'credential', 'box'].includes(p.kind) || isPrompt(p)) };
   },
 
   async status() {
@@ -787,7 +788,7 @@ const handlers2 = {
       extension: ext ? { connected: true, version: ext.hello.extension, ...(extBuild ? { build: extBuild } : {}), ...(ext.hello.contentBuild ? { contentBuild: ext.hello.contentBuild } : {}), browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
       helper: helperState,
       agents: [...sessions.values()].filter(s => s.connected).length,
-      dialogs: dialogs.filter(d => !d.handled).map(d => ({ kind: d.kind, title: d.title, ...(promptText(d) ? { text: promptText(d) } : {}), ...(d.buttons ? { buttons: d.buttons } : {}), ...(d.window?.title ? { window: d.window.title } : {}) })),
+      dialogs: dialogs.filter(d => !d.handled && (d.kind !== 'prompt' || isPrompt(d))).map(d => ({ kind: d.kind, title: d.title, ...(promptText(d) ? { text: promptText(d) } : {}), ...(d.buttons ? { buttons: d.buttons } : {}), ...(d.window?.title ? { window: d.window.title } : {}) })),
       ok: missing.length === 0,
       missing,
     };
@@ -916,12 +917,16 @@ async function realClick(session, a) {
     // The mouse lands wherever the tab's place is on screen, so it must be the tab showing in its window
     if (place.tabActive === false) throw new ToolError('NOT_VISIBLE', `${tabRef(id)} could not be brought to the front of its window, so the mouse was not used.`);
     let done;
+    const request = {
+      window: { ...place.window, activeTabTitle: place.title },
+      target: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
+    };
+    log('real click asks the helper', request);
     try {
-      done = await helperCall('input.click', {
-        window: { ...place.window, activeTabTitle: place.title },
-        target: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
-      }, 20000);
+      done = await helperCall('input.click', request, 20000);
+      log('real click done', done);
     } catch (error) {
+      log('real click failed', error.code, error.message, error.data ?? '');
       // The window was already brought forward for the click, and the agent should know that
       error.detail = `${error.detail ?? error.message} Chrome was asked to bring the tab's window forward before this.`;
       throw error;
