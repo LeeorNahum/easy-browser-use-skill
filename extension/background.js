@@ -4,6 +4,8 @@
 // also what keeps this worker alive. Protocol: INTERFACES.md in the build folder.
 
 const HOST = 'easy_browser_use';
+// Changes with every change to any of the extension's files, so mixed versions show.
+const BUILD = '3.0.0-2026-12-15.6';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -65,6 +67,7 @@ function connect() {
     type: 'hello',
     browserSession: session,
     extension: VERSION,
+    build: BUILD,
     browser: navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] || navigator.userAgent,
     id: chrome.runtime.id,
   }));
@@ -270,11 +273,10 @@ const tabOps = {
   async 'tabs.activate'({ id, focusWindow = true }) {
     const t = await getTab(id);
     await chrome.tabs.update(t.id, { active: true });
-    if (focusWindow) {
-      const w = await chrome.windows.get(t.windowId);
-      await chrome.windows.update(t.windowId, { focused: true, ...(w.state === 'minimized' ? { state: 'normal' } : {}) });
-    }
-    return {};
+    const w = await chrome.windows.get(t.windowId);
+    const wasMinimized = w.state === 'minimized';
+    if (focusWindow) await chrome.windows.update(t.windowId, { focused: true, ...(wasMinimized ? { state: 'normal' } : {}) });
+    return { wasMinimized, agentWindow: t.windowId === agentWindowId };
   },
 };
 
@@ -352,7 +354,8 @@ function scriptingError(e, tab) {
     const files = tab && tab.url && tab.url.startsWith('file:') ? ' For a file on disk, turn on "Allow access to file URLs" for Easy Browser Use in chrome://extensions, or open it through a local server.' : '';
     return new Fail('PAGE_NOT_SCRIPTABLE', `Chrome keeps extensions out of this page${where}.${files}`);
   }
-  if (/No frame with id|Frame with ID .* was removed|No tab with id/i.test(m)) return new Fail('ELEMENT_STALE', 'The page navigated or the frame closed. Read the page again.');
+  if (/No tab with id/i.test(m) || (tab === null)) return new Fail('TAB_NOT_FOUND', 'That tab is closed. List the tabs again.');
+  if (/No frame with id|Frame with ID .* was removed/i.test(m)) return new Fail('ELEMENT_STALE', 'The page navigated or the frame closed. Read the page again.');
   if (/showing error page/i.test(m)) return new Fail('NAVIGATION_FAILED', 'The tab is showing Chrome\'s error page.');
   return new Fail('INTERNAL', m);
 }
@@ -403,6 +406,7 @@ async function page(tabId, op, params = {}, frameId = 0, timeoutMs = PAGE_TIMEOU
   } catch (e) {
     if (e instanceof Fail) throw e;
     tab = tab || await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) throw new Fail('TAB_NOT_FOUND', `No tab ${tabId}. It was probably closed. List the tabs again.`);
     if (tab && tab.discarded) {
       await ensureInjected(tabId, [frameId]);
       return page(tabId, op, params, frameId, Math.max(1000, deadline - Date.now()));
@@ -411,8 +415,26 @@ async function page(tabId, op, params = {}, frameId = 0, timeoutMs = PAGE_TIMEOU
   }
   const r = results && results[0] && results[0].result;
   if (!r || r.missing) throw new Fail('ELEMENT_STALE', 'The page navigated while the extension worked on it. Read the page again.');
+  if (r.build && r.build !== BUILD && !params.__retried) {
+    if (r.build < BUILD) {
+      // The page holds an older content script: give it this one and run the op again.
+      await ensureInjected(tabId, [frameId]);
+      return page(tabId, op, { ...params, __retried: true }, frameId, Math.max(1000, deadline - Date.now()));
+    }
+    // The files on disk are newer than this worker: reload once to run them.
+    await reloadForNewerFiles(r.build);
+  }
   if (!r.ok) throw new Fail(r.error.code, r.error.message);
   return r.result;
+}
+
+async function reloadForNewerFiles(found) {
+  const { staleReloadAt } = await chrome.storage.session.get('staleReloadAt').catch(() => ({}));
+  if (staleReloadAt && Date.now() - staleReloadAt < 120000) return;
+  await chrome.storage.session.set({ staleReloadAt: Date.now() }).catch(() => {});
+  sendEvent('extension.reloading', { from: BUILD, to: found });
+  setTimeout(() => chrome.runtime.reload(), 200);
+  throw new Fail('EXTENSION_RELOADING', 'The extension found newer files of its own and is reloading. Try again in a few seconds.');
 }
 
 // ---------- reading ----------
@@ -532,7 +554,7 @@ function describeDownload(d) {
 function downloadsFor(t0, pageUrls, linkUrl) {
   const pages = new Set(pageUrls.filter(Boolean));
   return [...recentDownloads.values()].filter(d => {
-    if (d.createdAt < t0 - 50 || d.byExtensionId) return false;
+    if (!d.createdAt || d.createdAt < t0 - 50 || d.byExtensionId) return false;
     if (linkUrl && (d.url === linkUrl || d.finalUrl === linkUrl)) return true;
     return d.referrer && pages.has(d.referrer);
   });
@@ -575,8 +597,11 @@ async function act(params) {
     let pageInfo = await page(tabId, 'events', {}, frameId, Math.min(6000, left())).catch(() => null);
     const pageUrls = [tabBefore.url, tabAfter.url];
     const link = did && (did.newTabLink || did.link) || null;
-    const waitMore = isClick && did && did.mayDownload ? Math.min(3000, left() - 3000) : 0;
-    const until = Date.now() + waitMore;
+    const pending = () => pageInfo && pageInfo.events.some(e => e.kind === 'download-pending');
+    const waitMore = params.waitDownloadMs ? Math.min(params.waitDownloadMs, left() - 3000)
+      : pending() ? Math.min(10000, left() - 3000)
+      : isClick && did && did.mayDownload ? Math.min(3000, left() - 3000) : 0;
+    let until = Date.now() + waitMore;
     const settled = () => pageInfo && (pageInfo.downloads > 0 || pageInfo.events.some(e => e.kind === 'download' || e.kind === 'download-error'));
     while (pageInfo && !settled() && !downloadsFor(t0, pageUrls, link).length && Date.now() < until) {
       await sleep(300);
@@ -585,6 +610,9 @@ async function act(params) {
       pageInfo.events.push(...more.events);
       pageInfo.downloads = more.downloads;
       pageInfo.state = more.state;
+      if (more.newText && more.newText.length) pageInfo.newText = more.newText;
+      // A save the page has begun: wait for its bytes.
+      if (pending()) until = Math.max(until, Math.min(Date.now() + 10000, deadline - 3000));
     }
     if (pageInfo && !effect.navigated && pageInfo.state.url !== before.url) effect.navigated = { url: pageInfo.state.url, title: pageInfo.state.title, samePage: true };
 
@@ -606,7 +634,15 @@ async function act(params) {
 
     const mine = downloadsFor(t0, pageUrls, link);
     if (mine.length) {
-      const fresh = await Promise.all(mine.map(d => chrome.downloads.search({ id: d.id }).then(r => r[0] || d, () => d)));
+      const look = () => Promise.all(mine.map(d => chrome.downloads.search({ id: d.id }).then(r => r[0] || d, () => d)));
+      let fresh = await look();
+      // A small file finishes in a moment: wait a few seconds so the result can name the
+      // saved file and its size. A Save As (no name yet) or a big file returns as is.
+      const waitUntil = Date.now() + Math.min(5000, left() - 2000);
+      while (fresh.some(d => d.state === 'in_progress' && d.filename) && Date.now() < waitUntil) {
+        await sleep(300);
+        fresh = await look();
+      }
       effect.chromeDownloads = fresh.map(describeDownload);
     }
 
@@ -621,7 +657,7 @@ async function act(params) {
       const dlErr = ev.filter(e => e.kind === 'download-error');
       if (dlErr.length) effect.downloadError = dlErr[0].message;
       if (pageInfo.downloads > 0) {
-        const got = await page(tabId, 'sendCaptured', {}, frameId, Math.max(1000, left())).catch(e => [{ error: e.message }]);
+        const got = await page(tabId, 'sendCaptured', { transfer: params.transfer }, frameId, Math.max(1000, left())).catch(e => [{ error: e.message }]);
         const ok = got.filter(g => g.transfer);
         if (ok.length) {
           effect.download = ok[0];
@@ -724,8 +760,10 @@ async function downloadFetch({ id, ref, url, transfer, filename }) {
   }
 }
 
-async function downloadClick({ id, ref, dialogs }) {
-  const { effect } = await act({ id, ref, action: 'click', dialogs, budgetMs: 15000 });
+async function downloadClick({ id, ref, dialogs, transfer }) {
+  // The caller wants a file from this click, so wait for one longer than a plain click
+  // does. A file the page builds goes into the caller's transfer when it gave one.
+  const { effect } = await act({ id, ref, action: 'click', dialogs, transfer, waitDownloadMs: 10000, budgetMs: 20000 });
   if (effect.download) return { ...effect.download, how: 'page', pageUrl: effect.pageUrl };
   const mine = effect.chromeDownloads || [];
   if (mine.length > 1) {
@@ -1037,7 +1075,7 @@ const OPS = {
     return { state: d ? d.state : 'gone' };
   },
   async 'extension.info'() {
-    return { version: VERSION, id: chrome.runtime.id, browser: navigator.userAgent };
+    return { version: VERSION, build: BUILD, id: chrome.runtime.id, browser: navigator.userAgent };
   },
 };
 

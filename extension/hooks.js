@@ -29,6 +29,7 @@
       dialogs = d.dialogs === 'accept' ? 'accept' : 'dismiss';
     } else if (d.nonce === nonce) {
       armedUntil = 0;
+      blobs.clear();
     }
   });
 
@@ -41,14 +42,30 @@
     }
   };
 
-  // fetch() is called before this returns, so a page that revokes its blob URL right
-  // after clicking still hands over the file.
+  // The Blob behind each blob: URL the page makes during an agent's action, so a page
+  // that revokes its URL right after clicking still hands over the file. Kept only while
+  // the action is armed, and let go when it ends.
+  const blobs = new Map();
+  const realCreate = URL.createObjectURL;
+  URL.createObjectURL = function (obj) {
+    const url = realCreate.apply(this, arguments);
+    if (armed() && obj instanceof Blob) {
+      blobs.set(url, obj);
+      setTimeout(() => blobs.delete(url), 30000);
+    }
+    return url;
+  };
+
   function capture(source, url, name) {
-    const started = fetch(url);
-    started.then(async res => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buffer = await res.arrayBuffer();
-      const mime = (res.headers.get('content-type') || '').split(';')[0] || 'application/octet-stream';
+    post({ kind: 'download-pending', source });
+    const blob = blobs.get(url);
+    const read = blob
+      ? blob.arrayBuffer().then(buffer => ({ buffer, mime: blob.type || 'application/octet-stream' }))
+      : fetch(url).then(async res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return { buffer: await res.arrayBuffer(), mime: (res.headers.get('content-type') || '').split(';')[0] || 'application/octet-stream' };
+      });
+    read.then(({ buffer, mime }) => {
       post({ kind: 'download', source, name: name || nameFromUrl(url) || 'download', mime, buffer }, [buffer]);
     }).catch(e => post({ kind: 'download-error', source, message: String(e && e.message || e) }));
   }
@@ -149,6 +166,7 @@
     const realSave = window.showSaveFilePicker;
     window.showSaveFilePicker = async function (options) {
       if (!armed()) return realSave.apply(this, arguments);
+      post({ kind: 'download-pending', source: 'save picker' });
       return makeFile(String((options && options.suggestedName) || 'download').slice(0, 200));
     };
   }
