@@ -100,7 +100,7 @@ test('an adapter killed mid-session: its tabs are closed after the grace period,
   assert.ok(!peek.isError, text(peek));
   const acted = await b.call('click', { tab: keep, ref: 'e1' }); // acting does
   assert.ok(!acted.isError, text(acted));
-  await sleep(2500);
+  await sleep(4500); // well past the 3 s grace period, even on a loaded machine
   const tabs = (await b.call('list_tabs')).structuredContent.windows[0].tabs;
   assert.ok(tabs.some(t => t.tab === keep && t.owner === 'yours'), 'the tab taken back stays');
   assert.ok(!tabs.some(t => t.tab === drop), 'the left tab was closed');
