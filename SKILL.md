@@ -17,7 +17,7 @@ Search the harness's tools for `easy-browser-use` if they aren't visible. For in
 
 ## Working in a tab
 
-- For an existing tab, call `list_tabs`. Count within the intended window, check the title and URL, and say which tab you chose. Otherwise use `open_tab`. Agents share a window that starts minimized.
+- For an existing tab, call `list_tabs`. Count within the intended window, check the title and URL, and say which tab you chose. Otherwise use `open_tab`. By default, agents' tabs open without taking focus from the user.
 - For cleanup, close only tabs you opened. Use `keep_tab` to leave one for the user. Pass `user_tab: true` to `close_tab` only when the user asked you to close that specific tab. Another active agent's tab returns `TAB_NOT_OWNED` even with the flag.
 - Use `read_page` or `find` for references. Read again for a stale reference, or list tabs again if one disappeared.
 - Even a timed-out click can take effect. If nothing visible happens, check with `read_page` or `wait_for` and leave the result unconfirmed if still unclear. Use `click` with `real: true` only when the page says it refused the scripted click or needs a mouse click. This brings Chrome forward and briefly uses the mouse.
@@ -25,7 +25,7 @@ Search the harness's tools for `easy-browser-use` if they aren't visible. For in
 - To save an attachment or export, call `download` instead of clicking. Check the returned path and size. If a click already saved the file in Downloads, move it instead of downloading again. Downloads is temporary. Save files the user keeps in their project or Desktop folder.
 - To attach local files, use `upload` instead of clicking. For a drop zone, set `drop: true`. Check the attachment list and wait for the site to finish uploading before sending.
 - Omit the reference and URL only when `browser_prompts` or a tool result names a dialog still open for your tab. Use `download` with a folder for Save As or `upload` with paths for Open. A click alone doesn't mean a dialog opened.
-- Check `browser_prompts` for prompts outside the page and `status` for other open dialogs. Agents share a window. Match the site and request to your task before answering. This can bring Chrome in front of the user's work.
+- Check `browser_prompts` for prompts outside the page and `status` for other open dialogs. A prompt may belong to someone else. Match the site and request to your task before answering. This can bring Chrome in front of the user's work.
 
 ## Signing in
 
