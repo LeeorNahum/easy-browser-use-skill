@@ -356,9 +356,9 @@ async function onHelperEvent({ event: kind, data }) {
   const running = live.filter(e => !e.settled);
   const owners = dialog.kind === 'prompt' && running.length ? running : live;
   if (waiters.length + owners.length !== 1) {
-    // A prompt nobody can be sure of is named in the next result from this window, so a quick second click still
-    // hears about it. A file dialog is never answered on a guess.
-    if (dialog.kind === 'prompt' && !waiters.length) {
+    // A prompt or a late Save As or Open nobody can be sure of is named in the next result from this window, so the
+    // agent hears about it there, marked as possibly another agent's. A file dialog is never answered on a guess.
+    if (['prompt', 'save', 'open'].includes(dialog.kind) && !waiters.length) {
       if (!unclaimedPrompts.has(windowId)) unclaimedPrompts.set(windowId, []);
       const list = unclaimedPrompts.get(windowId);
       dialog.unclaimed = true; // named later in this window, possibly raised by another agent sharing it
