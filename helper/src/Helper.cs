@@ -93,7 +93,7 @@ namespace EasyBrowserUse.Helper
             var down = new INPUT { type = 1, ki = new KEYBDINPUT { wVk = vk } };
             var up = new INPUT { type = 1, ki = new KEYBDINPUT { wVk = vk, dwFlags = 2 } };
             if (SendInput(2, new[] { down, up }, Marshal.SizeOf(typeof(INPUT))) != 2)
-                throw new HelperError("ERROR", "Windows refused the key press (SendInput error " + Marshal.GetLastWin32Error() + ")");
+                throw new HelperError("INTERNAL", "Windows refused the key press (SendInput error " + Marshal.GetLastWin32Error() + ")");
         }
     }
 
@@ -196,8 +196,9 @@ namespace EasyBrowserUse.Helper
             // The class first, since it costs nothing, then the process for the few that qualify
             string cls = Native.Class(h);
             bool chromeClass = cls == "#32770" || cls.StartsWith("Chrome_WidgetWin_");
-            if (!chromeClass && cls != "Credential Dialog Xaml Host" && cls != "Shell_SystemDialog") return null;
             var proc = Procs.Name(Native.Pid(h));
+            if (!chromeClass && !string.Equals(proc, "CredentialUIBroker", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(proc, "consent", StringComparison.OrdinalIgnoreCase) && !string.Equals(proc, "PickerHost", StringComparison.OrdinalIgnoreCase)) return null;
             if (!string.Equals(proc, Procs.ChromeName, StringComparison.OrdinalIgnoreCase))
             {
                 // Windows' own prompts. A sign-in prompt only the user can answer, such as Windows
@@ -299,7 +300,7 @@ namespace EasyBrowserUse.Helper
                     // never counts as appearing after a click
                     kv.Value.FirstSeen = first ? 0 : now;
                     seen[kv.Key] = kv.Value;
-                    if (!first) appeared.Add(kv.Value);
+                    appeared.Add(kv.Value);
                 }
                 foreach (var k in seen.Keys.ToList())
                     if (!current.ContainsKey(k)) { gone.Add(seen[k]); seen.Remove(k); }
@@ -460,6 +461,16 @@ namespace EasyBrowserUse.Helper
         public static volatile bool ExitAfterReply;
         // Windows that window.front may bring back: those it moved away from
         public static readonly HashSet<IntPtr> Previous = new HashSet<IntPtr>();
+        static readonly Queue<IntPtr> previousOrder = new Queue<IntPtr>();
+        public static void RememberPrevious(IntPtr h)
+        {
+            lock (Previous)
+            {
+                if (!Previous.Add(h)) return;
+                previousOrder.Enqueue(h);
+                while (previousOrder.Count > 16) Previous.Remove(previousOrder.Dequeue());
+            }
+        }
         static bool diagnostics;
         static readonly object outGate = new object();
         static JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
@@ -503,12 +514,15 @@ namespace EasyBrowserUse.Helper
             desktop = new Mutex(false, "Local\\easy-browser-use-helper-desktop", out created);
 
             watcher = new Watcher(Emit);
-            watcher.Poll();   // what is open now is the baseline, before the helper says it is ready
-            watcher.Start();
+
 
             var ready = new Dictionary<string, object>();
             ready["type"] = "ready"; ready["version"] = Version; ready["pid"] = Process.GetCurrentProcess().Id;
             Emit(ready);
+            // What is open now is announced first, with firstSeen 0, so a dialog that opened while no
+            // helper ran is not missed, and is never taken as appearing after a click
+            watcher.Poll();
+            watcher.Start();
 
             // Requests are read on their own thread, so a closed stdin ends the helper at once, even
             // in the middle of a request: its owner is gone and a new one will start a new helper
@@ -603,6 +617,7 @@ namespace EasyBrowserUse.Helper
                 case "prompts.press": return Desktop(req, () => Prompts.Press(req, watcher));
                 case "window.front": return Desktop(req, () => Focus.Bring(req));
                 case "saved_login.pick": return Desktop(req, () => SavedLogin.Pick(req, watcher));
+                case "input.click": return Desktop(req, () => RealClick.Click(req));
                 case "prompts.inspect":
                     if (!diagnostics) throw new HelperError("INVALID_ARGUMENT", "prompts.inspect runs only when the helper is started with --diagnostics");
                     return SavedLogin.Inspect(req, watcher);

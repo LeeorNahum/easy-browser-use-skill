@@ -241,10 +241,14 @@ namespace EasyBrowserUse.Helper
         // The field's centre on screen, from the page.rect the extension gives: field {x, y, width,
         // height, devicePixelRatio} in CSS pixels of the viewport. The viewport's place on screen is
         // the page area Chrome draws into, read from the window itself.
-        static int[] FieldPoint(Dictionary<string, object> req, IntPtr browser)
+        static int[] FieldPoint(Dictionary<string, object> req, IntPtr browser) { return PagePoint(req, "field", browser, true); }
+
+        // A point on screen inside an element whose rect in CSS pixels of the viewport the extension
+        // gave: its centre, or near its left edge for a text field
+        public static int[] PagePoint(Dictionary<string, object> req, string key, IntPtr browser, bool nearLeft)
         {
             object f;
-            if (!req.TryGetValue("field", out f) || !(f is Dictionary<string, object>)) return null;
+            if (!req.TryGetValue(key, out f) || !(f is Dictionary<string, object>)) return null;
             var field = (Dictionary<string, object>)f;
             double x = Convert.ToDouble(field["x"]), y = Convert.ToDouble(field["y"]);
             double w = field.ContainsKey("width") ? Convert.ToDouble(field["width"]) : 0;
@@ -253,10 +257,10 @@ namespace EasyBrowserUse.Helper
             var page = Input.PageArea(browser);
             if (page == null) throw new HelperError("NO_WINDOW", "Chrome's page area was not found in its window");
             // A little in from the left edge, where a field's own buttons never sit
-            int sx = page[0] + (int)Math.Round((x + Math.Min(w / 2, 24)) * dpr);
+            int sx = page[0] + (int)Math.Round((x + (nearLeft ? Math.Min(w / 2, 24) : w / 2)) * dpr);
             int sy = page[1] + (int)Math.Round((y + h / 2) * dpr);
             if (sx < page[0] || sy < page[1] || sx >= page[0] + page[2] || sy >= page[1] + page[3])
-                throw new HelperError("NOT_INTERACTABLE", "The field is outside the visible page. Scroll it into view first.");
+                throw new HelperError("NOT_INTERACTABLE", "The element is outside the visible page. Scroll it into view first.");
             return new[] { sx, sy };
         }
 
@@ -285,6 +289,40 @@ namespace EasyBrowserUse.Helper
                 var o = new Dictionary<string, object>(); o["elements"] = list;
                 return (object)o;
             });
+        }
+    }
+
+    // A real click on the page, for the rare element that ignores the extension's own click: the
+    // window comes forward, the pointer clicks once at the element and goes back, focus goes back.
+    static class RealClick
+    {
+        public static object Click(Dictionary<string, object> req)
+        {
+            IntPtr browser = Target.Browser(req, true);
+            int count = (int)Program.Long(req, "clickCount", 1);
+            if (count < 1 || count > 2) throw new HelperError("INVALID_ARGUMENT", "clickCount is 1 or 2");
+            bool restore = Program.Bool(req, "restoreFocus", true);
+            var point = SavedLogin.PagePoint(req, "target", browser, false);
+            if (point == null) throw new HelperError("INVALID_ARGUMENT", "input.click needs target, the element's rect from page.rect");
+            var result = new Dictionary<string, object>();
+            IntPtr previous = Native.GetForegroundWindow();
+            bool moved = false;
+            try
+            {
+                moved = Focus.Forward(browser);
+                result["broughtForward"] = moved;
+                Input.ClickAt(browser, point[0], point[1], count);
+                result["clicked"] = true;
+                result["point"] = point;
+                result["window"] = Windows.Describe(browser);
+                return result;
+            }
+            finally
+            {
+                // restoredFocus is true when focus went back to the window that was in front
+                if (restore && moved) { Thread.Sleep(150); Focus.Restore(previous, result); result["restoredFocus"] = result.ContainsKey("restoredFocus") && !(result["restoredFocus"] is bool); }
+                else result["restoredFocus"] = !moved;
+            }
         }
     }
 
@@ -323,7 +361,9 @@ namespace EasyBrowserUse.Helper
 
         // One left click at a screen point, which must land inside the given window. The pointer
         // goes back where it was.
-        public static void ClickAt(IntPtr browser, int x, int y)
+        public static void ClickAt(IntPtr browser, int x, int y) { ClickAt(browser, x, y, 1); }
+
+        public static void ClickAt(IntPtr browser, int x, int y, int count)
         {
             if (!PageAt(browser, x, y))
                 throw new HelperError("NOT_INTERACTABLE", "Something other than the page covers the field at that point, so no click was sent")
@@ -337,8 +377,11 @@ namespace EasyBrowserUse.Helper
                 SetCursorPos(was.X, was.Y);
                 throw new HelperError("NO_FOCUS", "The pointer or the front window changed before the click, so no click was sent");
             }
-            mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
-            mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+            for (int i = 0; i < count; i++)
+            {
+                mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
+                mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+            }
             Thread.Sleep(30);
             SetCursorPos(was.X, was.Y);
         }

@@ -85,8 +85,27 @@ namespace EasyBrowserUse.Helper
         {
             return Bounded.Run("Reading a window's tab strip", 3000, () =>
             {
+                // Only Chrome's own frame is searched, a few levels deep, never inside a page
                 var root = AutomationElement.FromHandle(h);
-                var strip = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Tab));
+                var walker = TreeWalker.ControlViewWalker;
+                AutomationElement strip = null;
+                var level = new List<AutomationElement> { root };
+                for (int depth = 0; depth < 8 && strip == null && level.Count > 0; depth++)
+                {
+                    var next = new List<AutomationElement>();
+                    foreach (var e in level)
+                    {
+                        for (var c = walker.GetFirstChild(e); c != null && next.Count < 200; c = walker.GetNextSibling(c))
+                        {
+                            var t = c.Current.ControlType;
+                            if (t == ControlType.Document) continue;
+                            if (t == ControlType.Tab) { strip = c; break; }
+                            next.Add(c);
+                        }
+                        if (strip != null) break;
+                    }
+                    level = next;
+                }
                 if (strip == null) return new List<string>();
                 return strip.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem))
                     .Cast<AutomationElement>().Select(e => e.Current.Name).ToList();
@@ -139,7 +158,7 @@ namespace EasyBrowserUse.Helper
             var r = new Dictionary<string, object>();
             r["window"] = Windows.IsBrowser(h) ? Windows.Describe(h) : Describe(h);
             r["broughtForward"] = moved;
-            if (moved) { r["previous"] = Describe(prev); lock (Program.Previous) Program.Previous.Add(prev); }
+            if (moved) { r["previous"] = Describe(prev); Program.RememberPrevious(prev); }
             return r;
         }
 
@@ -204,6 +223,7 @@ namespace EasyBrowserUse.Helper
     {
         public static object Answer(Dictionary<string, object> req, Watcher watcher)
         {
+            MsgLimit = 2000;
             var paths = Program.Strings(req, "paths");
             var single = Program.Str(req, "path", null);
             if (single != null) paths.Insert(0, single);
@@ -287,6 +307,8 @@ namespace EasyBrowserUse.Helper
             finally { Program.AnsweringFilter = null; }
 
             var h = dialog.Hwnd;
+            // From here each window message gets at most what the request has left
+            MsgLimit = (uint)Math.Max(100, Math.Min(2000, (opDeadline - Environment.TickCount) / 4));
             var result = new Dictionary<string, object>();
             result["dialog"] = dialog.ToJson();
             var over = OwnedBoxes(h);
@@ -323,7 +345,7 @@ namespace EasyBrowserUse.Helper
                 var folder = Path.GetDirectoryName(paths[0]);
                 if (!Directory.Exists(folder))
                 {
-                    try { Directory.CreateDirectory(folder); result["createdFolder"] = folder; }
+                    try { Bounded.Run("Making the folder", 3000, () => Directory.CreateDirectory(folder)); result["createdFolder"] = folder; }
                     catch (Exception e) { throw new HelperError("BAD_PATH", "The folder '" + folder + "' could not be made (" + e.Message + "). The dialog is left open.").With("dialog", dialog.ToJson()); }
                 }
             }
@@ -334,7 +356,7 @@ namespace EasyBrowserUse.Helper
             }
             string text = paths.Count > 1 ? string.Join(" ", paths.Select(p => "\"" + p + "\"")) : paths[0];
             IntPtr r;
-            if (Native.SendText(edit, Native.WM_SETTEXT, IntPtr.Zero, text, Native.SMTO_ABORTIFHUNG, 2000, out r) == IntPtr.Zero)
+            if (Native.SendText(edit, Native.WM_SETTEXT, IntPtr.Zero, text, Native.SMTO_ABORTIFHUNG, MsgLimit, out r) == IntPtr.Zero)
                 throw new HelperError("NOT_SET", "The dialog did not take the path in time. It is left open.");
             if (ReadBox(edit) != text) throw new HelperError("NOT_SET", "The file name box does not hold the path. The dialog is left open.");
 
@@ -347,7 +369,7 @@ namespace EasyBrowserUse.Helper
                 Thread.Sleep(150);
                 if (!Native.IsWindow(h) || !Native.IsWindowVisible(h))
                 {
-                    if (!WaitGone(h, 1500)) continue;
+                    if (!WaitGone(h, Math.Min(1500, Math.Max(100, deadline - Environment.TickCount)))) continue;
                     // The dialog closing means Chrome took the paths. Whether the file landed, or
                     // the page got the files, is for the caller to confirm: "confirmed" says only
                     // what the helper itself saw on disk.
@@ -413,6 +435,15 @@ namespace EasyBrowserUse.Helper
                 Thread.Sleep(150);
             }
             result["fileExists"] = false;
+            // Chrome writes a download to "Unconfirmed <n>.crdownload" or "<name>.crdownload" in the
+            // folder first, so a file still arriving is said to be downloading
+            try
+            {
+                var dir = Path.GetDirectoryName(path);
+                if (Directory.GetFiles(dir, "*.crdownload").Any(f => File.GetLastWriteTime(f) >= DateTime.Now.AddSeconds(-30)))
+                    result["downloading"] = true;
+            }
+            catch { }
         }
 
         static void Post(IntPtr h, int id)
@@ -451,7 +482,6 @@ namespace EasyBrowserUse.Helper
         // A network path can take a long time to answer, so its checks run under a time limit
         static bool Exists(string p)
         {
-            if (!p.StartsWith("\\\\")) return File.Exists(p) || Directory.Exists(p);
             try { return Bounded.Run("Checking " + p, 3000, () => File.Exists(p) || Directory.Exists(p)); }
             catch (HelperError) { throw new HelperError("BAD_PATH", "'" + p + "' did not answer within 3 s. Nothing more was done."); }
         }
@@ -516,12 +546,15 @@ namespace EasyBrowserUse.Helper
             return Native.Children(dialog).FirstOrDefault(c => Native.Class(c) == "Edit" && Native.GetDlgCtrlID(c) == 1001);
         }
 
+        // Each window message waits no longer than the request has left, and at most 2 s
+        public static uint MsgLimit = 2000;
+
         static string ReadBox(IntPtr edit)
         {
             IntPtr r;
-            if (Native.ReadText(edit, Native.WM_GETTEXTLENGTH, IntPtr.Zero, null, Native.SMTO_ABORTIFHUNG, 2000, out r) == IntPtr.Zero) return null;
+            if (Native.ReadText(edit, Native.WM_GETTEXTLENGTH, IntPtr.Zero, null, Native.SMTO_ABORTIFHUNG, MsgLimit, out r) == IntPtr.Zero) return null;
             var sb = new StringBuilder(r.ToInt32() + 1);
-            if (Native.ReadText(edit, Native.WM_GETTEXT, new IntPtr(sb.Capacity), sb, Native.SMTO_ABORTIFHUNG, 2000, out r) == IntPtr.Zero) return null;
+            if (Native.ReadText(edit, Native.WM_GETTEXT, new IntPtr(sb.Capacity), sb, Native.SMTO_ABORTIFHUNG, MsgLimit, out r) == IntPtr.Zero) return null;
             return sb.ToString();
         }
     }
@@ -537,7 +570,7 @@ namespace EasyBrowserUse.Helper
             var list = new List<object>();
             foreach (var s in watcher.Snapshot())
             {
-                if (browser != IntPtr.Zero && s.Browser != browser) continue;
+                if (browser != IntPtr.Zero && s.Browser != browser && s.Kind != "credential" && s.Kind != "system") continue;
                 list.Add(Read(s, timeout));
             }
             var r = new Dictionary<string, object>();

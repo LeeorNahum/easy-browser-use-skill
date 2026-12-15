@@ -88,15 +88,20 @@ export async function ensureHelper() {
 }
 
 // Removes builds of older sources and folders left by a build that was killed. A build still
-// running holds its exe open, so removing it fails and it is left for next time.
+// running holds its exe open, so deleting it fails and it is left for next time.
 function prune(base, keep) {
   for (const name of fs.readdirSync(base)) {
     if (name === keep) continue;
     const full = path.join(base, name);
     try {
-      if (name.endsWith('.tmp') && Date.now() - fs.statSync(full).mtimeMs < 3600000) continue;
+      // A build in progress, or another version's build still in use, is left alone: a stale
+      // .tmp after an hour, an older build after a day
+      const age = Date.now() - fs.statSync(full).mtimeMs;
+      if (age < (name.endsWith('.tmp') ? 3600000 : 86400000)) continue;
+      // Deleting a running exe fails, while renaming one would succeed, so delete the exe first
+      // and leave the folder when that fails
       const exe = path.join(full, 'ebu-helper.exe');
-      if (fs.existsSync(exe)) fs.renameSync(exe, `${exe}.old`); // fails while that helper runs
+      if (fs.existsSync(exe)) fs.unlinkSync(exe);
       fs.rmSync(full, { recursive: true, force: true });
     } catch {}
   }
