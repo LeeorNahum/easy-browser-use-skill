@@ -167,11 +167,15 @@ export const errors = {
 
 const line = value => String(value ?? '').replace(/\s+/g, ' ').trim()
 
-export function errorText(code, detail) {
+export function errorText(code, detail, data) {
   const { message, hint } = Object.hasOwn(errors, code) ? errors[code] : errors.INTERNAL
   const reason = line(detail)
+  const names = (code === 'SAVED_LOGIN_AMBIGUOUS' || code === 'SAVED_LOGIN_NOT_FOUND') && Array.isArray(data?.shown)
+    ? data.shown.filter(name => typeof name === 'string').map(name => line(name.split(/[\r\n]/)[0])).filter(Boolean)
+    : []
+  const offered = names.length ? `Chrome offered ${names.join(', ')}.` : ''
   const extra = reason && reason !== message ? reason.replace(/([^.!?])$/, '$1.') : ''
-  return [`${line(code) || 'INTERNAL'}: ${message}`, extra, hint].filter(Boolean).join(' ')
+  return [`${line(code) || 'INTERNAL'}: ${message}`, extra, offered, hint].filter(Boolean).join(' ')
 }
 
 const heading = ({ tab, title, url }) => [tab, line(title), line(url)].filter(Boolean).join(' | ')
@@ -201,7 +205,8 @@ function action(verb) {
       for (const d of effect.chromeDownloads ?? []) {
         lines.push(`Chrome download (${line(d.state)}): ${line(d.filename || d.url)}. Check that the file belongs to this task.`)
       }
-      if ((effect.download || effect === 'download') && !dialogs.length) lines.push('Download started. Verify the file before trying again.')
+      if (effect.download?.saved) lines.push(saved({ path: effect.download.saved, bytes: effect.download.bytes }))
+      else if ((effect.download || effect === 'download') && !dialogs.length) lines.push('Download started. Verify the file before trying again.')
       if (!fields && !dialogs.length && (effect === 'none' || (effect.changed === false && lines.length === 1))) {
         lines.push('No visible change yet. Check the page before repeating the action.')
       }
@@ -229,7 +234,7 @@ function status({ server, chrome, extension, helper, agents, missing = [], dialo
   if (helper.running) parts.push('desktop helper running')
   parts.push(`${agents} ${agents === 1 ? 'session' : 'sessions'}`)
   const advice = missing.map(line)
-  if (chrome.running && !extension.connected) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
+  if (chrome.running && !extension.connected && !advice.some(item => item.includes('setup.mjs'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
   if (!helper.running) advice.push(errors.HELPER_UNAVAILABLE.hint)
   return [...advice, parts.join(', ') + '.', ...dialogs.map(promptText)].join(' ')
 }
