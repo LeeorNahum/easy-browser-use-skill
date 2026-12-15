@@ -17,7 +17,7 @@ export const tools = {
   },
   open_tab: {
     title: 'Open a tab',
-    description: `Open a background tab in the user's everyday Chrome. Start here unless the task concerns an existing tab. ${route} ${cleanup}`,
+    description: `Open a tab in the user's everyday Chrome. By default, agents share a window that starts minimized. Start here unless the task concerns an existing tab. ${route} ${cleanup}`,
     args: {
       url: 'Full address to open.',
       new_window: 'Open a separate Chrome window in the same profile.',
@@ -76,7 +76,7 @@ export const tools = {
   },
   screenshot: {
     title: 'Capture a visible tab',
-    description: 'Capture the visible part of the active tab in its window as a PNG. For a background tab, use read_page or bring it forward with focus_tab first.',
+    description: 'Capture the visible part of the active tab as a PNG. For a background tab or minimized window, use read_page or bring the tab forward with focus_tab first.',
     args: { tab, path: 'Full path for the PNG. Omit to save in the server screenshots folder.' },
   },
   wait_for: {
@@ -242,7 +242,7 @@ function status({ server, chrome, extension, helper, agents, missing = [], dialo
 
 export const results = {
   list_tabs: ({ windows }) => windows.map(w => [
-    [w.window, w.focused && 'focused', w.state].filter(Boolean).join(' '),
+    [w.window, w.agentWindow && "agents' window", w.focused && 'focused', w.state].filter(Boolean).join(' '),
     ...w.tabs.map(t => [
       `${t.position}. ${t.tab}`, t.active && 'active', t.pinned && 'pinned',
       ownerLabels[t.owner], line(t.title), line(t.url),
