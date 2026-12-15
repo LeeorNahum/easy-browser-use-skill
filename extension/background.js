@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.12';
+const BUILD = '3.0.0-2026-12-15.13';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -652,7 +652,7 @@ async function collect({ tabId, frameId, tabBefore, t0, did, before, params, dea
     const link = did && (did.newTabLink || did.link) || null;
     const pending = () => pageInfo && pageInfo.events.some(e => e.kind === 'download-pending');
     const waitMore = params.waitDownloadMs ? Math.min(params.waitDownloadMs, left() - 3000)
-      : pending() ? Math.min(10000, left() - 3000)
+      : pending() ? Math.min(20000, left() - 3000)
       : isClick && did && did.mayDownload ? Math.min(3000, left() - 3000) : 0;
     let until = Date.now() + waitMore;
     const settled = () => pageInfo && (pageInfo.downloads > 0 || pageInfo.events.some(e => e.kind === 'download' || e.kind === 'download-error'));
@@ -665,7 +665,7 @@ async function collect({ tabId, frameId, tabBefore, t0, did, before, params, dea
       pageInfo.state = more.state;
       if (more.newText && more.newText.length) pageInfo.newText = more.newText;
       // A save the page has begun: wait for its bytes.
-      if (pending()) until = Math.max(until, Math.min(Date.now() + 10000, deadline - 3000));
+      if (pending()) until = Math.max(until, Math.min(Date.now() + 20000, deadline - 3000));
     }
     if (pageInfo && !effect.navigated && pageInfo.state.url !== before.url) effect.navigated = { url: pageInfo.state.url, title: pageInfo.state.title, samePage: true };
 
@@ -816,7 +816,7 @@ async function downloadFetch({ id, ref, url, transfer, filename }) {
 async function downloadClick({ id, ref, dialogs, transfer }) {
   // The caller wants a file from this click, so wait for one longer than a plain click
   // does. A file the page builds goes into the caller's transfer when it gave one.
-  const { effect } = await act({ id, ref, action: 'click', dialogs, transfer, waitDownloadMs: 10000, budgetMs: 20000 });
+  const { effect } = await act({ id, ref, action: 'click', dialogs, transfer, waitDownloadMs: 25000, budgetMs: 40000 });
   if (effect.download) return { ...effect.download, how: 'page', pageUrl: effect.pageUrl };
   const mine = effect.chromeDownloads || [];
   if (mine.length > 1) {

@@ -3,7 +3,7 @@
 // no-op, so element refs live as long as the document does, across server and worker
 // restarts. Nothing here uses page timers, since a background tab throttles them.
 (() => {
-  const BUILD = '3.0.0-2026-12-15.12';
+  const BUILD = '3.0.0-2026-12-15.13';
   // A page keeps the content script it was first given. When the extension is newer,
   // this copy takes over and the old one's refs are dropped.
   if (globalThis.__ebu && globalThis.__ebu.build === BUILD) return;
@@ -508,8 +508,8 @@
     const d = ev.data;
     if (!armNonce || d.nonce !== armNonce || !KINDS.has(d.kind)) return;
     // A save the page began while armed may finish later, so its bytes are taken for
-    // up to 30 s after arming. Everything else must arrive while armed.
-    const late = (d.kind === 'download' || d.kind === 'download-error') && savesBegun > 0 && Date.now() - armedAt < 30000;
+    // up to 45 s after arming. Everything else must arrive while armed.
+    const late = (d.kind === 'download' || d.kind === 'download-error') && savesBegun > 0 && Date.now() - armedAt < 45000;
     if (Date.now() > armUntil && !late) return;
     if (d.kind === 'download-pending') savesBegun++;
     if (d.kind === 'download' || d.kind === 'download-error') savesBegun = Math.max(0, savesBegun - 1);
