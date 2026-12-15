@@ -29,7 +29,7 @@ function errorResult(code, detail, data) {
 
 // The longest the server may take on a call before the adapter answers for it. The server keeps its own, shorter
 // limits, so this only fires when the pipe connects but the server goes silent.
-const callLimitMs = tool => (tool === 'wait_for' ? 58000 : tool === 'download' || tool === 'upload' ? 120000 : 45000);
+const callLimitMs = tool => (tool === 'wait_for' ? 80000 : tool === 'download' || tool === 'upload' ? 150000 : 75000);
 
 // The pipe to the server, made on first need and remade after it closes
 let link;
@@ -56,7 +56,12 @@ function getLink() {
       pending.delete(message.id);
       call.done(message);
     });
-    socket.on('close', () => dropLink('the server closed the connection'));
+    socket.on('close', () => {
+      dropLink('the server closed the connection');
+      // Reconnect at once (restarting the server if it died), so the server sees this agent is still here and the
+      // grace period for its tabs never starts
+      setTimeout(() => { if (!process.stdin.readableEnded) getLink().catch(() => {}); }, 300);
+    });
     socket.on('error', () => {});
     return socket;
   }).catch(error => { link = undefined; throw error; });

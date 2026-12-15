@@ -9,14 +9,15 @@ let downloads;
 export async function downloadsDir() {
   if (downloads) return downloads;
   if (process.env.EBU_DOWNLOADS) return (downloads = process.env.EBU_DOWNLOADS); // tests never touch the real one
-  downloads = join(homedir(), 'Downloads');
-  if (process.platform === 'win32') {
-    const out = await new Promise(done => execFile(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe'),
-      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders', '/v', '{374DE290-123F-4565-9164-39C4925E467B}'],
-      { windowsHide: true, timeout: 3000 }, (error, stdout) => done(error ? '' : String(stdout))));
-    const match = /REG_(?:EXPAND_)?SZ\s+(.+)/.exec(out);
-    if (match) downloads = match[1].trim().replace(/%([^%]+)%/g, (_, name) => process.env[name] ?? `%${name}%`);
-  }
+  const fallback = join(homedir(), 'Downloads');
+  if (process.platform !== 'win32') return (downloads = fallback);
+  const out = await new Promise(done => execFile(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe'),
+    ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders', '/v', '{374DE290-123F-4565-9164-39C4925E467B}'],
+    { windowsHide: true, timeout: 15000 }, (error, stdout) => done(error ? undefined : String(stdout))));
+  // A query that failed or timed out under load is not an answer, so it is asked again next time
+  if (out === undefined) return fallback;
+  const match = /REG_(?:EXPAND_)?SZ\s+(.+)/.exec(out);
+  downloads = match ? match[1].trim().replace(/%([^%]+)%/g, (_, name) => process.env[name] ?? `%${name}%`) : fallback;
   return downloads;
 }
 

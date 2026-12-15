@@ -79,9 +79,14 @@ export class HelperClient {
     return this.ready;
   }
 
-  // One request at a time: each waits for the one before it to answer
+  // One request at a time: each waits for the one before it to answer. A request that waits in line past its own
+  // time limit is not run at all, so no desktop action happens after its caller has given up.
   request(op, params = {}, timeoutMs = 20000) {
+    const queued = Date.now();
     const run = async () => {
+      if (Date.now() - queued > timeoutMs) {
+        return { ok: false, error: { code: 'DESKTOP_BUSY', message: `Another desktop action held the helper for over ${Math.round(timeoutMs / 1000)} s, so ${op} was not started.` } };
+      }
       try { await this.start(); } catch (error) {
         return { ok: false, error: { code: 'HELPER_UNAVAILABLE', message: error.message } };
       }

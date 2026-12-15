@@ -16,9 +16,11 @@ function writeFrame(message) {
   const body = Buffer.from(JSON.stringify(message), 'utf8');
   if (body.length > MAX_TO_CHROME) {
     log('dropped a message over 1 MB for Chrome', message.type, message.op ?? message.id);
-    if (message.type === 'request' || message.type === 'response') {
-      writeFrame({ type: 'response', id: message.id, ok: false, error: { code: 'INTERNAL', message: 'The message was over 1 MB.' } });
-    }
+    const error = { code: 'INTERNAL', message: 'The message was over the 1 MB Chrome takes from a native host.' };
+    // A request from the server fails back to the server, which is waiting on it. A response the extension is
+    // waiting on fails toward Chrome.
+    if (message.type === 'request' && link) sendLine(link, { type: 'response', id: message.id, ok: false, error });
+    if (message.type === 'response') writeFrame({ type: 'response', id: message.id, ok: false, error });
     return;
   }
   const header = Buffer.alloc(4);

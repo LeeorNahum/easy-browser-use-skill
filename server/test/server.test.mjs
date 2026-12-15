@@ -96,8 +96,10 @@ test('an adapter killed mid-session: its tabs are closed after the grace period,
   await sleep(300);
   const b = new Client(env); // the same agent after its harness restarted
   await b.init();
-  const read = await b.call('read_page', { tab: keep });
-  assert.ok(!read.isError, text(read));
+  const peek = await b.call('read_page', { tab: drop }); // reading does not take a tab over
+  assert.ok(!peek.isError, text(peek));
+  const acted = await b.call('click', { tab: keep, ref: 'e1' }); // acting does
+  assert.ok(!acted.isError, text(acted));
   await sleep(2500);
   const tabs = (await b.call('list_tabs')).structuredContent.windows[0].tabs;
   assert.ok(tabs.some(t => t.tab === keep && t.owner === 'yours'), 'the tab taken back stays');
@@ -228,4 +230,90 @@ test('a file the page builds during a click is saved to Downloads and the click 
   assert.equal(r.structuredContent.effect.download.saved, join(env.EBU_DOWNLOADS, 'report.csv'));
   assert.equal(readFileSync(join(env.EBU_DOWNLOADS, 'report.csv'), 'utf8'), 'generated');
   client.kill(); extension.stop();
+});
+
+test('an idle agent keeps its tabs through a server restart, since its adapter reconnects by itself', async () => {
+  const { env } = setup({ EBU_GRACE_MS: '1500' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const tab = (await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab;
+  process.kill(serverPid(env));
+  await sleep(4000); // longer than the grace period, with no call from the agent
+  const tabs = (await a.call('list_tabs')).structuredContent.windows[0].tabs;
+  assert.ok(tabs.some(t => t.tab === tab && t.owner === 'yours'), JSON.stringify(tabs));
+  a.kill(); extension.stop();
+});
+
+test('a 300 KB upload goes through in chunks', async () => {
+  const { env, dir } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  const file = join(dir, 'big.bin');
+  writeFileSync(file, Buffer.alloc(300 * 1024, 7));
+  const r = await client.call('upload', { tab: 't102', ref: 'e4', paths: [file] });
+  assert.ok(!r.isError, text(r));
+  assert.equal(Buffer.concat([...extension.uploads.values()][0]).length, 300 * 1024);
+  client.kill(); extension.stop();
+});
+
+test('a 40 KB fill is sent whole and answered once', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  const r = await client.call('fill', { tab: 't102', fields: [{ ref: 'e2', value: 'x'.repeat(40 * 1024) }] });
+  assert.ok(!r.isError, text(r));
+  assert.equal(extension.log.filter(m => m.op === 'page.act').length, 1);
+  client.kill(); extension.stop();
+});
+
+test('a screenshot that fails leaves an existing file at its path untouched', async () => {
+  const { env, dir } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  const path = join(dir, 'keep.png');
+  writeFileSync(path, 'precious');
+  extension.handlers['page.screenshot'] = (p, reply, error) => error('NOT_VISIBLE', 'not visible');
+  const r = await client.call('screenshot', { tab: 't102', path });
+  assert.ok(r.isError);
+  assert.equal(readFileSync(path, 'utf8'), 'precious');
+  client.kill(); extension.stop();
+});
+
+test('a Save As in the acting window is left alone when the action shows no download started', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  // The user pressed Ctrl+S in the same window while an agent's click ran: no download item came from the click
+  extension.handlers['page.act'] = async (p, reply) => {
+    writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 80, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800] }));
+    await sleep(400);
+    reply({ effect: { did: 'clicked' } });
+  };
+  await client.call('status');
+  const r = await client.call('click', { tab: 't102', ref: 'e3' });
+  assert.ok(!r.isError, text(r));
+  const s = await client.call('status');
+  assert.equal(s.structuredContent.dialogs.length, 1);
+  const helperLog = join(env.EBU_STATE_DIR, 'helper.log');
+  assert.ok(!existsSync(helperLog) || !readFileSync(helperLog, 'utf8').includes('file_dialog.save'));
+  client.kill(); extension.stop();
+});
+
+test('no test can reach the real chrome.exe: the test environment names a Chrome that does not exist', async () => {
+  const { env } = setup();
+  assert.ok(env.EBU_CHROME && !existsSync(env.EBU_CHROME), 'testEnv must point EBU_CHROME at a missing file');
+  const saved = process.env.EBU_CHROME;
+  process.env.EBU_CHROME = env.EBU_CHROME;
+  try {
+    const { chromePath, launchChrome } = await import('../chrome.mjs');
+    assert.equal(await chromePath(), undefined);
+    assert.equal((await launchChrome()).ok, false);
+  } finally {
+    if (saved === undefined) delete process.env.EBU_CHROME; else process.env.EBU_CHROME = saved;
+  }
 });

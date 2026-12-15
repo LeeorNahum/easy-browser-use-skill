@@ -30,7 +30,7 @@ const specs = {
   },
   press_key: { args: { tab, key: str, ref }, required: ['tab', 'key'], openWorld: true },
   scroll: { args: { tab, ref, direction: { type: 'string', enum: ['down', 'up', 'left', 'right', 'top', 'bottom'] } }, required: ['tab'], readOnly: true },
-  screenshot: { args: { tab, path: str }, required: ['tab'], readOnly: true },
+  screenshot: { args: { tab, path: str }, required: ['tab'] },
   wait_for: {
     args: {
       tab, text: str, text_gone: str, url: str, title_changes: bool, any_change: bool, ref, ref_gone: ref,
