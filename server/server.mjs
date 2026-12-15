@@ -264,6 +264,7 @@ function onHelperEvent({ event, data }) {
   const dialog = { ...data, at: Date.now() };
   log('dialog appeared', dialog);
   if (dialog.answering) return; // a request of ours is already answering it
+  if (dialog.kind === 'credential') { dialogs.push(dialog); return; } // Windows Security and the like: only the user answers
   for (const waiter of dialogWaiters) if (waiter.kind === dialog.kind && waiter.matches(dialog)) { waiter.resolve(dialog); return; }
   dialogs.push(dialog);
   if (dialogs.length > 20) dialogs.shift();
@@ -665,6 +666,9 @@ const handlers = {
     if (!existsSync(hostManifest)) missing.push('The native host is not set up. Run: node "<skill folder>\\server\\setup.mjs".');
     if (!chromeRunning) missing.push('Chrome is closed. The next browser call opens it.');
     else if (!ext) missing.push('The Easy Browser Use extension is not connected in Chrome.');
+    for (const d of dialogs.filter(d => d.kind === 'credential')) {
+      missing.push(`A Windows sign-in prompt is open${d.title ? ` ("${d.title}")` : ''}, and only the user can answer it.`);
+    }
     const helperState = helper.state();
     if (!helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
     return {
