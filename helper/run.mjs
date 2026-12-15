@@ -11,7 +11,8 @@ try {
   process.stdout.write(JSON.stringify({ type: 'unavailable', code: e.code || 'BUILD_FAILED', message: e.message }) + '\n');
   process.exit(3);
 }
-const child = spawn(exe, ['--parent', String(process.pid), ...process.argv.slice(2)], { stdio: 'inherit', windowsHide: true });
+// The helper ends when this launcher or the server that started it ends, or when its input closes
+const child = spawn(exe, ['--parent', String(process.pid), '--parent', String(process.ppid), ...process.argv.slice(2)], { stdio: 'inherit', windowsHide: true });
 child.on('error', (e) => {
   process.stdout.write(JSON.stringify({ type: 'unavailable', code: 'START_FAILED', message: `The desktop helper could not start: ${e.message}` }) + '\n');
   process.exit(3);
