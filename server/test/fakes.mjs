@@ -1,0 +1,71 @@
+// A fake extension, a fake helper and an MCP client over an adapter, so the server can be tested without Chrome
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+export const serverDir = dirname(here);
+
+export function testEnv(extra = {}) {
+  const base = process.env.EBU_TEST_ROOT ?? tmpdir();
+  mkdirSync(base, { recursive: true });
+  const dir = mkdtempSync(join(base, 'ebu-test-'));
+  const env = {
+    ...process.env,
+    EBU_STATE_DIR: join(dir, 'state'),
+    EBU_PIPE: `\\\\.\\pipe\\ebu-test-${randomBytes(6).toString('hex')}`,
+    EBU_FAST: '1',
+    EBU_IDLE_EXIT_MS: '4000', // a test server left behind leaves by itself
+    EBU_CHROME_IMAGE: 'node.exe', // tests count as "Chrome is running" because node is
+    EBU_HELPER_LAUNCH: join(dir, 'launch.json'),
+    EBU_DOWNLOADS: join(dir, 'Downloads'),
+    EBU_FAKE_DIALOG_TRIGGER: join(dir, 'dialog-trigger.json'),
+    ...extra,
+  };
+  mkdirSync(env.EBU_DOWNLOADS, { recursive: true });
+  writeFileSync(env.EBU_HELPER_LAUNCH, JSON.stringify({ command: 'node', args: [join(here, 'fake-helper.mjs')] }));
+  return { dir, env };
+}
+
+// An MCP client over one adapter process
+export class Client {
+  constructor(env) {
+    this.child = spawn(process.execPath, [join(serverDir, 'adapter.mjs')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    this.next = 1;
+    this.pending = new Map();
+    let buffer = '';
+    this.child.stdout.setEncoding('utf8');
+    this.child.stdout.on('data', chunk => {
+      buffer += chunk;
+      let nl;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl); buffer = buffer.slice(nl + 1);
+        const message = JSON.parse(line);
+        const done = this.pending.get(message.id);
+        if (done) { this.pending.delete(message.id); done(message); }
+      }
+    });
+  }
+  request(method, params) {
+    const id = this.next++;
+    return new Promise(resolve => {
+      this.pending.set(id, resolve);
+      this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+  async init() {
+    const r = await this.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
+    this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    return r;
+  }
+  async call(name, args = {}) {
+    const r = await this.request('tools/call', { name, arguments: args });
+    return r.result;
+  }
+  kill() { this.child.kill(); }
+}
+
+export const text = result => result.content.map(c => c.text ?? '').join('\n');

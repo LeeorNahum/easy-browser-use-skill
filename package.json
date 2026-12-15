@@ -1,11 +1,22 @@
 {
   "name": "easy-browser-use",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
+  "description": "The user's own signed-in Chrome for any agent: one shared server per Windows user, an extension, and a desktop helper.",
   "bin": {
-    "easy-browser-use": "scripts/launch-server.mjs"
+    "easy-browser-use": "server/adapter.mjs"
+  },
+  "scripts": {
+    "setup": "node server/setup.mjs",
+    "test": "node --test server/test/"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "files": [
+    "server/",
+    "extension/",
+    "helper/",
     "scripts/launch-server.mjs",
     "scripts/update.mjs",
     "scripts/allow-remote-debugging.ps1"
