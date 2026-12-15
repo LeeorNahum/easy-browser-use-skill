@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.5';
+const BUILD = '3.0.0-2026-12-15.6';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -634,7 +634,15 @@ async function act(params) {
 
     const mine = downloadsFor(t0, pageUrls, link);
     if (mine.length) {
-      const fresh = await Promise.all(mine.map(d => chrome.downloads.search({ id: d.id }).then(r => r[0] || d, () => d)));
+      const look = () => Promise.all(mine.map(d => chrome.downloads.search({ id: d.id }).then(r => r[0] || d, () => d)));
+      let fresh = await look();
+      // A small file finishes in a moment: wait a few seconds so the result can name the
+      // saved file and its size. A Save As (no name yet) or a big file returns as is.
+      const waitUntil = Date.now() + Math.min(5000, left() - 2000);
+      while (fresh.some(d => d.state === 'in_progress' && d.filename) && Date.now() < waitUntil) {
+        await sleep(300);
+        fresh = await look();
+      }
       effect.chromeDownloads = fresh.map(describeDownload);
     }
 

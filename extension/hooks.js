@@ -29,6 +29,7 @@
       dialogs = d.dialogs === 'accept' ? 'accept' : 'dismiss';
     } else if (d.nonce === nonce) {
       armedUntil = 0;
+      blobs.clear();
     }
   });
 
@@ -41,15 +42,16 @@
     }
   };
 
-  // The Blob behind each blob: URL the page makes, kept for a minute, so a page that
-  // revokes its URL right after clicking still hands over the file.
+  // The Blob behind each blob: URL the page makes during an agent's action, so a page
+  // that revokes its URL right after clicking still hands over the file. Kept only while
+  // the action is armed, and let go when it ends.
   const blobs = new Map();
   const realCreate = URL.createObjectURL;
   URL.createObjectURL = function (obj) {
     const url = realCreate.apply(this, arguments);
-    if (obj instanceof Blob) {
+    if (armed() && obj instanceof Blob) {
       blobs.set(url, obj);
-      setTimeout(() => blobs.delete(url), 60000);
+      setTimeout(() => blobs.delete(url), 30000);
     }
     return url;
   };
