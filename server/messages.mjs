@@ -25,8 +25,8 @@ export const tools = {
     },
   },
   close_tab: {
-    title: 'Close your tab',
-    description: "For cleanup, close only tabs you opened. Close a user's tab only when they asked to close that specific tab. Other agents' tabs stay open.",
+    title: 'Close a tab',
+    description: "For cleanup, close only tabs you opened. Pass user_tab: true only when the user asked you to close that specific tab. Another active agent's tab returns TAB_NOT_OWNED even with the flag.",
     args: { tab, user_tab: "Set true only for the user's explicit request to close this tab. Never use for cleanup." },
   },
   keep_tab: {

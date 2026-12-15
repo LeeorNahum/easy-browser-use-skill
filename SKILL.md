@@ -17,7 +17,8 @@ Search the harness's tools for `easy-browser-use` if they aren't visible. For in
 
 ## Working in a tab
 
-- For an existing tab, call `list_tabs`. Count within the intended window, check the title and URL, and say which tab you chose. Otherwise use `open_tab`. Agents share a window that starts minimized. When cleaning up, close only tabs you opened. Call `keep_tab` before leaving one for the user.
+- For an existing tab, call `list_tabs`. Count within the intended window, check the title and URL, and say which tab you chose. Otherwise use `open_tab`. Agents share a window that starts minimized.
+- For cleanup, close only tabs you opened. Use `keep_tab` to leave one for the user. Pass `user_tab: true` to `close_tab` only when the user asked you to close that specific tab. Another active agent's tab returns `TAB_NOT_OWNED` even with the flag.
 - Use `read_page` or `find` for references, act on that tab, then check the result. A click can time out and still take effect. Check before repeating it. Read again for a stale reference, or list tabs again if one disappeared.
 - For a change that takes time, call `wait_for` with the expected result. If it returns a watch id, continue with that id so you catch changes between calls.
 - To save an attachment or export, call `download` instead of clicking. Check the returned path and size. If a click already saved the file in Downloads, move it instead of downloading again. Downloads is temporary. Save files the user keeps in their project or Desktop folder.
