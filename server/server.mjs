@@ -936,7 +936,7 @@ async function dialogNews(action) {
   for (let i = 0; i < 48 && action.dialogs.some(d => d.handled?.pending); i++) await sleep(250);
   return {
     dialogs: shown.map(d => ({
-      kind: d.kind, title: d.title, ...(promptText(d) ? { text: promptText(d) } : {}), ...(d.buttons?.length ? { buttons: d.buttons } : {}),
+      ...promptShape(d),
       ...(d.handled?.saved ? { saved: d.handled.saved, bytes: d.handled.bytes } : {}),
       ...(d.handled?.error ? { error: d.handled.error.message } : {}),
       ...(!d.handled ? { waiting: true } : {}),
