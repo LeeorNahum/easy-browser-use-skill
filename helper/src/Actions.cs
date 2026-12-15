@@ -252,7 +252,7 @@ namespace EasyBrowserUse.Helper
                 try { Forward(previous); result["restoredFocus"] = true; }
                 catch (HelperError e) { ok = false; result["restoredFocus"] = false; result["restoreProblem"] = e.Message; }
             }
-            else result["restoredFocus"] = !moved || previous == browser;
+            // When the helper did not move focus there was nothing to give back, so it says nothing
             if (wasMinimized && Native.IsWindow(browser) && !Native.IsIconic(browser))
             {
                 Native.ShowWindow(browser, 7); // minimized, without taking focus
@@ -393,7 +393,7 @@ namespace EasyBrowserUse.Helper
                 if (Exists(paths[0]))
                     throw new HelperError("TAKEN", "'" + paths[0] + "' already exists. The dialog is left open.").With("dialog", dialog.ToJson());
                 var folder = Path.GetDirectoryName(paths[0]);
-                if (!Directory.Exists(folder))
+                if (!Exists(folder))
                 {
                     try { Bounded.Run("Making the folder", 3000, () => Directory.CreateDirectory(folder)); result["createdFolder"] = folder; }
                     catch (Exception e) { throw new HelperError("BAD_PATH", "The folder '" + folder + "' could not be made (" + e.Message + "). The dialog is left open.").With("dialog", dialog.ToJson()); }
@@ -429,7 +429,7 @@ namespace EasyBrowserUse.Helper
                     {
                         result["saved"] = paths[0];
                         Confirm(paths[0], confirmMs, result, downloadsBefore);
-                        if (!(bool)result["fileExists"])
+                        if (Equals(result["fileExists"], false))
                         {
                             // Windows adds the dialog's file type to a name whose extension differs,
                             // so mission.ino can land as mission.ino.txt. Report where it went.
@@ -440,7 +440,7 @@ namespace EasyBrowserUse.Helper
                                 result["fileExists"] = true; result["bytes"] = new FileInfo(renamed).Length;
                             }
                         }
-                        result["confirmed"] = result["fileExists"];
+                        result["confirmed"] = Equals(result["fileExists"], true);
                     }
                     result["paths"] = paths;
                     return result;
@@ -461,7 +461,7 @@ namespace EasyBrowserUse.Helper
         // little for it and say what is there.
         static HashSet<string> Downloads(string path)
         {
-            try { return new HashSet<string>(Directory.GetFiles(Path.GetDirectoryName(path), "*.crdownload"), StringComparer.OrdinalIgnoreCase); }
+            try { return Bounded.Run("Listing the folder", 2000, () => new HashSet<string>(Directory.GetFiles(Path.GetDirectoryName(path), "*.crdownload"), StringComparer.OrdinalIgnoreCase)); }
             catch { return null; }
         }
 
@@ -470,14 +470,19 @@ namespace EasyBrowserUse.Helper
             var until = Environment.TickCount + ms;
             while (true)
             {
-                if (Exists(path))
+                bool there;
+                try { there = Exists(path); }
+                catch (HelperError) { result["fileExists"] = "unknown"; result["checkProblem"] = "The folder did not answer in time after the save"; return; }
+                if (there)
                 {
                     // Chrome can create the file empty and write it after, so wait for its size to
                     // hold still before reporting it
                     long size = -1;
                     while (true)
                     {
-                        long now = new FileInfo(path).Length;
+                        long now;
+                        try { now = Bounded.Run("Reading the file's size", 2000, () => new FileInfo(path).Length); }
+                        catch (HelperError) { break; }
                         if (now == size && now > 0) break;
                         size = now;
                         if (Environment.TickCount >= until) break;
@@ -510,7 +515,7 @@ namespace EasyBrowserUse.Helper
 
         static HashSet<string> Siblings(string path)
         {
-            try { return new HashSet<string>(Directory.GetFiles(Path.GetDirectoryName(path), Path.GetFileName(path) + ".*"), StringComparer.OrdinalIgnoreCase); }
+            try { return Bounded.Run("Listing the folder", 2000, () => new HashSet<string>(Directory.GetFiles(Path.GetDirectoryName(path), Path.GetFileName(path) + ".*"), StringComparer.OrdinalIgnoreCase)); }
             catch { return null; }
         }
 
