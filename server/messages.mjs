@@ -161,6 +161,8 @@ export const errors = {
   DESKTOP_BUSY: issue('Another desktop action is in progress.', 'Wait for it to finish and check the current prompt before retrying.'),
   USER_ONLY_PROMPT: issue('Only the user can answer this Windows prompt.', 'Leave it open and tell the user which prompt is waiting and what you were doing.'),
   NOT_VISIBLE: issue('The tab is not visible in its window.', 'Use read_page or call focus_tab before screenshot.'),
+  NOT_CHROME: issue('The prompt could not be tied to Chrome.', 'Leave it open. Check browser_prompts for the Chrome prompt you need.'),
+  NOT_RESPONDING: issue('The window stopped responding.', 'Check status and wait for the window to respond before retrying.'),
   INVALID_ARGUMENT: issue('The tool arguments are invalid.', 'Check the field names and types against the tool description.'),
   UNSUPPORTED: issue('This operation is unavailable.', 'Check the supported actions in the tool description.'),
   INTERNAL: issue('The browser tool failed unexpectedly.', checkStatus),
@@ -172,13 +174,13 @@ export function errorText(code, detail, data) {
   const { message, hint } = Object.hasOwn(errors, code) ? errors[code] : errors.INTERNAL
   const reason = line(detail)
   const title = code === 'USER_ONLY_PROMPT' ? line(data?.prompt?.title) : ''
-  const prompt = title && !reason.includes(title) ? `${title}.` : ''
+  if (title) return `${code}: Only the user can answer "${title}". ${hint}`
   const names = (code === 'SAVED_LOGIN_AMBIGUOUS' || code === 'SAVED_LOGIN_NOT_FOUND') && Array.isArray(data?.shown)
     ? data.shown.filter(name => typeof name === 'string').map(name => line(name.split(/[\r\n]/)[0])).filter(Boolean)
     : []
   const offered = names.length ? `Chrome offered ${names.join(', ')}.` : ''
   const extra = reason && reason !== message ? reason.replace(/([^.!?])$/, '$1.') : ''
-  return [`${line(code) || 'INTERNAL'}: ${message}`, prompt, extra, offered, hint].filter(Boolean).join(' ')
+  return [`${line(code) || 'INTERNAL'}: ${message}`, extra, offered, hint].filter(Boolean).join(' ')
 }
 
 const heading = ({ tab, title, url }) => [tab, line(title), line(url)].filter(Boolean).join(' | ')
