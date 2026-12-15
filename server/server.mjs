@@ -597,6 +597,10 @@ const handlers1 = {
       return { ...confirmFile(target, r.bytes ?? transfer.bytes), how: 'page_fetch' };
     } catch (error) {
       closeIncoming(transfer, false);
+      // A web page where the file should be (an expired sign-in) ends here: clicking the link would only open it
+      if (error.code === 'NOT_A_FILE' || error.data?.reason === 'html_instead_of_file' || /web page instead of the file/i.test(error.message ?? '')) {
+        throw new ToolError('DOWNLOAD_FAILED', error.detail ?? error.message, { reason: 'html_instead_of_file' });
+      }
       if (!a.ref || !['FETCH_FAILED', 'UNSUPPORTED', 'NOT_A_LINK'].includes(error.code)) throw error;
       fetchError = error;
     }
@@ -682,20 +686,14 @@ const handlers2 = {
         if (r.accepted !== true) throw new ToolError('UPLOAD_FAILED', `${r.field ?? 'That control'} is not a file field and did not take the files when they were dropped on it.`, { how: 'dropped', field: r.field });
         return { tab: tabRef(id), attached: r.set ?? files.length, how: 'dropped', confirmed: false, ...(r.field ? { field: r.field } : {}) };
       }
-      return { tab: tabRef(id), attached: r.set ?? files.length, how: 'file_input', confirmed: true, ...(r.field ? { field: r.field } : {}) };
+      // A file field that cleared itself, or holds other files than were sent, is reported as not confirmed
+      return { tab: tabRef(id), attached: r.set ?? files.length, how: 'file_input', confirmed: r.confirmed !== false, ...(r.field ? { field: r.field } : {}) };
     } catch (error) {
-      if (error.code !== 'NOT_FILE_INPUT') throw error;
+      // Not a file field or an upload control: nothing is clicked, since an untrusted click opens no picker and the
+      // control may do something else entirely
+      if (error.code === 'NOT_FILE_INPUT') throw new ToolError('UPLOAD_FAILED', error.detail ?? error.message, { reason: 'not_file_input' });
+      throw error;
     }
-    // Not a file field: click it and answer the Open dialog the page raises, with no other action in that window
-    const win = await windowOf(id);
-    return withWindowLock(win.windowId, async () => {
-      const dialog = waitForDialog('open', 15000, win);
-      try { await actOnce(id, { action: 'click', ref: a.ref }); } catch (error) { dialog.cancel(); throw error; }
-      const d = await dialog.promise;
-      if (!d) throw new ToolError('UPLOAD_FAILED', 'The control is not a file field and no Open dialog appeared after clicking it.');
-      const r = await helperCall('file_dialog.open', { paths: a.paths, existing: true, window: d.window.id, dialog: d.id, timeoutMs: 10000 }, 12000);
-      return { tab: tabRef(id), attached: r.opened ?? a.paths.length, how: 'open_dialog' };
-    });
   },
 
   async sign_in_with_saved_login(session, a) {

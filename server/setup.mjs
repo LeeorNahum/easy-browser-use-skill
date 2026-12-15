@@ -69,17 +69,24 @@ const registered = await registeredPath();
 if (!registered) missing.push('the native host is not registered (run node server/setup.mjs)');
 else if (!existsSync(registered)) missing.push(`the native host manifest at ${registered} is gone (run node server/setup.mjs)`);
 else {
-  const manifest = JSON.parse(readFileSync(registered, 'utf8'));
-  const script = readFileSync(manifest.path, 'utf8');
-  if (!script.includes(join(serverDir, 'native-host.mjs'))) missing.push('the native host points at another copy of the skill (run node server/setup.mjs from this one)');
-  if (id && !manifest.allowed_origins?.includes(`chrome-extension://${id}/`)) missing.push('the native host allows another extension id (run node server/setup.mjs)');
+  // A manifest or launcher that cannot be read is a stale registration, reported in one line like the rest
+  let manifest, script;
+  try { manifest = JSON.parse(readFileSync(registered, 'utf8')); script = readFileSync(manifest.path, 'utf8'); } catch {
+    missing.push(`the native host registration at ${registered} is stale or unreadable (run node server/setup.mjs)`);
+  }
+  if (script !== undefined) {
+    if (!script.includes(join(serverDir, 'native-host.mjs'))) missing.push('the native host points at another copy of the skill (run node server/setup.mjs from this one)');
+    if (id && !manifest.allowed_origins?.includes(`chrome-extension://${id}/`)) missing.push('the native host allows another extension id (run node server/setup.mjs)');
+  }
 }
 if (!id) missing.push('the extension id file is missing');
 
 const adapter = join(serverDir, 'adapter.mjs');
-console.log(missing.length ? `Missing: ${missing.join('. ')}.` : 'Set up. Install the extension in Chrome if it is not there yet, then register the adapter in each harness:');
+// The registration lines only once nothing is missing, so nobody registers a tool that cannot work yet
+if (missing.length) { console.log(`Missing: ${missing.join('. ')}.`); process.exit(1); }
+console.log('Set up. Install the extension in Chrome if it is not there yet, then register the adapter in each harness:');
 console.log(`  claude mcp add --scope user easy-browser-use -- node "${adapter}"`);
 console.log(`  codex mcp add easy-browser-use -- node "${adapter}"`);
 console.log('  then, in Codex\'s config.toml under [mcp_servers.easy-browser-use], add: default_tools_approval_mode = "approve"');
 console.log('  (without it Codex asks before each browser action, and codex exec cancels those calls)');
-process.exit(missing.length ? 1 : 0);
+process.exit(0);
