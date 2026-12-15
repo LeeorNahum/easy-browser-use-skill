@@ -4,7 +4,7 @@
 // the extension and to the desktop helper, launches Chrome when it is closed, and saves and confirms files.
 // Listening on the pipe is the singleton lock: a second server that cannot listen exits at once.
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { VERSION, repoDir, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
@@ -179,7 +179,7 @@ function onExtensionRequest(op, params) {
   let transfer = incoming.get(params.transfer);
   // A file the page built during an ordinary click, which the extension caught: it goes to Downloads, the way
   // Chrome would have saved it, and the click result says where
-  if (!transfer && params.seq === 0 && downloadsFolder && actionsInFlight > 0) {
+  if (!transfer && params.seq === 0 && downloadsFolder && actionsInFlight > 0 && /^c[0-9a-z]+$/.test(String(params.transfer))) {
     transfer = openIncoming(join(downloadsFolder, `.ebu-${randomBytes(4).toString('hex')}.part`), params.transfer);
     transfer.auto = true;
   }
@@ -203,6 +203,7 @@ function onExtensionRequest(op, params) {
       }
       try {
         const saved = moveFile(transfer.file, uniquePath(downloadsFolder, safeName(transfer.name, 'download')));
+        markOfTheWeb(saved, {});
         autoSaved.set(transfer.id, { saved, bytes: transfer.bytes, at: Date.now() });
         log('saved a file the page built during a click', saved);
       } catch (error) { log('could not save a captured download', error.message); }
@@ -217,6 +218,16 @@ downloadsDir().then(folder => { downloadsFolder = folder; });
 const autoSaved = new Map(); // transfer -> { saved, bytes, at }
 const claimedDownloads = new Set(); // Chrome download ids already given to a call
 setInterval(() => { for (const [k, v] of autoSaved) if (Date.now() - v.at > 600000) autoSaved.delete(k); }, 60000).unref();
+
+// Files saved from the web carry the Mark of the Web, as Chrome's own downloads do, so Windows and other programs
+// treat them with the same care
+function markOfTheWeb(path, { url, pageUrl } = {}) {
+  if (process.platform !== 'win32') return;
+  const lines = ['[ZoneTransfer]', 'ZoneId=3'];
+  if (pageUrl) lines.push(`ReferrerUrl=${pageUrl}`);
+  if (url) lines.push(`HostUrl=${url}`);
+  try { writeFileSync(`${path}:Zone.Identifier`, `${lines.join('\r\n')}\r\n`); } catch (error) { log('could not mark a saved file as from the web', path, error.message); }
+}
 
 function openIncoming(file, id = `x${randomBytes(4).toString('hex')}`) {
   const fd = openSync(file, 'wx'); // a new file, never one that exists
@@ -559,9 +570,9 @@ const handlers1 = {
 
   async click(session, a) {
     if (a.real === true) return realClick(session, a);
-    return act(session, a, { action: 'click', ref: a.ref });
+    return act(session, a, { action: 'click', ref: a.ref, ...(a.confirm_dialogs === true ? { dialogs: 'accept' } : {}) });
   },
-  async press_key(session, a) { return act(session, a, { action: 'press', ref: a.ref, key: a.key }); },
+  async press_key(session, a) { return act(session, a, { action: 'press', ref: a.ref, key: a.key, ...(a.confirm_dialogs === true ? { dialogs: 'accept' } : {}) }); },
   async scroll(session, a) { return act(session, a, { action: 'scroll', ref: a.ref, direction: a.direction ?? 'down' }, { takeOver: false }); },
 
   async fill(session, a) {
@@ -655,6 +666,7 @@ const handlers1 = {
       if (unwantedPage(part, r.mime ?? transfer.mime, name)) refusePage(part, name, r.url);
       const target = uniquePath(folder, name);
       moveFile(part, target);
+      markOfTheWeb(target, { url: r.url ?? a.url, pageUrl: r.pageUrl });
       return { ...confirmFile(target, r.bytes ?? transfer.bytes), how: 'page_fetch' };
     } catch (error) {
       closeIncoming(transfer, false);
@@ -718,6 +730,7 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
       }
       const target = uniquePath(folder, name);
       moveFile(clickPart, target);
+      markOfTheWeb(target, { pageUrl: r.pageUrl });
       return { ...confirmFile(target, r.bytes ?? clickTransfer.bytes), how: 'click_capture' };
     }
     if (r.saveAsShown) {
@@ -1010,6 +1023,11 @@ async function act(session, a, params, { takeOver = true } = {}) {
   const id = parseTab(a.tab);
   if (takeOver) touch(session, id);
   const { r, news } = await expectDialogs(session, id, () => actOnce(id, params));
+  // Tabs the page opened because of this action (a link opening a new tab, a popup) are the acting agent's
+  for (const t of r.effect?.openedTabs ?? []) {
+    if (Number.isFinite(Number(t.id)) && !owners.has(Number(t.id))) owners.set(Number(t.id), { session, opened: Date.now(), byAction: true });
+  }
+  if (r.effect?.openedTabs?.length) saveState();
   const caught = r.effect?.download?.transfer && autoSaved.get(r.effect.download.transfer);
   if (caught) r.effect.download = caught.error ? { ...r.effect.download, error: caught.error } : { ...r.effect.download, saved: caught.saved, bytes: caught.bytes };
   return { tab: tabRef(id), ...r, ...news };

@@ -130,6 +130,7 @@ test('download fetches in the page, saves to the named folder and confirms the f
   assert.equal(r.structuredContent.path, join(folder, 'mission.ino'));
   assert.equal(readFileSync(join(folder, 'mission.ino'), 'utf8'), 'void setup() {}\nvoid loop() {}\n');
   assert.equal(r.structuredContent.how, 'page_fetch');
+  if (process.platform === 'win32') assert.match(readFileSync(join(folder, 'mission.ino:Zone.Identifier'), 'utf8'), /ZoneId=3/);
   client.kill(); extension.stop();
 });
 
@@ -223,8 +224,8 @@ test('a file the page builds during a click is saved to Downloads and the click 
   await client.init();
   const extension = new FakeExtension(env).start();
   extension.handlers['page.act'] = async (p, reply, error, fake) => {
-    await fake.request('file.chunk', { transfer: 'xcap1', seq: 0, data: Buffer.from('generated').toString('base64'), last: true, name: 'report.csv', mime: 'text/csv' });
-    reply({ effect: { did: 'clicked', download: { transfer: 'xcap1', name: 'report.csv', bytes: 9 } } });
+    await fake.request('file.chunk', { transfer: 'ccap1', seq: 0, data: Buffer.from('generated').toString('base64'), last: true, name: 'report.csv', mime: 'text/csv' });
+    reply({ effect: { did: 'clicked', download: { transfer: 'ccap1', name: 'report.csv', bytes: 9 } } });
   };
   const r = await client.call('click', { tab: 't102', ref: 'e5' });
   assert.ok(!r.isError, text(r));
@@ -468,5 +469,22 @@ test('a prompt raised during a quick second click goes to the click still runnin
   };
   const second = await client.call('click', { tab: 't102', ref: 'e3' });
   assert.equal((second.structuredContent.dialogs ?? []).filter(d => d.kind === 'prompt').length, 1, JSON.stringify(second.structuredContent));
+  client.kill(); extension.stop();
+});
+
+test('a tab the page opens because of a click by an agent belongs to that agent', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  extension.handlers['page.act'] = (p, reply, error, fake) => {
+    fake.windows[0].tabs.push({ id: 777, index: 2, active: false, title: 'Opened', url: 'https://opened.example/' });
+    reply({ effect: { did: 'clicked', openedTabs: [{ id: 777, url: 'https://opened.example/' }] } });
+  };
+  await client.call('click', { tab: 't102', ref: 'e3' });
+  const tabs = (await client.call('list_tabs')).structuredContent.windows[0].tabs;
+  assert.equal(tabs.find(t => t.tab === 't777').owner, 'yours');
+  const closed = await client.call('close_tab', { tab: 't777' });
+  assert.ok(!closed.isError, text(closed));
   client.kill(); extension.stop();
 });

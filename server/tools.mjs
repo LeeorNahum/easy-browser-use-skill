@@ -17,7 +17,7 @@ const specs = {
   navigate: { args: { tab, url: str, action: { type: 'string', enum: ['back', 'forward', 'reload'] } }, required: ['tab'], openWorld: true },
   read_page: { args: { tab, mode: { type: 'string', enum: ['snapshot', 'text'] }, scope: ref, max_chars: { type: 'integer', minimum: 200 } }, required: ['tab'], readOnly: true },
   find: { args: { tab, query: str }, required: ['tab', 'query'], readOnly: true },
-  click: { args: { tab, ref, real: bool }, required: ['tab', 'ref'], openWorld: true },
+  click: { args: { tab, ref, real: bool, confirm_dialogs: bool }, required: ['tab', 'ref'], openWorld: true },
   fill: {
     args: {
       tab,
@@ -28,7 +28,7 @@ const specs = {
     },
     required: ['tab', 'fields'], openWorld: true,
   },
-  press_key: { args: { tab, key: str, ref }, required: ['tab', 'key'], openWorld: true },
+  press_key: { args: { tab, key: str, ref, confirm_dialogs: bool }, required: ['tab', 'key'], openWorld: true },
   scroll: { args: { tab, ref, direction: { type: 'string', enum: ['down', 'up', 'left', 'right', 'top', 'bottom'] } }, required: ['tab'], readOnly: true },
   screenshot: { args: { tab, path: str }, required: ['tab'] },
   wait_for: {
