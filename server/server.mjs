@@ -854,11 +854,13 @@ async function promptsRaised(action, win) {
 
 // What happened to dialogs this action raised, so the agent hears about a Save As or an Open dialog it caused
 async function dialogNews(action) {
-  if (!action.dialogs.length) return {};
+  // A prompt Chrome raised counts only when it asks something (it has buttons); its download list does not
+  const shown = action.dialogs.filter(d => d.kind !== 'prompt' || isPrompt(d));
+  if (!shown.length) return {};
   // Give an automatic Save As answer a moment to finish
   for (let i = 0; i < 48 && action.dialogs.some(d => d.handled?.pending); i++) await sleep(250);
   return {
-    dialogs: action.dialogs.map(d => ({
+    dialogs: shown.map(d => ({
       kind: d.kind, title: d.title, ...(promptText(d) ? { text: promptText(d) } : {}),
       ...(d.handled?.saved ? { saved: d.handled.saved, bytes: d.handled.bytes } : {}),
       ...(d.handled?.error ? { error: d.handled.error.message } : {}),
@@ -890,7 +892,9 @@ async function expectDialogs(session, id, run) {
     if (action.effect?.chromeDownloads?.length || action.effect?.filePicker) await sleep(1500);
     for (const dialog of action.dialogs) if (dialog.kind === 'save') maybeAutoSave(dialog);
     const news = await dialogNews(action);
-    const raised = win ? await promptsRaised(action, win) : [];
+    // Prompts the helper already reported as events for this action are not listed twice
+    const known = new Set(action.dialogs.map(d => `${d.title}|${promptText(d)}`));
+    const raised = (win ? await promptsRaised(action, win) : []).filter(p => !known.has(`${p.title}|${p.text ?? ''}`));
     if (raised.length) news.prompts = raised;
     setTimeout(() => expecting.delete(action), Math.max(0, action.until - Date.now())).unref();
     // Without the window, nothing could tie a dialog to this action, and the agent hears that

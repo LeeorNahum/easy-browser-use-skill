@@ -9,9 +9,10 @@ send({ type: 'ready', version: '3.0.0' });
 const trigger = process.env.EBU_FAKE_DIALOG_TRIGGER;
 if (trigger) setInterval(() => {
   if (!existsSync(trigger)) return;
-  const window = JSON.parse(readFileSync(trigger, 'utf8'));
+  const { kind = 'save', ...window } = JSON.parse(readFileSync(trigger, 'utf8'));
   unlinkSync(trigger);
-  send({ type: 'event', event: 'dialog.appeared', data: { id: 9001, kind: 'save', title: 'Save As', window, answering: false } });
+  const prompt = kind === 'prompt' ? { title: 'http://127.0.0.1:47391 wants to', text: ['http://127.0.0.1:47391 wants to', 'Download multiple files', 'Download multiple files'], buttons: ['Block', 'Allow'] } : { title: 'Save As' };
+  send({ type: 'event', event: 'dialog.appeared', data: { id: 9001, kind, ...prompt, firstSeen: Date.now(), window, answering: false } });
 }, 100).unref();
 
 let buffer = '';

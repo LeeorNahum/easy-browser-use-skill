@@ -430,3 +430,24 @@ test('a click that raises a Chrome bubble in its window names it, with its whole
   assert.match(r.structuredContent.prompts[0].text, /Download multiple files/);
   client.kill(); extension.stop();
 });
+
+test('a Chrome prompt evented during a click is named in its result, once, and never answered', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  for (let i = 0; i < 25; i++) { const st = await client.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
+  extension.handlers['page.act'] = async (p, reply) => {
+    writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 77, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800], kind: 'prompt' }));
+    await sleep(500);
+    reply({ effect: { did: 'clicked', chromeDownloads: [{ state: 'in_progress', filename: '' }] } });
+  };
+  const r = await client.call('click', { tab: 't102', ref: 'e3' });
+  assert.ok(!r.isError, text(r));
+  const prompts = (r.structuredContent.dialogs ?? []).filter(d => d.kind === 'prompt');
+  assert.equal(prompts.length, 1, JSON.stringify(r.structuredContent));
+  assert.equal(r.structuredContent.prompts, undefined);
+  const helperLog = join(env.EBU_STATE_DIR, 'helper.log');
+  assert.ok(!existsSync(helperLog) || !readFileSync(helperLog, 'utf8').includes('file_dialog.save'));
+  client.kill(); extension.stop();
+});
