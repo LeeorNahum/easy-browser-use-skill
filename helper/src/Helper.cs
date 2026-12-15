@@ -654,6 +654,8 @@ namespace EasyBrowserUse.Helper
                 try { held = desktop.WaitOne(wait); } catch (AbandonedMutexException) { held = true; }
                 if (!held) throw new HelperError("DESKTOP_BUSY", "Another helper held the desktop for " + wait + " ms");
                 NoUserOnlyPrompt();
+                // What the wait used comes off every op's own limit
+                req["timeoutMs"] = Math.Max(500, (long)req["__deadline"] - Environment.TickCount);
                 return work();
             }
             finally { if (held) desktop.ReleaseMutex(); }

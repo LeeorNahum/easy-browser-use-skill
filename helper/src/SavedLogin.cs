@@ -274,11 +274,13 @@ namespace EasyBrowserUse.Helper
             object f;
             if (!req.TryGetValue(key, out f) || !(f is Dictionary<string, object>)) return null;
             var field = (Dictionary<string, object>)f;
+            if (!field.ContainsKey("x") || !field.ContainsKey("y"))
+                throw new HelperError("INVALID_ARGUMENT", key + " needs x and y, from page.rect");
             double x = Convert.ToDouble(field["x"]), y = Convert.ToDouble(field["y"]);
             double w = field.ContainsKey("width") ? Convert.ToDouble(field["width"]) : 0;
             double h = field.ContainsKey("height") ? Convert.ToDouble(field["height"]) : 0;
             double dpr = field.ContainsKey("devicePixelRatio") ? Convert.ToDouble(field["devicePixelRatio"]) : 1;
-            var page = Input.PageArea(browser);
+            var page = Input.PageArea(browser, field.ContainsKey("viewport") ? field["viewport"] as Dictionary<string, object> : null, dpr);
             if (page == null) throw new HelperError("NO_WINDOW", "Chrome's page area was not found in its window");
             // A little in from the left edge, where a field's own buttons never sit
             int sx = page[0] + (int)Math.Round((x + (nearLeft ? Math.Min(w / 2, 24) : w / 2)) * dpr);
@@ -322,6 +324,7 @@ namespace EasyBrowserUse.Helper
     {
         public static object Click(Dictionary<string, object> req)
         {
+            if (!req.ContainsKey("window")) throw new HelperError("INVALID_ARGUMENT", "input.click needs window, the Chrome window the tab is in");
             IntPtr browser = Target.Browser(req, true);
             int count = (int)Program.Long(req, "clickCount", 1);
             if (count < 1 || count > 2) throw new HelperError("INVALID_ARGUMENT", "clickCount is 1 or 2");
@@ -373,6 +376,31 @@ namespace EasyBrowserUse.Helper
             // Its own popups, such as the address bar's list, are separate windows and fail this.
             return under == browser || (Windows.Root(under) == browser &&
                 (Native.Class(under) == "Chrome_RenderWidgetHostHWND" || Native.Class(under) == "Intermediate D3D Window"));
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Native.RECT r);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+
+        // Chrome hides its page window while the browser window is covered, and shows it again a
+        // moment after it comes forward. Wait up to a second for it. Failing that, the page sits at
+        // the bottom of the window's client area, viewport wide and high, which the extension knows.
+        public static int[] PageArea(IntPtr browser, Dictionary<string, object> viewport, double dpr)
+        {
+            var until = Environment.TickCount + 1000;
+            while (true)
+            {
+                var r = PageArea(browser);
+                if (r != null) return r;
+                if (Environment.TickCount >= until) break;
+                Thread.Sleep(50);
+            }
+            if (viewport == null || !viewport.ContainsKey("width") || !viewport.ContainsKey("height")) return null;
+            Native.RECT c; if (!GetClientRect(browser, out c)) return null;
+            var o = new POINT { X = 0, Y = 0 }; ClientToScreen(browser, ref o);
+            int w = (int)Math.Round(Convert.ToDouble(viewport["width"]) * dpr), hgt = (int)Math.Round(Convert.ToDouble(viewport["height"]) * dpr);
+            int left = o.X + Math.Max(0, (c.Right - w) / 2), top = o.Y + c.Bottom - hgt;
+            if (w <= 0 || hgt <= 0 || top < o.Y) return null;
+            return new[] { left, top, w, hgt };
         }
 
         // The page area is the largest visible Chrome_RenderWidgetHostHWND inside the window
