@@ -725,7 +725,8 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
     dialog.cancel();
     // Chrome's own download: only one the extension tied to this click, finished, and in the Downloads folder is moved
     if (r.how !== 'chrome' || r.state !== 'complete' || !r.downloadId || !r.filename) {
-      throw new ToolError('DOWNLOAD_FAILED', `Chrome reported no finished download for this click${r.state ? ` (state ${r.state})` : ''}.`);
+      const raised = await promptsRaised({ started: clickStarted }, win).catch(() => []);
+      throw new ToolError('DOWNLOAD_FAILED', `Chrome reported no finished download for this click${r.state ? ` (state ${r.state})` : ''}.`, raised.length ? { prompts: raised } : undefined);
     }
     const downloadsRoot = await downloadsDir();
     if (!r.filename.toLowerCase().startsWith(`${downloadsRoot.toLowerCase()}\\`) && !r.filename.toLowerCase().startsWith(`${downloadsRoot.toLowerCase()}/`)) {
@@ -961,23 +962,34 @@ async function realClick(session, a) {
       target: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
     };
     log('real click asks the helper', request);
+    // The extension watches the page around a click it does not make itself, as it does around its own
+    const observing = await extRequest('page.observe', { id, phase: 'start' }, 10000).then(() => true, () => false);
     try {
       done = await helperCall('input.click', request, 20000);
       log('real click done', done);
     } catch (error) {
       log('real click failed', error.code, error.message, error.data ?? '');
-      // The window was already brought forward for the click, and the agent should know that
+      if (observing) extRequest('page.observe', { id, phase: 'end' }, 25000).catch(() => {});
       error.detail = `${error.detail ?? error.message} Chrome was asked to bring the tab's window forward before this.`;
       throw error;
     }
-    await sleep(800); // let the page answer before looking
+    const extra = { ...(done.restoredFocus ? { focusRestored: true } : {}), ...(done.restored ? { windowRestored: true } : {}) };
+    if (observing) {
+      try {
+        const seen = await extRequest('page.observe', { id, phase: 'end' }, 25000);
+        return { effect: { ...(seen.effect ?? {}), did: 'real click', windowBroughtForward: true }, ...extra };
+      } catch (error) { log('page.observe end failed', error.message); }
+    }
+    // Without the extension's watch only the tab's address and title can be compared
+    await sleep(800);
     const after = await tabInfo(id);
-    // Only the tab's address and title are compared, so what else the page did is not known: read it to see
     const effect = { did: 'real click', windowBroughtForward: true, confirmed: false };
     if (after && before && (after.url !== before.url)) effect.navigated = { url: after.url, title: after.title };
     else if (after && before && after.title !== before.title) effect.title = after.title;
-    return { effect, ...(done.restoredFocus ? { focusRestored: true } : {}) };
+    return { effect, ...extra };
   });
+  const caught = r.effect?.download?.transfer && autoSaved.get(r.effect.download.transfer);
+  if (caught) r.effect.download = caught.error ? { ...r.effect.download, error: caught.error } : { ...r.effect.download, saved: caught.saved, bytes: caught.bytes };
   return { tab: tabRef(id), ref: a.ref, real: true, ...r, ...news };
 }
 
