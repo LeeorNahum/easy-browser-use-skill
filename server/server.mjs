@@ -787,7 +787,7 @@ const handlers2 = {
       extension: ext ? { connected: true, version: ext.hello.extension, ...(extBuild ? { build: extBuild } : {}), ...(ext.hello.contentBuild ? { contentBuild: ext.hello.contentBuild } : {}), browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
       helper: helperState,
       agents: [...sessions.values()].filter(s => s.connected).length,
-      dialogs: dialogs.filter(d => !d.handled).map(d => ({ kind: d.kind, title: d.title, ...(d.window?.title ? { window: d.window.title } : {}) })),
+      dialogs: dialogs.filter(d => !d.handled).map(d => ({ kind: d.kind, title: d.title, ...(promptText(d) ? { text: promptText(d) } : {}), ...(d.buttons ? { buttons: d.buttons } : {}), ...(d.window?.title ? { window: d.window.title } : {}) })),
       ok: missing.length === 0,
       missing,
     };
@@ -820,6 +820,9 @@ async function actOnce(id, params) {
   return extRequest('page.act', { id, ...params });
 }
 
+// The whole text a Chrome prompt shows, since its title alone can stop mid-sentence ("... wants to")
+const promptText = d => (Array.isArray(d.text) ? d.text.join(' ') : typeof d.text === 'string' ? d.text : '').trim();
+
 // What happened to dialogs this action raised, so the agent hears about a Save As or an Open dialog it caused
 async function dialogNews(action) {
   if (!action.dialogs.length) return {};
@@ -827,7 +830,7 @@ async function dialogNews(action) {
   for (let i = 0; i < 48 && action.dialogs.some(d => d.handled?.pending); i++) await sleep(250);
   return {
     dialogs: action.dialogs.map(d => ({
-      kind: d.kind, title: d.title,
+      kind: d.kind, title: d.title, ...(promptText(d) ? { text: promptText(d) } : {}),
       ...(d.handled?.saved ? { saved: d.handled.saved, bytes: d.handled.bytes } : {}),
       ...(d.handled?.error ? { error: d.handled.error.message } : {}),
       ...(!d.handled ? { waiting: true } : {}),
@@ -886,7 +889,6 @@ async function realClick(session, a) {
     } catch (error) {
       // The window was already brought forward for the click, and the agent should know that
       error.detail = `${error.detail ?? error.message} Chrome was asked to bring the tab's window forward before this.`;
-      error.data = { ...(error.data ?? {}), windowBroughtForward: true };
       throw error;
     }
     await sleep(800); // let the page answer before looking
