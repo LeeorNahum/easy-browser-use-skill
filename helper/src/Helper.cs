@@ -97,6 +97,26 @@ namespace EasyBrowserUse.Helper
         }
     }
 
+    // Processes that show the Windows prompts a browser can raise. Names cached per process id.
+    static class SystemProcs
+    {
+        static readonly string[] Names = { "PickerHost", "CredentialUIBroker" };
+        static readonly Dictionary<uint, bool> cache = new Dictionary<uint, bool>();
+        public static bool Is(uint pid)
+        {
+            lock (cache)
+            {
+                bool v;
+                if (cache.TryGetValue(pid, out v)) return v;
+                try { using (var p = Process.GetProcessById((int)pid)) v = Names.Contains(p.ProcessName, StringComparer.OrdinalIgnoreCase); }
+                catch { v = false; }
+                if (cache.Count > 4096) cache.Clear();
+                cache[pid] = v;
+                return v;
+            }
+        }
+    }
+
     // Which processes are Chrome. Cached for a second, since the watcher asks often.
     static class ChromeProcs
     {
@@ -183,7 +203,14 @@ namespace EasyBrowserUse.Helper
         public static Seen Classify(IntPtr h)
         {
             if (!Native.IsWindowVisible(h)) return null;
-            if (!IsChrome(h)) return null;
+            if (!IsChrome(h))
+            {
+                // Windows' own prompts that Chrome raises: location consent, and the Windows
+                // Security dialog for passkeys and security keys
+                if (SystemProcs.Is(Native.Pid(h)) && Native.Text(h).Length > 0)
+                    return new Seen { Hwnd = h, Kind = "system", Title = Native.Text(h) };
+                return null;
+            }
             string cls = Native.Class(h);
             IntPtr owner = Native.GetWindow(h, Native.GW_OWNER);
             if (cls == "#32770")
@@ -501,6 +528,7 @@ namespace EasyBrowserUse.Helper
                 case "prompts.press": return Desktop(req, () => Prompts.Press(req, watcher));
                 case "window.front": return Desktop(req, () => Focus.Bring(req));
                 case "saved_login.pick": return Desktop(req, () => SavedLogin.Pick(req, watcher));
+                case "prompts.inspect": return SavedLogin.Inspect(req, watcher);
                 default: throw new HelperError("INVALID_ARGUMENT", "Unknown op '" + op + "'");
             }
         }

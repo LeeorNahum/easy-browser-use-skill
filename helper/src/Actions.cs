@@ -416,9 +416,8 @@ namespace EasyBrowserUse.Helper
             {
                 var read = Bounded.Run("Reading a Chrome prompt", timeout, () =>
                 {
-                    var root = AutomationElement.FromHandle(s.Hwnd);
                     var texts = new List<string>(); var buttons = new List<object>(); var items = new List<object>();
-                    foreach (var e in Uia.Walk(root, 300))
+                    foreach (var e in Roots(s).SelectMany(r => Uia.Walk(r, 300)))
                     {
                         var c = e.Current;
                         if (c.IsOffscreen) continue;
@@ -456,7 +455,7 @@ namespace EasyBrowserUse.Helper
             if (id == 0 && title == null && kind == null)
             {
                 // No prompt named: take the one prompt that has a button of that name
-                hits = hits.Where(x => x.Kind == "box" || x.Kind == "bubble").ToList();
+                hits = hits.Where(x => x.Kind == "box" || x.Kind == "bubble" || x.Kind == "system").ToList();
                 if (hits.Count > 1) hits = hits.Where(x => HasButton(x, button, timeout)).ToList();
             }
             if (hits.Count == 0) throw new HelperError("NO_PROMPT", "No open Chrome prompt matches. It may have closed.");
@@ -478,8 +477,7 @@ namespace EasyBrowserUse.Helper
             {
                 var names = Bounded.Run("Pressing a button in a Chrome prompt", timeout, () =>
                 {
-                    var root = AutomationElement.FromHandle(h);
-                    var all = Uia.Walk(root, 300).Where(e =>
+                    var all = Roots(s).SelectMany(r => Uia.Walk(r, 300)).Where(e =>
                     {
                         var t = e.Current.ControlType;
                         return t == ControlType.Button || t == ControlType.CheckBox || t == ControlType.RadioButton ||
@@ -496,6 +494,18 @@ namespace EasyBrowserUse.Helper
             result["pressed"] = button;
             result["closed"] = FileDialogs.WaitGone(h, 2000) || !Native.IsWindowVisible(h);
             return result;
+        }
+
+        // A Windows prompt draws its buttons in a separate full-screen window of the same process
+        static List<AutomationElement> Roots(Seen s)
+        {
+            var hs = new List<IntPtr> { s.Hwnd };
+            if (s.Kind == "system")
+            {
+                var pid = Native.Pid(s.Hwnd);
+                hs.AddRange(Native.TopWindows().Where(w => w != s.Hwnd && Native.IsWindowVisible(w) && Native.Pid(w) == pid));
+            }
+            return hs.Select(w => AutomationElement.FromHandle(w)).ToList();
         }
 
         static bool HasButton(Seen s, string button, int timeout)
