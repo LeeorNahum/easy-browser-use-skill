@@ -821,7 +821,16 @@ async function actOnce(id, params) {
 }
 
 // The whole text a Chrome prompt shows, since its title alone can stop mid-sentence ("... wants to")
-const promptText = d => (Array.isArray(d.text) ? d.text.join(' ') : typeof d.text === 'string' ? d.text : '').trim();
+// Each line once, and none that only repeats the title, so the agent reads the question a single time
+const promptText = d => {
+  const lines = (Array.isArray(d.text) ? d.text : typeof d.text === 'string' ? [d.text] : []).map(l => String(l).trim()).filter(Boolean);
+  const title = String(d.title ?? '').trim();
+  return [...new Set(lines)].filter(l => l !== title).join(' ').trim();
+};
+
+// A prompt is something that asks: it has buttons to answer with. Chrome's download list and its items are not
+const isPrompt = p => Array.isArray(p.buttons) && p.buttons.length > 0
+  && !/download history|recent downloads|^downloads$/i.test(`${p.title ?? ''} ${promptText(p)}`);
 
 // Chrome's bubbles (such as "wants to download multiple files") send no event, so after an action that started a
 // download or showed nothing, the helper lists prompts once, and those that appeared in this window since the action
@@ -838,7 +847,7 @@ async function promptsRaised(action, win) {
   const mine = windows.find(w => w.id === win.windowId);
   if (!mine) return [];
   return (answer.result?.prompts ?? [])
-    .filter(p => !['save', 'open', 'folder', 'credential'].includes(p.kind))
+    .filter(p => !['save', 'open', 'folder', 'credential'].includes(p.kind) && isPrompt(p))
     .filter(p => p.window && sameWindow(p.window, describeWindow(mine)) && (!p.firstSeen || p.firstSeen >= action.started - 250))
     .map(p => ({ kind: p.kind, title: p.title, ...(promptText(p) ? { text: promptText(p) } : {}), ...(p.buttons?.length ? { buttons: p.buttons } : {}) }));
 }
