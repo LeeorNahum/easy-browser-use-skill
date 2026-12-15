@@ -42,7 +42,8 @@ async function connect() {
         link = undefined;
         connect();
       });
-      if (lastHello) sendLine(socket, lastHello);
+      // After a server restart the extension's hello is replayed. On the first connect it is still in the queue below.
+      if (lastHello && !toServer.includes(lastHello)) sendLine(socket, lastHello);
       while (toServer.length) sendLine(socket, toServer.shift());
       log('connected to the server');
       break;
