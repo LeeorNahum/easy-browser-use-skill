@@ -83,6 +83,7 @@ export class FakeExtension {
         return reply({});
       }
       case 'tabs.activate': return this.tab(p.id) ? reply({}) : error('TAB_NOT_FOUND', 'no tab');
+      case 'page.rect': return reply({ rect: { x: 8, y: 40, width: 100, height: 20 }, devicePixelRatio: 1, viewport: { width: 1000, height: 700 }, window: { left: 0, top: 0, width: 1000, height: 800 }, title: this.tab(p.id).t.title, tabActive: true });
       case 'page.read': return this.tab(p.id) ? reply({ url: this.tab(p.id).t.url, title: this.tab(p.id).t.title, text: '[e1] button "Save"', refs: 1 }) : error('TAB_NOT_FOUND', 'no tab');
       case 'page.act': {
         // e9 is a link whose click makes Chrome ask where to save, in the window this.dialogWindow describes

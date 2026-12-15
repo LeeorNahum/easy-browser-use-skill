@@ -28,6 +28,8 @@ process.stdin.on('data', chunk => {
       const path = params.path ?? join(params.folder, 'suggested.bin');
       writeFileSync(path, 'saved by the fake helper');
       send({ type: 'response', id, ok: true, result: { saved: path } });
+    } else if (op === 'input.click') {
+      send({ type: 'response', id, ok: true, result: { clicked: true, clicks: 1, point: [10, 10], broughtForward: true, restoredFocus: true } });
     } else if (op === 'prompts.list') {
       const file = process.env.EBU_FAKE_PROMPTS;
       const prompts = file && existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];

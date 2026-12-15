@@ -829,7 +829,9 @@ const handlers2 = {
     }
     const r = await helperCall('prompts.list', {});
     // Only what asks something: a prompt with buttons, or a file dialog, never Chrome's download list
-    return { prompts: (r.prompts ?? []).filter(p => ['save', 'open', 'folder', 'credential', 'box'].includes(p.kind) || isPrompt(p)) };
+    return {
+      prompts: (r.prompts ?? []).filter(p => ['save', 'open', 'folder', 'credential', 'box'].includes(p.kind) || isPrompt(p)).map(promptShape),
+    };
   },
 
   async status() {
@@ -855,7 +857,7 @@ const handlers2 = {
       extension: ext ? { connected: true, version: ext.hello.extension, ...(extBuild ? { build: extBuild } : {}), ...(ext.hello.contentBuild ? { contentBuild: ext.hello.contentBuild } : {}), browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
       helper: helperState,
       agents: [...sessions.values()].filter(s => s.connected).length,
-      dialogs: dialogs.filter(d => !d.handled && (d.kind !== 'prompt' || isPrompt(d))).map(d => ({ kind: d.kind, title: d.title, ...(promptText(d) ? { text: promptText(d) } : {}), ...(d.buttons ? { buttons: d.buttons } : {}), ...(d.window?.title ? { window: d.window.title } : {}) })),
+      dialogs: dialogs.filter(d => !d.handled && (d.kind !== 'prompt' || isPrompt(d))).map(promptShape),
       ok: missing.length === 0,
       missing,
     };
@@ -896,6 +898,14 @@ const promptText = d => {
   return [...new Set(lines)].filter(l => l !== title).join(' ').trim();
 };
 
+// One shape for a prompt wherever an agent sees it (click results, status, browser_prompts): its kind, title, the
+// rest of its text once, its buttons, its window, and the id prompts.press takes
+const promptShape = p => ({
+  kind: p.kind, title: p.title, ...(promptText(p) ? { text: promptText(p) } : {}),
+  ...(p.buttons?.length ? { buttons: p.buttons } : {}), ...(p.window?.title ? { window: p.window.title } : {}),
+  ...(p.id !== undefined ? { id: p.id } : {}),
+});
+
 // A prompt is something that asks: it has buttons to answer with. Chrome's download list and its items are not
 const isPrompt = p => Array.isArray(p.buttons) && p.buttons.length > 0
   && !/download history|recent downloads|^downloads$/i.test(`${p.title ?? ''} ${promptText(p)}`);
@@ -914,7 +924,7 @@ async function promptsRaised(action, win) {
   return (answer.result?.prompts ?? [])
     .filter(p => !['save', 'open', 'folder', 'credential'].includes(p.kind) && isPrompt(p))
     .filter(p => p.window && sameWindow(p.window, describeWindow(mine)) && (!p.firstSeen || p.firstSeen >= action.started - 250))
-    .map(p => ({ kind: p.kind, title: p.title, ...(promptText(p) ? { text: promptText(p) } : {}), ...(p.buttons?.length ? { buttons: p.buttons } : {}) }));
+    .map(promptShape);
 }
 
 // What happened to dialogs this action raised, so the agent hears about a Save As or an Open dialog it caused
@@ -980,6 +990,7 @@ async function realClick(session, a) {
   const id = parseTab(a.tab);
   touch(session, id);
   const before = await tabInfo(id);
+  const control = await controlName(id, a.ref);
   const { r, news } = await expectDialogs(session, id, async () => {
     await extRequest('tabs.activate', { id, focusWindow: false }); // the tab in front of its window; the helper brings the window
     const place = await extRequest('page.rect', { id, ref: a.ref });
@@ -1007,7 +1018,8 @@ async function realClick(session, a) {
     if (observing) {
       try {
         const seen = await extRequest('page.observe', { id, phase: 'end' }, 25000);
-        return { effect: { ...(seen.effect ?? {}), did: 'real click', windowBroughtForward: true }, ...extra };
+        const effect = { ...(seen.effect ?? {}), did: 'real click', windowBroughtForward: true };
+        return { effect: { ...effect, ...observed(effect) }, ...extra };
       } catch (error) { log('page.observe end failed', error.message); }
     }
     // Without the extension's watch only the tab's address and title can be compared
@@ -1016,11 +1028,28 @@ async function realClick(session, a) {
     const effect = { did: 'real click', windowBroughtForward: true, confirmed: false };
     if (after && before && (after.url !== before.url)) effect.navigated = { url: after.url, title: after.title };
     else if (after && before && after.title !== before.title) effect.title = after.title;
-    return { effect, ...extra };
+    return { effect: { ...effect, ...observed(effect) }, ...extra };
   });
   const caught = r.effect?.download?.transfer && autoSaved.get(r.effect.download.transfer);
   if (caught) r.effect.download = caught.error ? { ...r.effect.download, error: caught.error } : { ...r.effect.download, saved: caught.saved, bytes: caught.bytes };
-  return { tab: tabRef(id), ref: a.ref, real: true, ...r, ...news };
+  return { tab: tabRef(id), ref: a.ref, ...(control ? { control } : {}), real: true, ...r, ...news };
+}
+
+// Whether anything was seen to happen after a real click. The helper's "clicked" only means the mouse went down and
+// up over the page, so a click that changed nothing is reported as observed: "none" and never as confirmed.
+function observed(effect) {
+  const seen = effect.navigated || effect.changed || effect.newText?.length || effect.download || effect.downloads?.length
+    || effect.chromeDownloads?.length || effect.dialogs?.length || effect.openedTabs?.length || effect.title || effect.filePicker;
+  return seen ? { observed: 'change' } : { observed: 'none', confirmed: false };
+}
+
+// The control a ref names, as the page shows it (role and name), so a real click's result names it like a click does
+async function controlName(id, ref) {
+  try {
+    const r = await extRequest('page.read', { id, mode: 'snapshot', scope: ref, maxChars: 400 }, 8000);
+    const line = String(r.text ?? '').split('\n').map(l => l.trim()).find(l => l.startsWith(`[${ref}]`));
+    return line || undefined;
+  } catch { return undefined; }
 }
 
 async function tabInfo(id) {

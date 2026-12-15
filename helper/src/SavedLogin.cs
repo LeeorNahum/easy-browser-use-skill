@@ -342,6 +342,10 @@ namespace EasyBrowserUse.Helper
                 result["broughtForward"] = moved;
                 // Placed after the window is in front, since a minimized window moves when restored
                 point = SavedLogin.PagePoint(req, "target", browser, false);
+                // A window that just came forward or was restored is not ready for input at once: Chrome shows its
+                // page area a moment later and only then paints it. Wait until Chrome is in front with its page at the
+                // point on two checks in a row, then give it time to paint, before the mouse goes down.
+                result["settledMs"] = Input.WaitReady(browser, point[0], point[1], moved || wasMinimized, 1500);
                 int done = Input.ClickAt(browser, point[0], point[1], count);
                 result["clicked"] = true;
                 result["clicks"] = done;
@@ -423,6 +427,23 @@ namespace EasyBrowserUse.Helper
 
         // Returns how many clicks went out. Before each one the window in front, the pointer and
         // what is under it are checked again, and a second click that fails the check is not sent.
+        // Waits up to limitMs for the browser window to be in front with its page area at (x, y), seen twice 50 ms
+        // apart, then 200 ms more when the window has just come forward, so the page has painted and takes input.
+        // Returns the milliseconds waited. ClickAt checks again and refuses if the window still is not ready.
+        public static int WaitReady(IntPtr browser, int x, int y, bool justMoved, int limitMs)
+        {
+            var started = Environment.TickCount;
+            int seen = 0;
+            while (Environment.TickCount - started < limitMs)
+            {
+                if (Native.GetForegroundWindow() == browser && PageAt(browser, x, y)) { if (++seen >= 2) break; }
+                else seen = 0;
+                Thread.Sleep(50);
+            }
+            if (justMoved) Thread.Sleep(200);
+            return Environment.TickCount - started;
+        }
+
         public static int ClickAt(IntPtr browser, int x, int y, int count)
         {
             if (!PageAt(browser, x, y))
@@ -433,6 +454,14 @@ namespace EasyBrowserUse.Helper
             POINT was; GetCursorPos(out was);
             POINT at;
             if (!SetCursorPos(x, y) || !GetCursorPos(out at) || at.X != x || at.Y != y || Native.GetForegroundWindow() != browser || !PageAt(browser, x, y))
+            {
+                SetCursorPos(was.X, was.Y);
+                throw new HelperError("NO_FOCUS", "The pointer or the front window changed before the click, so no click was sent");
+            }
+            // The pointer rests on the point a moment first, so the page sees it arrive (hover, pointer events)
+            // before the button goes down, as with a person's click
+            Thread.Sleep(60);
+            if (!GetCursorPos(out at) || at.X != x || at.Y != y || Native.GetForegroundWindow() != browser || !PageAt(browser, x, y))
             {
                 SetCursorPos(was.X, was.Y);
                 throw new HelperError("NO_FOCUS", "The pointer or the front window changed before the click, so no click was sent");

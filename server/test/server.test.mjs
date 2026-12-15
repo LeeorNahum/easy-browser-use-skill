@@ -488,3 +488,29 @@ test('a tab the page opens because of a click by an agent belongs to that agent'
   assert.ok(!closed.isError, text(closed));
   client.kill(); extension.stop();
 });
+
+test('a real click that changes nothing names its control and says nothing was observed', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  for (let i = 0; i < 25; i++) { const st = await client.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
+  const r = await client.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.ok(!r.isError, text(r));
+  assert.equal(r.structuredContent.control, '[e1] button "Save"');
+  assert.equal(r.structuredContent.effect.observed, 'none');
+  assert.equal(r.structuredContent.effect.confirmed, false);
+  client.kill(); extension.stop();
+});
+
+test('browser_prompts gives a prompt the same shape as status does', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  for (let i = 0; i < 25; i++) { const st = await client.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
+  writeFileSync(env.EBU_FAKE_PROMPTS, JSON.stringify([{ id: 5, kind: 'prompt', title: 'x wants to', text: ['x wants to', 'Download multiple files', 'Download multiple files'], buttons: ['Block', 'Allow'], window: { title: 'Docs - Google Chrome' } }]));
+  const r = await client.call('browser_prompts', { action: 'list' });
+  assert.deepEqual(r.structuredContent.prompts[0], { kind: 'prompt', title: 'x wants to', text: 'Download multiple files', buttons: ['Block', 'Allow'], window: 'Docs - Google Chrome', id: 5 });
+  client.kill(); extension.stop();
+});
