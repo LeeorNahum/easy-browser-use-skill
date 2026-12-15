@@ -3,7 +3,7 @@
 // no-op, so element refs live as long as the document does, across server and worker
 // restarts. Nothing here uses page timers, since a background tab throttles them.
 (() => {
-  const BUILD = '3.0.0-2026-12-15.10';
+  const BUILD = '3.0.0-2026-12-15.11';
   // A page keeps the content script it was first given. When the extension is newer,
   // this copy takes over and the old one's refs are dropped.
   if (globalThis.__ebu && globalThis.__ebu.build === BUILD) return;
@@ -1268,7 +1268,14 @@
     async setFramePrefix(p) { framePrefix = p.prefix || ''; return {}; },
   });
 
+  const buildRank = b => {
+    const m = /(\d{4})-(\d{2})-(\d{2})\.(\d+)$/.exec(b || '');
+    return m ? Number(`${m[1]}${m[2]}${m[3]}`) * 10000 + Number(m[4]) : 0;
+  };
   E.handle = async msg => {
+    // An older copy of this script answers before doing anything, so the worker can
+    // replace it and run the op once, never twice.
+    if (msg.build && buildRank(msg.build) > buildRank(BUILD)) return { ok: false, stale: true, build: BUILD };
     try {
       const fn = ops[msg.op];
       if (!fn) throw new Fail('INVALID_ARGUMENT', `Unknown page op ${msg.op}.`);

@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.10';
+const BUILD = '3.0.0-2026-12-15.11';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -437,14 +437,15 @@ async function page(tabId, op, params = {}, frameId = 0, timeoutMs = PAGE_TIMEOU
   const run = () => chrome.scripting.executeScript({
     target: { tabId, frameIds: [frameId] },
     func: (m) => (globalThis.__ebu ? globalThis.__ebu.handle(m) : { missing: true }),
-    args: [{ op, params }],
+    args: [{ op, params, build: BUILD }],
   });
   const deadline = Date.now() + timeoutMs;
   let tab = null;
   let results;
   try {
     results = await withTimeout(run(), timeoutMs, `The page's answer to ${op}`);
-    if (results && results[0] && results[0].result && results[0].result.missing) {
+    const first = results && results[0] && results[0].result;
+    if (first && (first.missing || first.stale)) {
       tab = await ensureInjected(tabId, [frameId]);
       results = await withTimeout(run(), Math.max(1000, deadline - Date.now()), `The page's answer to ${op}`);
     }
@@ -460,15 +461,10 @@ async function page(tabId, op, params = {}, frameId = 0, timeoutMs = PAGE_TIMEOU
   }
   const r = results && results[0] && results[0].result;
   if (!r || r.missing) throw new Fail('ELEMENT_STALE', 'The page navigated while the extension worked on it. Read the page again.');
-  if (r.build && r.build !== BUILD && !params.__retried) {
-    if (buildRank(r.build) < buildRank(BUILD)) {
-      // The page holds an older content script: give it this one and run the op again.
-      await ensureInjected(tabId, [frameId]);
-      return page(tabId, op, { ...params, __retried: true }, frameId, Math.max(1000, deadline - Date.now()));
-    }
-    // The files on disk are newer than this worker: reload once to run them.
-    await reloadForNewerFiles(r.build);
-  }
+  if (r.stale) throw new Fail('INTERNAL', 'The page kept an older copy of the extension\'s script. Reload the page, then try again.');
+  // The files on disk are newer than this worker: reload once to run them. The op itself
+  // has run, so its result still goes back.
+  if (r.build && buildRank(r.build) > buildRank(BUILD)) reloadForNewerFiles(r.build).catch(() => {});
   if (!r.ok) throw new Fail(r.error.code, r.error.message);
   return r.result;
 }
@@ -484,8 +480,7 @@ async function reloadForNewerFiles(found) {
   if (staleReloadAt && Date.now() - staleReloadAt < 120000) return;
   await chrome.storage.session.set({ staleReloadAt: Date.now() }).catch(() => {});
   sendEvent('extension.reloading', { from: BUILD, to: found });
-  setTimeout(() => chrome.runtime.reload(), 200);
-  throw new Fail('EXTENSION_RELOADING', 'The extension found newer files of its own and is reloading. Try again in a few seconds.');
+  setTimeout(() => chrome.runtime.reload(), 1500);
 }
 
 // ---------- reading ----------
