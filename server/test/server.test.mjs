@@ -86,7 +86,7 @@ test('a killed server comes back on the next call, the native host reconnects, a
 });
 
 test('an adapter killed mid-session: its tabs are closed after the grace period, and another agent can take one back first', async () => {
-  const { env } = setup({ EBU_GRACE_MS: '1500' });
+  const { env } = setup({ EBU_GRACE_MS: '3000' });
   const a = new Client(env);
   await a.init();
   const extension = new FakeExtension(env).start();
@@ -94,6 +94,7 @@ test('an adapter killed mid-session: its tabs are closed after the grace period,
   const drop = (await a.call('open_tab', { url: 'https://b/' })).structuredContent.tab;
   a.kill();
   await sleep(300);
+  await sleep(1200); // past the time a session is held for its own adapter to reconnect
   const b = new Client(env); // the same agent after its harness restarted
   await b.init();
   const peek = await b.call('read_page', { tab: drop }); // reading does not take a tab over
