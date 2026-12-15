@@ -27,7 +27,7 @@ namespace EasyBrowserUse.Helper
             long id = 0; string title = Program.Str(req, "windowTitle", null); double[] bounds = null;
             if (wd != null)
             {
-                if (wd.ContainsKey("id")) id = Program.Long(wd, "id", 0);
+                if (wd.ContainsKey("id")) { id = StrictId(wd["id"]); }
                 if (title == null) title = Program.Str(wd, "activeTabTitle", null);
                 if (wd.ContainsKey("left") || wd.ContainsKey("top") || wd.ContainsKey("width") || wd.ContainsKey("height"))
                 {
@@ -38,7 +38,7 @@ namespace EasyBrowserUse.Helper
             }
             else if (w != null)
             {
-                id = Program.Long(req, "window", 0);
+                id = StrictId(w);
                 if (id == 0) throw new HelperError("INVALID_ARGUMENT", "window is an id from windows, or { left, top, width, height, activeTabTitle, tabs }");
             }
             object bv;
@@ -122,11 +122,40 @@ namespace EasyBrowserUse.Helper
             return true;
         }
 
+        // A window id is a whole number. Anything else is refused, never rounded or dropped.
+        static long StrictId(object v)
+        {
+            long id;
+            if (v is int || v is long) return Convert.ToInt64(v);
+            if (v is decimal && decimal.Truncate((decimal)v) == (decimal)v) return Convert.ToInt64(v);
+            if (v is string && long.TryParse((string)v, out id)) return id;
+            throw new HelperError("INVALID_ARGUMENT", "A window id is a whole number from the windows op");
+        }
+
         // The extension reports bounds in CSS pixels, and Windows in device pixels, so try each
         // common display scale and accept a window within a few pixels
+        [StructLayout(LayoutKind.Sequential)]
+        struct PLACEMENT { public int length, flags, showCmd; public Native.RECT minPos, maxPos; public Native.RECT normal; }
+        [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, ref PLACEMENT p);
+
         static bool BoundsMatch(IntPtr h, double[] arr)
         {
             var r = Native.Rect(h);
+            if (Native.IsIconic(h))
+            {
+                // A minimized window sits off screen, so compare the bounds it will have when restored,
+                // which is what the extension reports
+                var p = new PLACEMENT(); p.length = Marshal.SizeOf(typeof(PLACEMENT));
+                if (!GetWindowPlacement(h, ref p)) return true;
+                r = new[] { p.normal.Left, p.normal.Top, p.normal.Right - p.normal.Left, p.normal.Bottom - p.normal.Top };
+                // Its title and the tab it is in already tell it apart, so bounds that differ do not rule it out
+                if (!Matches(r, arr)) return true;
+            }
+            return Matches(r, arr);
+        }
+
+        static bool Matches(int[] r, double[] arr)
+        {
             foreach (var s in Scales)
                 if (Math.Abs(r[0] - arr[0] * s) <= 12 && Math.Abs(r[1] - arr[1] * s) <= 12 &&
                     Math.Abs(r[2] - arr[2] * s) <= 12 && Math.Abs(r[3] - arr[3] * s) <= 12) return true;
@@ -211,6 +240,27 @@ namespace EasyBrowserUse.Helper
             return Native.GetForegroundWindow() == h;
         }
 
+        // Puts things back as they were before a native step: the Chrome window minimized again
+        // if it was, and the window that was in front brought back. Sets restored: true only when
+        // both held. Runs whether the step worked or not.
+        public static void PutBack(IntPtr browser, bool wasMinimized, IntPtr previous, bool moved, Dictionary<string, object> result)
+        {
+            bool ok = true;
+            if (moved && previous != IntPtr.Zero && previous != browser && Native.IsWindow(previous))
+            {
+                Thread.Sleep(150);
+                try { Forward(previous); result["restoredFocus"] = true; }
+                catch (HelperError e) { ok = false; result["restoredFocus"] = false; result["restoreProblem"] = e.Message; }
+            }
+            else result["restoredFocus"] = !moved || previous == browser;
+            if (wasMinimized && Native.IsWindow(browser) && !Native.IsIconic(browser))
+            {
+                Native.ShowWindow(browser, 7); // minimized, without taking focus
+                ok = ok && Native.IsIconic(browser);
+            }
+            result["restored"] = ok;
+        }
+
         public static void Restore(IntPtr prev, Dictionary<string, object> result)
         {
             if (prev == IntPtr.Zero || !Native.IsWindow(prev)) return;
@@ -223,7 +273,7 @@ namespace EasyBrowserUse.Helper
     {
         public static object Answer(Dictionary<string, object> req, Watcher watcher)
         {
-            MsgLimit = 2000;
+            Deadline = int.MaxValue;
             var paths = Program.Strings(req, "paths");
             var single = Program.Str(req, "path", null);
             if (single != null) paths.Insert(0, single);
@@ -308,7 +358,7 @@ namespace EasyBrowserUse.Helper
 
             var h = dialog.Hwnd;
             // From here each window message gets at most what the request has left
-            MsgLimit = (uint)Math.Max(100, Math.Min(2000, (opDeadline - Environment.TickCount) / 4));
+            Deadline = opDeadline;
             var result = new Dictionary<string, object>();
             result["dialog"] = dialog.ToJson();
             var over = OwnedBoxes(h);
@@ -319,7 +369,7 @@ namespace EasyBrowserUse.Helper
             if (cancel)
             {
                 Post(h, Native.IDCANCEL);
-                if (WaitGone(h, Math.Max(1000, opDeadline - Environment.TickCount))) { result["cancelled"] = true; return result; }
+                if (WaitGone(h, Math.Max(0, opDeadline - Environment.TickCount))) { result["cancelled"] = true; return result; }
                 throw new HelperError("OPEN", "The dialog did not close after Cancel").With("dialog", dialog.ToJson());
             }
 
@@ -362,14 +412,15 @@ namespace EasyBrowserUse.Helper
 
             // Posted, not sent: a rejected name raises a modal box, and a sent message would wait on it
             var before = isOpen ? new HashSet<string>() : Siblings(paths[0]);
+            var downloadsBefore = isOpen ? null : Downloads(paths[0]);
             Post(h, Native.IDOK);
-            var deadline = Math.Max(Environment.TickCount + 1000, opDeadline - confirmMs);
+            var deadline = opDeadline - confirmMs;
             while (Environment.TickCount < deadline)
             {
                 Thread.Sleep(150);
                 if (!Native.IsWindow(h) || !Native.IsWindowVisible(h))
                 {
-                    if (!WaitGone(h, Math.Min(1500, Math.Max(100, deadline - Environment.TickCount)))) continue;
+                    if (!WaitGone(h, Math.Min(1500, Math.Max(0, deadline - Environment.TickCount)))) continue;
                     // The dialog closing means Chrome took the paths. Whether the file landed, or
                     // the page got the files, is for the caller to confirm: "confirmed" says only
                     // what the helper itself saw on disk.
@@ -377,7 +428,7 @@ namespace EasyBrowserUse.Helper
                     else
                     {
                         result["saved"] = paths[0];
-                        Confirm(paths[0], confirmMs, result);
+                        Confirm(paths[0], confirmMs, result, downloadsBefore);
                         if (!(bool)result["fileExists"])
                         {
                             // Windows adds the dialog's file type to a name whose extension differs,
@@ -408,7 +459,13 @@ namespace EasyBrowserUse.Helper
 
         // A Save As closing means Chrome took the name. The file itself can take longer, so wait a
         // little for it and say what is there.
-        static void Confirm(string path, int ms, Dictionary<string, object> result)
+        static HashSet<string> Downloads(string path)
+        {
+            try { return new HashSet<string>(Directory.GetFiles(Path.GetDirectoryName(path), "*.crdownload"), StringComparer.OrdinalIgnoreCase); }
+            catch { return null; }
+        }
+
+        static void Confirm(string path, int ms, Dictionary<string, object> result, HashSet<string> downloadsBefore)
         {
             var until = Environment.TickCount + ms;
             while (true)
@@ -437,13 +494,9 @@ namespace EasyBrowserUse.Helper
             result["fileExists"] = false;
             // Chrome writes a download to "Unconfirmed <n>.crdownload" or "<name>.crdownload" in the
             // folder first, so a file still arriving is said to be downloading
-            try
-            {
-                var dir = Path.GetDirectoryName(path);
-                if (Directory.GetFiles(dir, "*.crdownload").Any(f => File.GetLastWriteTime(f) >= DateTime.Now.AddSeconds(-30)))
-                    result["downloading"] = true;
-            }
-            catch { }
+            // Only a download file that appeared after OK counts, so another download is not mistaken for this one
+            var nowDl = Downloads(path);
+            if (downloadsBefore != null && nowDl != null && nowDl.Any(f => !downloadsBefore.Contains(f))) result["downloading"] = true;
         }
 
         static void Post(IntPtr h, int id)
@@ -458,14 +511,17 @@ namespace EasyBrowserUse.Helper
         static HashSet<string> Siblings(string path)
         {
             try { return new HashSet<string>(Directory.GetFiles(Path.GetDirectoryName(path), Path.GetFileName(path) + ".*"), StringComparer.OrdinalIgnoreCase); }
-            catch { return new HashSet<string>(); }
+            catch { return null; }
         }
 
         // A finished file that was not there before, named the path plus exactly one more extension
         static string Renamed(string path, HashSet<string> before)
         {
             var name = Path.GetFileName(path);
-            var hits = Siblings(path).Where(f => !before.Contains(f) &&
+            // Without a listing from before OK, nothing can be told apart, so nothing is guessed
+            var now = Siblings(path);
+            if (before == null || now == null) return null;
+            var hits = now.Where(f => !before.Contains(f) &&
                 !Unfinished.Any(u => f.EndsWith(u, StringComparison.OrdinalIgnoreCase)) &&
                 Path.GetFileName(f).Substring(name.Length).LastIndexOf('.') == 0).ToList();
             return hits.Count == 1 ? hits[0] : null;
@@ -546,8 +602,19 @@ namespace EasyBrowserUse.Helper
             return Native.Children(dialog).FirstOrDefault(c => Native.Class(c) == "Edit" && Native.GetDlgCtrlID(c) == 1001);
         }
 
-        // Each window message waits no longer than the request has left, and at most 2 s
-        public static uint MsgLimit = 2000;
+        // Each window message waits no longer than the request has left, and at most 2 s. Worked out
+        // again before every message.
+        public static int Deadline = int.MaxValue;
+        static uint MsgLimit
+        {
+            get
+            {
+                if (Deadline == int.MaxValue) return 2000;
+                long left = (long)Deadline - Environment.TickCount;
+                if (left <= 0) throw new HelperError("TIMEOUT", "The request's time ran out. Any dialog it was answering is left open.");
+                return (uint)Math.Min(2000, left);
+            }
+        }
 
         static string ReadBox(IntPtr edit)
         {
@@ -639,7 +706,8 @@ namespace EasyBrowserUse.Helper
                 .With("prompts", hits.Select(x => (object)Read(x, timeout)).ToList());
             var s = hits[0];
             var h = s.Hwnd;
-            if (s.Kind == "credential") Program.NoUserOnlyPrompt();
+            if (s.Kind == "credential")
+                throw new HelperError("USER_ONLY_PROMPT", "'" + s.Title + "' is a Windows sign-in prompt. Only the user can answer it, so nothing was done.").With("prompt", s.ToJson());
             if (s.Kind == "system")
                 throw new HelperError("NOT_CHROME", "'" + s.Title + "' is a Windows prompt. The helper reports it but does not answer it, since it cannot tell which program raised it.")
                     .With("prompt", s.ToJson());

@@ -17,13 +17,17 @@ namespace EasyBrowserUse.Helper
         {
             var c = StringComparison.OrdinalIgnoreCase;
             var first = FirstLine(row);
-            return string.Equals(row.Trim(), account, c) || string.Equals(first, account, c) || first.EndsWith(" " + account, c);
+            if (string.Equals(row.Trim(), account, c) || string.Equals(first, account, c)) return true;
+            // Chrome's own label around the account, compared whole: "Password for <account>"
+            const string label = "Password for ";
+            return first.StartsWith(label, c) && string.Equals(first.Substring(label.Length).Trim(), account, c);
         }
         sealed class Row
         {
             public AutomationElement Element;
             public string Name;
             public bool Selected;
+            public string Place;   // where the row sits, so two rows with one name stay two
         }
 
         public static object Pick(Dictionary<string, object> req, Watcher watcher)
@@ -36,22 +40,29 @@ namespace EasyBrowserUse.Helper
             var result = new Dictionary<string, object>();
             result["window"] = Windows.Describe(browser);
             IntPtr previous = IntPtr.Zero;
+            bool wasMinimized = Native.IsIconic(browser);
+            bool movedIt = false;
             var started = Program.NowMs();
-            var point = FieldPoint(req, browser);
-            if (point == null) throw new HelperError("INVALID_ARGUMENT", "saved_login.pick needs field, the field's rect from page.rect");
+            if (!(req.ContainsKey("field") && req["field"] is Dictionary<string, object>))
+                throw new HelperError("INVALID_ARGUMENT", "saved_login.pick needs field, the field's rect from page.rect");
+            // A minimized window has no page on screen and no list open, so it is placed after it comes forward
+            int[] point = Native.IsIconic(browser) ? null : FieldPoint(req, browser);
 
             try
             {
                 // A list already open is taken only when it opened in the last few seconds, which is
                 // the extension having just focused the field. Otherwise the helper clicks the field
                 // itself and takes only a list that opens after that click.
-                var popup = FindList(watcher, browser, timeout, 300, started - RecentMs, point);
+                var popup = point == null ? null : FindList(watcher, browser, timeout, 300, started - RecentMs, point);
                 if (popup == null)
                 {
                     previous = Native.GetForegroundWindow();
                     bool moved = Focus.Forward(browser);
                     result["broughtForward"] = moved;
+                    movedIt = movedIt || moved;
                     if (!moved) previous = IntPtr.Zero;
+                    // A window that was minimized has moved, so place the field again
+                    point = FieldPoint(req, browser);
                     var clickedAt = Program.NowMs();
                     Input.ClickAt(browser, point[0], point[1]);
                     result["clickedField"] = true;
@@ -64,8 +75,15 @@ namespace EasyBrowserUse.Helper
                         popup = FindList(watcher, browser, timeout, openWait, clickedAt, point);
                     }
                     if (popup == null)
+                    {
+                        // Say where Chrome's lists were, if any, so a list in the wrong place shows up
+                        var near = watcher.Snapshot().Where(x => x.Kind == "bubble" && x.Browser == browser).Select(x => (object)Native.Rect(x.Hwnd)).ToList();
+                        if (near.Count > 0) result["listsSeenAt"] = near;
+                    }
+                    if (popup == null)
                         throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome showed no saved-login list for the field. Chrome may have no saved login for this site, the field may not be a sign-in field, or another window took the front.")
-                            .With("foreground", Focus.Describe(Native.GetForegroundWindow())).With("clickedAt", point);
+                            .With("foreground", Focus.Describe(Native.GetForegroundWindow())).With("clickedAt", new[] { point[0], point[1] })
+                            .With("field", new[] { point[2], point[3], point[5] - point[2], point[4] - point[3] }).With("listsSeenAt", result.ContainsKey("listsSeenAt") ? result["listsSeenAt"] : null);
                 }
                 result["listId"] = popup.Hwnd.ToInt64();
 
@@ -116,6 +134,7 @@ namespace EasyBrowserUse.Helper
                     var prev = Native.GetForegroundWindow();
                     bool moved = Focus.Forward(browser);
                     result["broughtForward"] = moved;
+                    movedIt = movedIt || moved;
                     if (moved) previous = prev;
                 }
                 for (int step = 0; step < 30; step++)
@@ -142,7 +161,7 @@ namespace EasyBrowserUse.Helper
             }
             finally
             {
-                if (restore && previous != IntPtr.Zero) Focus.Restore(previous, result);
+                if (restore) Focus.PutBack(browser, wasMinimized, previous, movedIt, result);
             }
         }
 
@@ -169,8 +188,10 @@ namespace EasyBrowserUse.Helper
 
         static List<Row> DistinctByName(List<Row> rows)
         {
+            // The same row can appear twice in Chrome's tree, at one place. Rows at different places
+            // are different rows, even with one name.
             var seen = new HashSet<string>(); var list = new List<Row>();
-            foreach (var r in rows) if (seen.Add(r.Name)) list.Add(r);
+            foreach (var r in rows) if (seen.Add(r.Name + "|" + r.Place)) list.Add(r);
             return list;
         }
 
@@ -194,10 +215,12 @@ namespace EasyBrowserUse.Helper
         // starting near the field's left edge
         static bool AtField(IntPtr popup, int[] field)
         {
+            // field holds the click point, then the field's left, top, bottom and right on screen.
+            // Chrome starts its list somewhere along the field, not always at its left edge.
             var r = Native.Rect(popup);
-            bool across = field[0] >= r[0] - 400 && field[0] <= r[0] + r[2] + 40;
-            bool below = r[1] >= field[1] - 10 && r[1] <= field[1] + 80;
-            bool above = r[1] + r[3] <= field[1] + 10 && r[1] + r[3] >= field[1] - 80;
+            bool across = r[0] >= field[2] - 40 && r[0] <= field[5];
+            bool below = r[1] >= field[4] - 12 && r[1] <= field[4] + 40;
+            bool above = r[1] + r[3] <= field[3] + 12 && r[1] + r[3] >= field[3] - 40;
             return across && (below || above);
         }
 
@@ -217,7 +240,8 @@ namespace EasyBrowserUse.Helper
                     if (string.IsNullOrEmpty(c.Name)) continue;
                     object p; bool selected = false;
                     if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) selected = ((SelectionItemPattern)p).Current.IsSelected;
-                    list.Add(new Row { Element = e, Name = c.Name, Selected = selected });
+                    var b = c.BoundingRectangle;
+                    list.Add(new Row { Element = e, Name = c.Name, Selected = selected, Place = b.IsEmpty ? "" : ((int)b.X) + "," + ((int)b.Y) });
                 }
                 return list;
             });
@@ -261,7 +285,7 @@ namespace EasyBrowserUse.Helper
             int sy = page[1] + (int)Math.Round((y + h / 2) * dpr);
             if (sx < page[0] || sy < page[1] || sx >= page[0] + page[2] || sy >= page[1] + page[3])
                 throw new HelperError("NOT_INTERACTABLE", "The element is outside the visible page. Scroll it into view first.");
-            return new[] { sx, sy };
+            return new[] { sx, sy, page[0] + (int)Math.Round(x * dpr), page[1] + (int)Math.Round(y * dpr), page[1] + (int)Math.Round((y + h) * dpr), page[0] + (int)Math.Round((x + w) * dpr) };
         }
 
         // For diagnosis: every element of a Chrome popup with its role, name and patterns
@@ -302,26 +326,31 @@ namespace EasyBrowserUse.Helper
             int count = (int)Program.Long(req, "clickCount", 1);
             if (count < 1 || count > 2) throw new HelperError("INVALID_ARGUMENT", "clickCount is 1 or 2");
             bool restore = Program.Bool(req, "restoreFocus", true);
-            var point = SavedLogin.PagePoint(req, "target", browser, false);
-            if (point == null) throw new HelperError("INVALID_ARGUMENT", "input.click needs target, the element's rect from page.rect");
+            if (!(req.ContainsKey("target") && req["target"] is Dictionary<string, object>))
+                throw new HelperError("INVALID_ARGUMENT", "input.click needs target, the element's rect from page.rect");
+            int[] point = null;
             var result = new Dictionary<string, object>();
             IntPtr previous = Native.GetForegroundWindow();
+            bool wasMinimized = Native.IsIconic(browser);
             bool moved = false;
             try
             {
                 moved = Focus.Forward(browser);
                 result["broughtForward"] = moved;
-                Input.ClickAt(browser, point[0], point[1], count);
+                // Placed after the window is in front, since a minimized window moves when restored
+                point = SavedLogin.PagePoint(req, "target", browser, false);
+                int done = Input.ClickAt(browser, point[0], point[1], count);
                 result["clicked"] = true;
-                result["point"] = point;
+                result["clicks"] = done;
+                result["point"] = new[] { point[0], point[1] };
+                result["at"] = result["point"];
                 result["window"] = Windows.Describe(browser);
                 return result;
             }
             finally
             {
                 // restoredFocus is true when focus went back to the window that was in front
-                if (restore && moved) { Thread.Sleep(150); Focus.Restore(previous, result); result["restoredFocus"] = result.ContainsKey("restoredFocus") && !(result["restoredFocus"] is bool); }
-                else result["restoredFocus"] = !moved;
+                if (restore) Focus.PutBack(browser, wasMinimized, previous, moved, result);
             }
         }
     }
@@ -363,7 +392,10 @@ namespace EasyBrowserUse.Helper
         // goes back where it was.
         public static void ClickAt(IntPtr browser, int x, int y) { ClickAt(browser, x, y, 1); }
 
-        public static void ClickAt(IntPtr browser, int x, int y, int count)
+
+        // Returns how many clicks went out. Before each one the window in front, the pointer and
+        // what is under it are checked again, and a second click that fails the check is not sent.
+        public static int ClickAt(IntPtr browser, int x, int y, int count)
         {
             if (!PageAt(browser, x, y))
                 throw new HelperError("NOT_INTERACTABLE", "Something other than the page covers the field at that point, so no click was sent")
@@ -377,13 +409,21 @@ namespace EasyBrowserUse.Helper
                 SetCursorPos(was.X, was.Y);
                 throw new HelperError("NO_FOCUS", "The pointer or the front window changed before the click, so no click was sent");
             }
+            int sent = 0;
             for (int i = 0; i < count; i++)
             {
+                if (i > 0 && (!GetCursorPos(out at) || at.X != x || at.Y != y || Native.GetForegroundWindow() != browser || !PageAt(browser, x, y)))
+                {
+                    SetCursorPos(was.X, was.Y);
+                    throw new HelperError("NO_FOCUS", "The front window or the pointer changed after the first click, so the second was not sent").With("clicksSent", sent);
+                }
                 mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
                 mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+                sent++;
             }
             Thread.Sleep(30);
             SetCursorPos(was.X, was.Y);
+            return sent;
         }
     }
 }
