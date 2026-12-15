@@ -240,6 +240,8 @@ const tabOps = {
     }
     // Return within 10 s so the caller owns the tab even when the page is slow.
     if (wait !== 'none' && url) tab = await waitForLoad(tab.id, 10000).catch(() => tab);
+    // Put the content script in now, so the agent's first read does not wait for it.
+    if (tab.status === 'complete') ensureInjected(tab.id).catch(() => {});
     return { id: tab.id, windowId: tab.windowId, index: tab.index, url: tab.url || tab.pendingUrl || target, title: tab.title || '', status: tab.status, agentWindow: tab.windowId === agentWindowId };
   },
 
@@ -679,7 +681,7 @@ async function streamFromWorker(transfer, url, filename) {
     seq++;
     if (last) break;
   }
-  return { name, mime, bytes: buf.length, how: 'extension' };
+  return { name, mime, bytes: buf.length, url: res.url || url, how: 'extension' };
 }
 
 function b64(bytes) {

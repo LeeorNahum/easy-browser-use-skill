@@ -991,7 +991,7 @@
     if (!name) {
       try { name = decodeURIComponent(new URL(res.url || url).pathname.split('/').pop()) || null; } catch {}
     }
-    return { buffer, name: name || 'download', mime: (res.headers.get('content-type') || '').split(';')[0] || 'application/octet-stream' };
+    return { buffer, name: name || 'download', url: res.url || url, mime: (res.headers.get('content-type') || '').split(';')[0] || 'application/octet-stream' };
   }
 
   // A site whose sign-in expired answers a file link with a web page. That page is not
@@ -1015,7 +1015,7 @@
 
   // Streams a buffer to the worker in 384 KB pieces (512 KB of base64), which forwards
   // each one to the server as a file.chunk request.
-  async function streamOut(transfer, { buffer, name, mime }) {
+  async function streamOut(transfer, { buffer, name, mime, url }) {
     const bytes = new Uint8Array(buffer);
     const size = 384 * 1024;
     let seq = 0;
@@ -1028,7 +1028,7 @@
       seq++;
       if (last) break;
     }
-    return { name, mime, bytes: bytes.length };
+    return { name, mime, bytes: bytes.length, ...(url ? { url } : {}) };
   }
 
   // Every file the page saved during the action, each in its own transfer named c...,
