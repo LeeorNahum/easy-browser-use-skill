@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.9';
+const BUILD = '3.0.0-2026-12-15.10';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -241,17 +241,18 @@ const tabOps = {
     if (newWindow) {
       const w = await chrome.windows.create({ url: target, focused: !!active, type: 'normal' });
       tab = w.tabs[0];
-    } else if (windowId != null || where === 'user') {
-      // Into a window the call names, or the window he used last when it asks for that.
+    } else if (where === 'agents') {
+      // On request: one window kept for agents' tabs. Chrome starves pages in a window
+      // that is minimized or fully covered, so its pages answer slowly or not at all.
+      tab = await openInAgentWindow(target, !!active);
+    } else {
+      // By default a background tab in the window he used last, his own rule. The tab is
+      // added at the end of that window's tab bar and does not take focus.
       let win = windowId;
       if (win == null) win = (await lastUserWindow())?.id;
       tab = win == null
         ? (await chrome.windows.create({ url: target, focused: !!active, type: 'normal' })).tabs[0]
         : await chrome.tabs.create({ url: target, windowId: win, active: !!active });
-    } else {
-      // By default agents' tabs go into one window kept minimized for them, so they never
-      // crowd the tab bar he is working in.
-      tab = await openInAgentWindow(target, !!active);
     }
     // Return within 10 s so the caller owns the tab even when the page is slow.
     if (wait !== 'none' && url) tab = await waitForLoad(tab.id, 10000).catch(() => tab);
