@@ -50,7 +50,10 @@ function connect() {
     return;
   }
   port = p;
-  p.onMessage.addListener(onMessage);
+  p.onMessage.addListener(msg => {
+    backoff = 1000; // the host answered, so the connection works
+    onMessage(msg);
+  });
   p.onDisconnect.addListener(() => {
     const reason = chrome.runtime.lastError ? chrome.runtime.lastError.message : 'closed';
     if (port === p) port = null;
@@ -65,17 +68,29 @@ function connect() {
     browser: navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] || navigator.userAgent,
     id: chrome.runtime.id,
   }));
-  backoff = 1000;
 }
 
-// One id per run of Chrome: session storage survives worker restarts and clears when
-// Chrome closes, which is also when tab ids start over.
-async function browserSession() {
-  const got = await chrome.storage.session.get('browserSession').catch(() => ({}));
-  if (got.browserSession) return got.browserSession;
-  const id = `b${crypto.getRandomValues(new Uint32Array(2)).join('')}`;
-  await chrome.storage.session.set({ browserSession: id }).catch(() => {});
-  return id;
+// One id per run of Chrome, since tab and window ids start over when Chrome restarts.
+// Session storage keeps it while the worker sleeps and wakes. When session storage is
+// empty, either Chrome just started (a new id) or the extension was reloaded or updated
+// in a running Chrome (the same id, kept in local storage).
+let startupKind = null;
+let sessionPromise = null;
+function browserSession() {
+  if (sessionPromise) return sessionPromise;
+  sessionPromise = (async () => {
+    const cur = await chrome.storage.session.get('browserSession').catch(() => ({}));
+    if (cur.browserSession) return cur.browserSession;
+    // Let onStartup or onInstalled say why the worker started.
+    for (let i = 0; i < 10 && !startupKind; i++) await sleep(50);
+    let id = null;
+    if (startupKind === 'update') id = (await chrome.storage.local.get('browserSession').catch(() => ({}))).browserSession || null;
+    if (!id) id = `b${crypto.getRandomValues(new Uint32Array(2)).join('')}`;
+    await chrome.storage.session.set({ browserSession: id }).catch(() => {});
+    await chrome.storage.local.set({ browserSession: id }).catch(() => {});
+    return id;
+  })();
+  return sessionPromise;
 }
 
 function scheduleReconnect(reason) {
@@ -136,7 +151,10 @@ async function onMessage(msg) {
 }
 
 function errorOf(e) {
-  if (e instanceof Fail) return { code: e.code, message: e.message, ...(e.extra || {}) };
+  if (e instanceof Fail) {
+    const { code, message, ...rest } = e.extra || {};
+    return { code: e.code, message: e.message, ...(Object.keys(rest).length ? { data: rest } : {}) };
+  }
   return { code: 'INTERNAL', message: String(e && e.message || e) };
 }
 
@@ -220,7 +238,10 @@ const tabOps = {
       // crowd the tab bar he is working in.
       tab = await openInAgentWindow(target, !!active);
     }
-    if (wait !== 'none' && url) tab = await waitForLoad(tab.id, 30000);
+    // Return within 10 s so the caller owns the tab even when the page is slow.
+    if (wait !== 'none' && url) tab = await waitForLoad(tab.id, 10000).catch(() => tab);
+    // Put the content script in now, so the agent's first read does not wait for it.
+    if (tab.status === 'complete') ensureInjected(tab.id).catch(() => {});
     return { id: tab.id, windowId: tab.windowId, index: tab.index, url: tab.url || tab.pendingUrl || target, title: tab.title || '', status: tab.status, agentWindow: tab.windowId === agentWindowId };
   },
 
@@ -257,13 +278,27 @@ const tabOps = {
   },
 };
 
+// The agent window's id is kept with the browser session it belongs to, since window
+// ids start over when Chrome restarts and an old id could name one of his windows.
 let agentWindowId = null;
-chrome.storage.session.get('agentWindowId').then(v => { if (v.agentWindowId) agentWindowId = v.agentWindowId; }).catch(() => {});
-chrome.windows.onRemoved.addListener(id => {
-  if (id === agentWindowId) {
-    agentWindowId = null;
-    chrome.storage.session.remove('agentWindowId').catch(() => {});
+let agentWindowLoaded = null;
+function loadAgentWindow() {
+  if (!agentWindowLoaded) {
+    agentWindowLoaded = (async () => {
+      const [v, session] = await Promise.all([chrome.storage.local.get('agentWindow').catch(() => ({})), browserSession()]);
+      if (v.agentWindow && v.agentWindow.session === session) agentWindowId = v.agentWindow.id;
+    })();
   }
+  return agentWindowLoaded;
+}
+loadAgentWindow();
+async function rememberAgentWindow(id) {
+  agentWindowId = id;
+  if (id == null) await chrome.storage.local.remove('agentWindow').catch(() => {});
+  else await chrome.storage.local.set({ agentWindow: { id, session: await browserSession() } }).catch(() => {});
+}
+chrome.windows.onRemoved.addListener(id => {
+  if (id === agentWindowId) rememberAgentWindow(null);
 });
 
 async function lastUserWindow() {
@@ -272,21 +307,27 @@ async function lastUserWindow() {
   return normal.sort((a, b) => (b.focused - a.focused) || rank(a.id) - rank(b.id))[0] || null;
 }
 
-async function openInAgentWindow(url, active) {
-  if (agentWindowId != null) {
-    try {
-      await chrome.windows.get(agentWindowId);
-      const tab = await chrome.tabs.create({ url, windowId: agentWindowId, active: true });
-      if (active) await chrome.windows.update(agentWindowId, { state: 'normal', focused: true });
-      return tab;
-    } catch {
-      agentWindowId = null;
+// One agent window at a time, even when several agents open their first tab at once.
+let agentWindowQueue = Promise.resolve();
+function openInAgentWindow(url, active) {
+  const run = agentWindowQueue.then(async () => {
+    await loadAgentWindow();
+    if (agentWindowId != null) {
+      try {
+        await chrome.windows.get(agentWindowId);
+        const tab = await chrome.tabs.create({ url, windowId: agentWindowId, active: !!active });
+        if (active) await chrome.windows.update(agentWindowId, { state: 'normal', focused: true });
+        return tab;
+      } catch {
+        await rememberAgentWindow(null);
+      }
     }
-  }
-  const w = await chrome.windows.create({ url, type: 'normal', ...(active ? { focused: true } : { focused: false, state: 'minimized' }) });
-  agentWindowId = w.id;
-  chrome.storage.session.set({ agentWindowId }).catch(() => {});
-  return w.tabs[0];
+    const w = await chrome.windows.create({ url, type: 'normal', ...(active ? { focused: true } : { focused: false, state: 'minimized' }) });
+    await rememberAgentWindow(w.id);
+    return w.tabs[0];
+  });
+  agentWindowQueue = run.catch(() => {});
+  return run;
 }
 
 async function frameError(tabId) {
@@ -324,6 +365,9 @@ async function ensureInjected(tabId, frameIds = [0]) {
   }
   try {
     await withTimeout(chrome.scripting.executeScript({ target: { tabId, frameIds }, files: ['content.js'] }), PAGE_TIMEOUT_MS, 'Opening the page');
+    if (frameIds[0] !== 0) {
+      await chrome.scripting.executeScript({ target: { tabId, frameIds }, func: (p) => globalThis.__ebu.handle({ op: 'setFramePrefix', params: { prefix: p } }), args: [`f${frameIds[0]}`] });
+    }
   } catch (e) {
     throw e instanceof Fail ? e : scriptingError(e, tab);
   }
@@ -332,55 +376,105 @@ async function ensureInjected(tabId, frameIds = [0]) {
 
 async function injectHooks(tabId, frameId = 0) {
   try {
-    await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ['hooks.js'], world: 'MAIN', injectImmediately: true });
-  } catch {}
+    await withTimeout(chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ['hooks.js'], world: 'MAIN', injectImmediately: true }), 5000, 'Preparing the page');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
+// One script call per op: it runs the op when the content script is already in the
+// frame, and injects it first only when it is not.
 async function page(tabId, op, params = {}, frameId = 0, timeoutMs = PAGE_TIMEOUT_MS) {
-  const tab = await ensureInjected(tabId, [frameId]);
+  const run = () => chrome.scripting.executeScript({
+    target: { tabId, frameIds: [frameId] },
+    func: (m) => (globalThis.__ebu ? globalThis.__ebu.handle(m) : { missing: true }),
+    args: [{ op, params }],
+  });
+  const deadline = Date.now() + timeoutMs;
+  let tab = null;
   let results;
   try {
-    results = await withTimeout(chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
-      func: (m) => globalThis.__ebu.handle(m),
-      args: [{ op, params }],
-    }), timeoutMs, `The page's answer to ${op}`);
+    results = await withTimeout(run(), timeoutMs, `The page's answer to ${op}`);
+    if (results && results[0] && results[0].result && results[0].result.missing) {
+      tab = await ensureInjected(tabId, [frameId]);
+      results = await withTimeout(run(), Math.max(1000, deadline - Date.now()), `The page's answer to ${op}`);
+    }
   } catch (e) {
-    throw e instanceof Fail ? e : scriptingError(e, tab);
+    if (e instanceof Fail) throw e;
+    tab = tab || await chrome.tabs.get(tabId).catch(() => null);
+    if (tab && tab.discarded) {
+      await ensureInjected(tabId, [frameId]);
+      return page(tabId, op, params, frameId, Math.max(1000, deadline - Date.now()));
+    }
+    throw scriptingError(e, tab);
   }
   const r = results && results[0] && results[0].result;
-  if (!r) throw new Fail('ELEMENT_STALE', 'The page navigated while the extension worked on it. Read the page again.');
-  if (!r.ok) throw new Fail(r.error.code, r.error.message, r.error);
+  if (!r || r.missing) throw new Fail('ELEMENT_STALE', 'The page navigated while the extension worked on it. Read the page again.');
+  if (!r.ok) throw new Fail(r.error.code, r.error.message);
   return r.result;
 }
 
 // ---------- reading ----------
+
+// Every frame inside the page (same site or not) is read in its own document, after the
+// page, under its own heading. Refs in a frame start with f<frameId>. All frames share
+// one time budget, so one hung ad frame cannot stall the read.
+async function subFrames(tabId) {
+  let frames = [];
+  try { frames = await chrome.webNavigation.getAllFrames({ tabId }); } catch {}
+  // getAllFrames also lists frames of documents the tab is not showing (prerendered or
+  // kept in the back-forward cache), so keep only live frames under the page shown.
+  const live = (frames || []).filter(f => !f.documentLifecycle || f.documentLifecycle === 'active');
+  const shown = new Set([0]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const f of live) if (!shown.has(f.frameId) && shown.has(f.parentFrameId)) { shown.add(f.frameId); grew = true; }
+  }
+  return live.filter(f => f.frameId !== 0 && shown.has(f.frameId) && (!f.frameType || f.frameType === 'sub_frame') && !f.errorOccurred && /^(https?:|about:blank|about:srcdoc)/.test(f.url)).slice(0, 12);
+}
+
+async function inFrames(tabId, frames, budgetMs, fn) {
+  const end = Date.now() + budgetMs;
+  const out = [];
+  for (const f of frames) {
+    const remaining = end - Date.now();
+    if (remaining < 300) return { out, skipped: true };
+    try {
+      out.push({ frame: f, result: await withTimeout(fn(f, remaining), remaining, 'A frame') });
+    } catch {}
+  }
+  return { out, skipped: false };
+}
 
 async function readPage({ id, mode = 'snapshot', scope, maxChars = 20000 }) {
   const tabId = Number(id);
   const frameId = scope ? refFrame(scope) : 0;
   const main = await page(tabId, 'read', { mode, scope, maxChars }, frameId);
   if (scope) return main;
-  // Frames from another site are read in their own documents and added after the page.
-  let frames = [];
-  try { frames = await chrome.webNavigation.getAllFrames({ tabId }); } catch {}
-  const topOrigin = safeOrigin(main.url);
-  const extra = (frames || []).filter(f => f.frameId !== 0 && !f.errorOccurred && /^https?:/.test(f.url) && safeOrigin(f.url) !== topOrigin).slice(0, 8);
   let budget = maxChars - main.text.length;
-  for (const f of extra) {
+  const { out, skipped } = await inFrames(tabId, await subFrames(tabId), 5000, (f, ms) => page(tabId, 'read', { mode, maxChars: Math.max(200, budget) }, f.frameId, ms));
+  for (const { frame, result: sub } of out) {
+    if (!sub.text.trim()) continue;
     if (budget < 200) { main.truncated = true; break; }
-    try {
-      await ensureInjected(tabId, [f.frameId]);
-      await chrome.scripting.executeScript({ target: { tabId, frameIds: [f.frameId] }, func: (p) => globalThis.__ebu.handle({ op: 'setFramePrefix', params: { prefix: p } }), args: [`f${f.frameId}`] });
-      const sub = await page(tabId, 'read', { mode, maxChars: budget }, f.frameId, 8000);
-      if (!sub.text.trim()) continue;
-      const block = `\n--- frame from ${safeOrigin(f.url)} ---\n${sub.text}`;
-      main.text += block;
-      main.refs += sub.refs;
-      budget -= block.length;
-      if (sub.truncated) main.truncated = true;
-    } catch {}
+    const where = frame.url.startsWith('about:') ? 'this page' : safeOrigin(frame.url);
+    const block = `\n--- frame f${frame.frameId} from ${where} ---\n${sub.text}`;
+    main.text += block;
+    main.refs += sub.refs;
+    budget -= block.length;
+    if (sub.truncated) main.truncated = true;
   }
+  if (skipped) main.framesSkipped = true;
+  return main;
+}
+
+async function findInPage({ id, query }) {
+  const tabId = Number(id);
+  const main = await page(tabId, 'find', { query });
+  const { out } = await inFrames(tabId, await subFrames(tabId), 4000, (f, ms) => page(tabId, 'find', { query }, f.frameId, ms));
+  for (const { result } of out) main.matches.push(...result.matches);
+  main.matches = main.matches.slice(0, 30);
   return main;
 }
 
@@ -433,107 +527,126 @@ chrome.downloads.onChanged.addListener(delta => {
 function describeDownload(d) {
   return {
     downloadId: d.id, filename: d.filename || '', bytes: d.fileSize || d.bytesReceived || d.totalBytes || 0,
-    state: d.state, url: d.finalUrl || d.url, mime: d.mime, error: d.error || null,
+    state: d.state, url: d.finalUrl || d.url, mime: d.mime || null, error: d.error || null, referrer: d.referrer || null,
   };
 }
+
+// Chrome downloads that belong to this action: started after it began, from this tab's
+// page or the link it clicked. Another agent's download or his own does not match.
+function downloadsFor(t0, pageUrls, linkUrl) {
+  const pages = new Set(pageUrls.filter(Boolean));
+  return [...recentDownloads.values()].filter(d => {
+    if (d.createdAt < t0 - 50 || d.byExtensionId) return false;
+    if (linkUrl && (d.url === linkUrl || d.finalUrl === linkUrl)) return true;
+    return d.referrer && pages.has(d.referrer);
+  });
+}
+
+const ACT_BUDGET_MS = 24000; // the server allows page.act 30 s
 
 async function act(params) {
   const tabId = Number(params.id);
   const frameId = refFrame(params.ref);
-  const tm = [Date.now()];
-  const mark = () => tm.push(Date.now());
-  await ensureInjected(tabId, [frameId]);
-  mark();
-  await injectHooks(tabId, frameId);
-  mark();
-  const armMs = params.action === 'click' || params.action === 'press' ? 8000 : 3000;
-  const before = await page(tabId, 'prepare', { armMs }, frameId);
-  mark();
+  const deadline = Date.now() + (params.budgetMs || ACT_BUDGET_MS);
+  const left = () => Math.max(500, deadline - Date.now());
+  const isClick = params.action === 'click' || params.action === 'press';
+  const arm = { ms: isClick ? 8000 : 3000, dialogs: params.dialogs === 'accept' ? 'accept' : 'dismiss' };
   const tabBefore = await getTab(tabId);
   const t0 = Date.now();
-  const did = await page(tabId, 'act', params, frameId);
-  mark();
-
-  // Let the page answer: a navigation, a new tab, a download, a dialog or a change.
-  const isClick = params.action === 'click' || params.action === 'press';
-  await sleep(isClick ? 350 : 150);
-  let tabAfter = await getTab(tabId);
-  let navigated = false;
-  if (tabAfter.status === 'loading' || (tabAfter.url !== tabBefore.url)) {
-    navigated = true;
-    tabAfter = await waitForLoad(tabId, 15000);
+  let acted;
+  try {
+    acted = await page(tabId, 'act', { ...params, arm }, frameId, Math.min(PAGE_TIMEOUT_MS, left()));
+  } catch (e) {
+    if (e.code !== 'NEED_HOOKS') throw e;
+    // First action in this document: put the hooks in, then act.
+    await injectHooks(tabId, frameId);
+    acted = await page(tabId, 'act', { ...params, arm }, frameId, Math.min(PAGE_TIMEOUT_MS, left()));
   }
-  let pageInfo = null;
-  if (!navigated) {
-    try { pageInfo = await page(tabId, 'events', {}, frameId, 5000); } catch {}
-    // A file the page builds may take a moment, so wait longer only after a control
-    // that looks like it saves something.
-    const waitMore = isClick && did && did.mayDownload ? 3000 : 0;
+  const { did, before } = acted;
+
+  // From here the action has run. Whatever goes wrong next, the caller gets what is
+  // known, marked partial, so it never repeats an action that already happened.
+  const effect = { did, pageUrl: tabBefore.url };
+  try {
+    await sleep(isClick ? 350 : 150);
+    let tabAfter = await getTab(tabId);
+    if (tabAfter.status === 'loading' || tabAfter.url !== tabBefore.url) {
+      tabAfter = await waitForLoad(tabId, Math.min(10000, left() - 2000)).catch(() => tabAfter);
+      if (tabAfter.url !== tabBefore.url) effect.navigated = { url: tabAfter.url, title: tabAfter.title || '' };
+    }
+    // Ask the page what happened, even after a same-page route change. A page that
+    // really navigated has a new document, and the old one's events went with it.
+    let pageInfo = await page(tabId, 'events', {}, frameId, Math.min(6000, left())).catch(() => null);
+    const pageUrls = [tabBefore.url, tabAfter.url];
+    const link = did && (did.newTabLink || did.link) || null;
+    const waitMore = isClick && did && did.mayDownload ? Math.min(3000, left() - 3000) : 0;
     const until = Date.now() + waitMore;
-    while (pageInfo && pageInfo.downloads === 0 && !pageInfo.events.some(e => e.kind === 'download' || e.kind === 'download-error') && !hasNewDownload(t0) && Date.now() < until) {
+    const settled = () => pageInfo && (pageInfo.downloads > 0 || pageInfo.events.some(e => e.kind === 'download' || e.kind === 'download-error'));
+    while (pageInfo && !settled() && !downloadsFor(t0, pageUrls, link).length && Date.now() < until) {
       await sleep(300);
-      const more = await page(tabId, 'events', {}, frameId, 5000).catch(() => null);
+      const more = await page(tabId, 'events', {}, frameId, 3000).catch(() => null);
       if (!more) break;
       pageInfo.events.push(...more.events);
       pageInfo.downloads = more.downloads;
       pageInfo.state = more.state;
     }
-  }
-  // Links meant for a new tab, and popups Chrome blocked for lack of a user gesture,
-  // open as background tabs next to this one.
-  const extraTabs = [];
-  const wanted = [];
-  if (did && did.newTabLink) wanted.push({ url: did.newTabLink, why: 'link' });
-  for (const e of (pageInfo ? pageInfo.events : [])) if (e.kind === 'popup-blocked' && e.url) wanted.push({ url: e.url, why: 'popup' });
-  for (const w of wanted) {
-    if (recentTabs.some(r => r.at >= t0 - 50 && r.openerTabId === tabId)) break;
-    if (!/^https?:/i.test(w.url)) continue;
-    const t = await chrome.tabs.create({ url: w.url, active: false, windowId: tabAfter.windowId, index: tabAfter.index + 1, openerTabId: tabId });
-    extraTabs.push({ id: t.id, url: w.url, ...(w.why === 'popup' ? { fromPopup: true } : {}) });
-  }
-  mark();
-  const effect = { did };
-  if (globalThis.EBU_TIMING) effect.timing = tm.map((t, i) => (i ? t - tm[i - 1] : 0)).slice(1);
-  if (navigated || (pageInfo && pageInfo.state.url !== before.url)) {
-    effect.navigated = { url: tabAfter.url, title: tabAfter.title || '' };
-  }
-  const opened = recentTabs.filter(r => r.at >= t0 - 50 && r.openerTabId === tabId && !extraTabs.some(x => x.id === r.id));
-  const allOpened = [...opened.map(r => ({ id: r.id, url: r.url || '' })), ...extraTabs];
-  if (allOpened.length) effect.openedTabs = allOpened;
-  const chromeDownloads = [...recentDownloads.values()].filter(d => d.createdAt >= t0 - 50);
-  if (chromeDownloads.length) effect.chromeDownloads = chromeDownloads.map(describeDownload);
-  if (pageInfo) {
-    const ev = pageInfo.events;
-    const dialogs = ev.filter(e => e.kind === 'dialog');
-    if (dialogs.length) effect.dialogs = dialogs.map(d => ({ type: d.type, message: d.message, answer: d.answer }));
-    const pickers = ev.filter(e => e.kind === 'file-picker');
-    if (pickers.length) effect.filePicker = pickers[0];
-    const blocked = ev.filter(e => e.kind === 'popup-blocked' && !extraTabs.some(x => x.url === e.url));
-    if (blocked.length) effect.popupBlocked = blocked.map(b => b.url);
-    const dlErr = ev.filter(e => e.kind === 'download-error');
-    if (dlErr.length) effect.downloadError = dlErr[0].message;
-    if (pageInfo.downloads > 0) {
-      const transfer = params.transfer || `x${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-      try {
-        const got = await page(tabId, 'sendCaptured', { transfer }, frameId, 120000);
-        if (got) effect.download = { transfer, ...got };
-      } catch (e) {
-        effect.downloadError = e.message;
+    if (pageInfo && !effect.navigated && pageInfo.state.url !== before.url) effect.navigated = { url: pageInfo.state.url, title: pageInfo.state.title, samePage: true };
+
+    // Links meant for a new tab, and popups Chrome blocked for lack of a user gesture,
+    // open as background tabs next to this one.
+    const extraTabs = [];
+    const wanted = [];
+    if (did && did.newTabLink) wanted.push({ url: did.newTabLink, why: 'link' });
+    for (const e of (pageInfo ? pageInfo.events : [])) if (e.kind === 'popup-blocked' && e.url) wanted.push({ url: e.url, why: 'popup' });
+    for (const w of wanted) {
+      if (recentTabs.some(r => r.at >= t0 - 50 && r.openerTabId === tabId)) break;
+      if (!/^https?:/i.test(w.url)) continue;
+      const t = await chrome.tabs.create({ url: w.url, active: false, windowId: tabAfter.windowId, index: tabAfter.index + 1, openerTabId: tabId });
+      extraTabs.push({ id: t.id, url: w.url, ...(w.why === 'popup' ? { fromPopup: true, note: 'opened as a tab, so the page that asked for it cannot talk to it' } : {}) });
+    }
+    const opened = recentTabs.filter(r => r.at >= t0 - 50 && r.openerTabId === tabId && !extraTabs.some(x => x.id === r.id));
+    const allOpened = [...opened.map(r => ({ id: r.id, url: r.url || '' })), ...extraTabs];
+    if (allOpened.length) effect.openedTabs = allOpened;
+
+    const mine = downloadsFor(t0, pageUrls, link);
+    if (mine.length) effect.chromeDownloads = mine.map(describeDownload);
+
+    if (pageInfo) {
+      const ev = pageInfo.events;
+      const dialogs = ev.filter(e => e.kind === 'dialog');
+      if (dialogs.length) effect.dialogs = dialogs.map(d => ({ type: d.type, message: d.message, answer: d.answer }));
+      const pickers = ev.filter(e => e.kind === 'file-picker');
+      if (pickers.length) effect.filePicker = pickers[0];
+      const blocked = ev.filter(e => e.kind === 'popup-blocked' && !extraTabs.some(x => x.url === e.url));
+      if (blocked.length) effect.popupBlocked = blocked.map(b => b.url);
+      const dlErr = ev.filter(e => e.kind === 'download-error');
+      if (dlErr.length) effect.downloadError = dlErr[0].message;
+      if (pageInfo.downloads > 0) {
+        const got = await page(tabId, 'sendCaptured', {}, frameId, Math.max(1000, left())).catch(e => [{ error: e.message }]);
+        const ok = got.filter(g => g.transfer);
+        if (ok.length) {
+          effect.download = ok[0];
+          if (ok.length > 1) effect.downloads = ok;
+        }
+        const bad = got.find(g => g.error);
+        if (bad) effect.downloadError = bad.error;
+      }
+      if (!effect.navigated) {
+        const st = pageInfo.state;
+        effect.changed = st.mutations !== before.mutations || st.textLength !== before.textLength || st.title !== before.title;
+        if (st.title !== before.title) effect.title = st.title;
+        if (st.active !== before.active && st.active) effect.focus = st.active;
       }
     }
-    if (!effect.navigated) {
-      const s = pageInfo.state;
-      effect.changed = s.mutations !== before.mutations || s.textLength !== before.textLength || s.title !== before.title;
-      if (s.title !== before.title) effect.title = s.title;
-      if (s.active !== before.active && s.active) effect.focus = s.active;
-    }
+    if (did && did.needsTrustedInput) effect.needsTrustedInput = did.needsTrustedInput;
+  } catch (e) {
+    effect.partial = true;
+    effect.note = `The action ran, but reading what followed failed: ${e.message}`;
+  } finally {
+    page(tabId, 'events', { disarm: true }, frameId, 3000).catch(() => {});
   }
+  if (Date.now() > deadline) effect.partial = true;
   return { effect };
-}
-
-function hasNewDownload(t0) {
-  for (const d of recentDownloads.values()) if (d.createdAt >= t0 - 50) return true;
-  return false;
 }
 
 // ---------- downloads ----------
@@ -543,8 +656,18 @@ function nameFromUrl(u) {
 }
 
 async function streamFromWorker(transfer, url, filename) {
-  const res = await fetch(url, { credentials: 'include' });
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
+  const res = await fetch(url, { credentials: 'include', signal: ctl.signal }).finally(() => clearTimeout(timer));
   if (!res.ok) throw new Fail('FETCH_FAILED', `The request for the file failed: HTTP ${res.status}.`);
+  {
+    const type = (res.headers.get('content-type') || '').toLowerCase();
+    let path = '';
+    try { path = new URL(url).pathname.toLowerCase(); } catch {}
+    if (type.startsWith('text/html') && !/attachment/i.test(res.headers.get('content-disposition') || '') && !/\.(html?|xhtml|php|aspx?|jsp)$/.test(path)) {
+      throw new Fail('FETCH_FAILED', `The site answered with a web page instead of the file${res.redirected ? ` after a redirect to ${res.url}` : ''}, which usually means its sign-in expired.`);
+    }
+  }
   const buf = new Uint8Array(await res.arrayBuffer());
   const cd = res.headers.get('content-disposition') || '';
   const m = cd.match(/filename\*\s*=\s*[^']*'[^']*'([^;]+)/i) || cd.match(/filename\s*=\s*"?([^";]+)"?/i);
@@ -558,7 +681,7 @@ async function streamFromWorker(transfer, url, filename) {
     seq++;
     if (last) break;
   }
-  return { name, mime, bytes: buf.length, how: 'extension' };
+  return { name, mime, bytes: buf.length, url: res.url || url, how: 'extension' };
 }
 
 function b64(bytes) {
@@ -582,8 +705,8 @@ async function downloadFetch({ id, ref, url, transfer, filename }) {
   // In the page first, so the request carries the page's own sign-in and origin.
   let pageError;
   try {
-    const got = await page(tabId, 'fetchUrl', { url: target, transfer, filename }, frameId, 120000);
-    return { ...got, how: 'page' };
+    const got = await page(tabId, 'fetchUrl', { url: target, transfer, filename }, frameId, 40000);
+    return { ...got, how: 'page', pageUrl: (await getTab(tabId)).url };
   } catch (e) {
     pageError = e;
   }
@@ -591,43 +714,42 @@ async function downloadFetch({ id, ref, url, transfer, filename }) {
   // browser's own cookies. A file another route already began sending cannot restart.
   if (pageError.code === 'TRANSFER_STARTED') throw new Fail('FETCH_FAILED', pageError.message);
   try {
-    return await streamFromWorker(transfer, target, filename);
+    return { ...(await streamFromWorker(transfer, target, filename)), pageUrl: (await getTab(tabId)).url };
   } catch (e) {
     throw new Fail('FETCH_FAILED', `The page could not fetch the file (${pageError.message}) and neither could the extension (${e.message}).`);
   }
 }
 
-async function downloadClick({ id, ref, transfer }) {
-  const t0 = Date.now();
-  const { effect } = await act({ id, ref, action: 'click', transfer });
-  if (effect.download) return { ...effect.download, how: 'page' };
-  // A download Chrome itself started: follow it to the end.
-  let item = null;
-  const deadline = t0 + 8000;
-  while (!item && Date.now() < deadline) {
-    item = [...recentDownloads.values()].find(d => d.createdAt >= t0 - 50);
-    if (!item) await sleep(250);
+async function downloadClick({ id, ref, dialogs }) {
+  const { effect } = await act({ id, ref, action: 'click', dialogs, budgetMs: 15000 });
+  if (effect.download) return { ...effect.download, how: 'page', pageUrl: effect.pageUrl };
+  const mine = effect.chromeDownloads || [];
+  if (mine.length > 1) {
+    throw new Fail('DOWNLOAD_AMBIGUOUS', `The click matched ${mine.length} downloads from this page, so the extension cannot tell which one is this agent's. Nothing was moved.`, { effect });
   }
-  if (!item) {
-    const why = effect.downloadError ? ` The page's own save failed: ${effect.downloadError}.` : effect.navigated ? ` The page navigated to ${effect.navigated.url} instead.` : '';
+  if (!mine.length) {
+    const why = effect.downloadError ? ` The page's own save failed: ${effect.downloadError}.` : effect.navigated ? ` The page went to ${effect.navigated.url} instead.` : '';
     throw new Fail('DOWNLOAD_FAILED', `Clicking did not start a download.${why}`, { effect });
   }
+  // A download Chrome itself started: follow it to the end.
+  const item = mine[0];
   const end = Date.now() + 25000;
-  let sawPrompt = false;
   while (Date.now() < end) {
-    const [cur] = await chrome.downloads.search({ id: item.id });
+    const [cur] = await chrome.downloads.search({ id: item.downloadId });
     if (!cur) break;
-    if (cur.state === 'complete') return { ...describeDownload(cur), how: 'chrome' };
-    if (cur.state === 'interrupted') throw new Fail('DOWNLOAD_FAILED', `Chrome stopped the download: ${cur.error}.`);
-    // While Chrome asks where to save, the download has no file name yet.
-    if (!cur.filename && Date.now() - t0 > 2500) {
-      sawPrompt = true;
-      return { downloadId: cur.id, saveAsShown: true, url: cur.finalUrl || cur.url, state: cur.state };
+    if (cur.state === 'complete') return { ...describeDownload(cur), how: 'chrome', pageUrl: effect.pageUrl };
+    if (cur.state === 'interrupted') throw new Fail('DOWNLOAD_FAILED', `Chrome stopped the download: ${cur.error}.`, { downloadId: cur.id });
+    // While Chrome asks where to save, the download has no file name yet. Chrome names a
+    // download as soon as the server answers, so a name still missing 2.5 s after the
+    // download began means the Save As dialog is up.
+    const created = recentDownloads.get(cur.id)?.createdAt || Date.now();
+    if (!cur.filename && Date.now() - created > 2500) {
+      return { ...describeDownload(cur), how: 'chrome', saveAsShown: true, pageUrl: effect.pageUrl };
     }
     await sleep(300);
   }
-  const [cur] = await chrome.downloads.search({ id: item.id });
-  return { ...describeDownload(cur || item), saveAsShown: sawPrompt, note: 'Still downloading after 25 s.' };
+  const [cur] = await chrome.downloads.search({ id: item.downloadId });
+  return { ...describeDownload(cur || { id: item.downloadId, state: 'in_progress' }), how: 'chrome', pageUrl: effect.pageUrl, note: 'Still downloading after 25 s.' };
 }
 
 // ---------- uploads ----------
@@ -642,25 +764,32 @@ function takeChunk({ transfer, seq, data, last }) {
   return { ok: true };
 }
 
-async function uploadSet({ id, ref, files }) {
+async function uploadSet({ id, ref, files, drop }) {
   const tabId = Number(id);
   const frameId = refFrame(ref);
   if (!Array.isArray(files) || !files.length) throw new Fail('INVALID_ARGUMENT', 'upload.set needs files.');
   const list = [];
   for (const f of files) {
     const entry = incoming.get(f.transfer);
-    if (!entry || !entry.done || entry.parts.some(p => p == null)) throw new Fail('UPLOAD_FAILED', `The bytes of ${f.name} did not all arrive.`);
+    const total = entry ? entry.parts.length : 0;
+    let complete = !!entry && entry.done && total > 0;
+    for (let i = 0; complete && i < total; i++) if (typeof entry.parts[i] !== 'string') complete = false;
+    if (!complete) throw new Fail('UPLOAD_FAILED', `The bytes of ${f.name} did not all arrive.`);
     const key = `${f.transfer}`;
-    for (let i = 0; i < entry.parts.length; i++) {
-      await page(tabId, 'uploadPart', { key, part: entry.parts[i], index: i, total: entry.parts.length }, frameId);
+    for (let i = 0; i < total; i++) {
+      await page(tabId, 'uploadPart', { key, part: entry.parts[i], index: i, total, bytes: f.bytes }, frameId);
     }
     incoming.delete(f.transfer);
     list.push({ key, name: f.name, mime: f.mime });
   }
-  await injectHooks(tabId, frameId);
+  const armed = await injectHooks(tabId, frameId);
   // Armed in its own call, so the page has taken the message before setFiles clicks.
-  await page(tabId, 'prepare', { armMs: 3000 }, frameId);
-  return page(tabId, 'setFiles', { ref, files: list }, frameId);
+  if (armed) await page(tabId, 'prepare', { armMs: 3000 }, frameId);
+  try {
+    return await page(tabId, 'setFiles', { ref, files: list, drop: !!drop, armed }, frameId);
+  } finally {
+    page(tabId, 'disarm', {}, frameId, 2000).catch(() => {});
+  }
 }
 
 // ---------- screenshots ----------
@@ -814,7 +943,9 @@ async function watchStart({ id, until }) {
   const w = { id: `watch-${nextWatch++}`, tabId: t.id, until, startUrl: t.url, startTitle: t.title, fired: null, waiters: [], startedAt: Date.now() };
   watches.set(w.id, w);
   if (until.urlMatches && urlMatches(until.urlMatches, t.url)) fire(w, `the address already matches ${until.urlMatches}`, { url: t.url, title: t.title });
-  if (!w.fired && needsPage(until)) await armPageWatch(w);
+  // Under load the page may be slow to take the watcher. The wait arms it again, so the
+  // caller gets its watch id either way.
+  if (!w.fired && needsPage(until)) await withTimeout(armPageWatch(w), 4000, 'Arming the watcher').catch(() => {});
   persistWatches();
   return { watch: w.id, fired: !!w.fired, ...(w.fired ? { what: w.fired.what } : {}) };
 }
@@ -826,8 +957,13 @@ async function watchWait({ watch, timeoutMs = 40000 }) {
   const end = Date.now() + limit;
   while (!w.fired && Date.now() < end) {
     await new Promise(resolve => {
-      w.waiters.push(resolve);
-      setTimeout(resolve, Math.min(1000, Math.max(0, end - Date.now())));
+      const done = () => {
+        const i = w.waiters.indexOf(done);
+        if (i >= 0) w.waiters.splice(i, 1);
+        resolve();
+      };
+      w.waiters.push(done);
+      setTimeout(done, Math.min(1000, Math.max(0, end - Date.now())));
     });
     // Background tabs batch their page work, so check the page directly as well.
     if (!w.fired && needsPage(w.until)) {
@@ -849,7 +985,7 @@ async function watchStop({ watch }) {
   const w = watches.get(watch);
   watches.delete(watch);
   persistWatches();
-  if (w && !w.fired) page(w.tabId, 'watchStop', { watch }, refFrame(w.until.ref || w.until.refGone), 4000).catch(() => {});
+  if (w && needsPage(w.until)) page(w.tabId, 'watchStop', { watch }, refFrame(w.until.ref || w.until.refGone), 4000).catch(() => {});
   return {};
 }
 
@@ -864,11 +1000,10 @@ async function windowOf(tabId) {
 const OPS = {
   ...tabOps,
   'page.read': readPage,
-  async 'page.find'({ id, query }) {
-    return page(Number(id), 'find', { query });
-  },
+  'page.find': findInPage,
   'page.act': act,
   async 'page.rect'({ id, ref }) {
+    if (refFrame(ref)) throw new Fail('UNSUPPORTED', `${ref} is inside a frame, and its position on screen cannot be given yet.`);
     const r = await page(Number(id), 'rect', { ref }, refFrame(ref));
     const { tab, window } = await windowOf(id);
     return { ...r, window, title: tab.title, tabActive: tab.active };
@@ -883,6 +1018,7 @@ const OPS = {
   'upload.set': uploadSet,
   'file.chunk': async p => takeChunk(p),
   async 'login.prepare'({ id, ref }) {
+    if (refFrame(ref)) throw new Fail('UNSUPPORTED', `${ref} is inside a frame, so the saved-login list cannot be opened from here yet. Open the frame's page in its own tab.`);
     const r = await page(Number(id), 'focusField', { ref }, refFrame(ref));
     const { tab, window } = await windowOf(id);
     return { ...r, window, title: tab.title, tabActive: tab.active };
@@ -903,8 +1039,14 @@ const OPS = {
 
 // ---------- start ----------
 
-chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
+chrome.runtime.onStartup.addListener(() => {
+  startupKind = 'startup';
+  connect();
+});
+chrome.runtime.onInstalled.addListener(details => {
+  startupKind = details.reason === 'update' || details.reason === 'chrome_update' ? 'update' : 'install';
+  connect();
+});
 chrome.alarms.create('ebu-keep-connected', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(a => {
   if (a.name === 'ebu-keep-connected' && !port) connect();

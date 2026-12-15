@@ -8,7 +8,9 @@
   const E = (globalThis.__ebu = {});
   const refs = new Map(); // ref -> { el: WeakRef, fp }
   const refOf = new WeakMap(); // element -> ref
-  let nextRef = 1;
+  // Each document numbers its refs from its own random base, so a ref read on an earlier
+  // page is unknown here instead of naming whatever element got the same number.
+  let nextRef = (100 + Math.floor(Math.random() * 900)) * 1000 + 1;
   let framePrefix = '';
   const watchers = new Map();
   const pendingDownloads = [];
@@ -112,22 +114,49 @@
 
   // A field that holds or once held a password. Its value never leaves the page, even
   // after a show-password toggle turns it into a text field.
-  const SECRET_AUTOCOMPLETE = /(^|\s)(current-password|new-password|one-time-code)(\s|$)/i;
+  const PASSWORD_AUTOCOMPLETE = /(^|\s)(current-password|new-password)(\s|$)/i;
+  const SECRET_AUTOCOMPLETE = /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\s|$)/i;
+  const SECRET_NAME = /pass(word|wd|code)?|pwd|\bpin\b|otp|cvc|csc|cvv|security.?code/i;
   const secretFields = new WeakSet();
-  function isSecret(el) {
+  const passwordFields = new WeakSet();
+  const textSecurity = el => {
+    try { const v = getComputedStyle(el).webkitTextSecurity; return !!v && v !== 'none'; } catch { return false; }
+  };
+  // A field whose value is a password, or was one before a show-password toggle.
+  function isPassword(el) {
     if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
-    if (secretFields.has(el)) return true;
+    if (passwordFields.has(el)) return true;
     const t = (el.getAttribute('type') || '').toLowerCase();
-    if (t === 'password' || SECRET_AUTOCOMPLETE.test(el.getAttribute('autocomplete') || '')) {
+    if (t === 'password' || PASSWORD_AUTOCOMPLETE.test(el.getAttribute('autocomplete') || '') || textSecurity(el)
+      || (t !== 'email' && t !== 'search' && /pass(word|wd)?\b|pwd/i.test(`${el.name || ''} ${el.id || ''}`))) {
+      passwordFields.add(el);
       secretFields.add(el);
       return true;
     }
     return false;
   }
-  // Watch for a password field whose type a page flips to text.
-  new MutationObserver(list => {
-    for (const m of list) if (m.attributeName === 'type' && m.oldValue === 'password') secretFields.add(m.target);
-  }).observe(document, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
+  // Any field whose value stays in the page: passwords, one-time codes, card numbers.
+  function isSecret(el) {
+    if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
+    if (secretFields.has(el) || isPassword(el)) return true;
+    if (SECRET_AUTOCOMPLETE.test(el.getAttribute('autocomplete') || '') || SECRET_NAME.test(`${el.name || ''} ${el.id || ''}`)) {
+      secretFields.add(el);
+      return true;
+    }
+    return false;
+  }
+  // Watch for a password field whose type a page flips to text, in the document and in
+  // every open shadow root the extension reads.
+  const flipWatch = new MutationObserver(list => {
+    for (const m of list) if (m.attributeName === 'type' && m.oldValue === 'password') { secretFields.add(m.target); passwordFields.add(m.target); }
+  });
+  const watchedRoots = new WeakSet();
+  const watchFlips = root => {
+    if (watchedRoots.has(root)) return;
+    watchedRoots.add(root);
+    flipWatch.observe(root, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
+  };
+  watchFlips(document);
 
   function stateOf(el, role) {
     const parts = [];
@@ -163,22 +192,40 @@
 
   // ---------- refs ----------
 
+  // The words around an element (its row, list item, card or nearest heading), so a
+  // re-rendered "Delete" is matched to the same row and not to another row's button.
+  function contextOf(el) {
+    const box = el.closest('tr,li,article,[role=row],[role=listitem],[role=article],section,form,fieldset,dialog,[role=dialog]');
+    if (box && box !== el) return clean(box.innerText, 80);
+    return '';
+  }
+
   function fingerprint(el, role, name) {
     return {
       tag: el.tagName,
       role,
       name,
+      ctx: contextOf(el),
       id: el.id || null,
       testid: el.getAttribute('data-testid') || el.getAttribute('data-test-id') || null,
       nameAttr: el.getAttribute('name') || null,
     };
   }
 
+  const sameThing = (a, b) => a.tag === b.tag && a.role === b.role && a.name === b.name;
+
   function refFor(el, role, name) {
     let ref = refOf.get(el);
     if (ref && refs.has(ref)) {
-      refs.get(ref).fp = fingerprint(el, role, name);
-      return ref;
+      const entry = refs.get(ref);
+      const fp = fingerprint(el, role, name);
+      // A framework that reuses a node for a different control gets a new ref, and the
+      // old one stops working rather than pointing at the new control.
+      if (sameThing(entry.fp, fp)) {
+        entry.fp = fp;
+        return ref;
+      }
+      entry.retired = true;
     }
     ref = `${framePrefix}e${nextRef++}`;
     refOf.set(el, ref);
@@ -203,7 +250,7 @@
   function reresolve(fp) {
     if (fp.id) {
       const byId = document.getElementById(fp.id);
-      if (byId && byId.tagName === fp.tag) return byId;
+      if (byId && byId.tagName === fp.tag && roleOf(byId) === fp.role && nameOf(byId) === fp.name) return byId;
     }
     const matches = [];
     for (const el of allElements(document.documentElement)) {
@@ -213,6 +260,7 @@
       const role = roleOf(el);
       if (role !== fp.role) continue;
       if (nameOf(el) !== fp.name) continue;
+      if (fp.ctx && contextOf(el) !== fp.ctx) continue;
       if (!visible(el)) continue;
       matches.push(el);
       if (matches.length > 1) break;
@@ -223,8 +271,14 @@
   function resolve(ref) {
     const entry = refs.get(ref);
     if (!entry) throw new Fail('ELEMENT_NOT_FOUND', `No element ${ref} on this page. Read the page again for current refs.`);
+    const stale = () => new Fail('ELEMENT_STALE', `Element ${ref} (${entry.fp.role || entry.fp.tag.toLowerCase()} "${entry.fp.name}") is no longer on the page. Read the page again for current refs.`);
+    if (entry.retired) throw stale();
     let el = entry.el.deref();
-    if (el && el.isConnected) return el;
+    if (el && el.isConnected) {
+      if (sameThing(entry.fp, fingerprint(el, roleOf(el), nameOf(el)))) return el;
+      entry.retired = true;
+      throw stale();
+    }
     el = reresolve(entry.fp);
     if (el) {
       entry.el = new WeakRef(el);
@@ -250,6 +304,11 @@
   // ---------- reading ----------
 
   function snapshot({ mode = 'snapshot', scope, maxChars = 20000 } = {}) {
+    // A frame too small to show anything (sign-in helpers, trackers, ads that never
+    // rendered) adds only noise.
+    if (window !== window.top && !scope && (innerWidth < 60 || innerHeight < 30)) {
+      return { url: location.href, title: document.title, text: '', refs: 0, truncated: false, hidden: true };
+    }
     const root = scope ? resolve(scope) : document.body || document.documentElement;
     const lines = [];
     let chars = 0;
@@ -317,7 +376,7 @@
           return;
         }
         if (role === 'iframe') {
-          emit(`[frame "${name}"] (read inside it with its own snapshot below, when reachable)`);
+          emit(`[frame${name ? ` "${name}"` : ''}] (its contents follow the page, under its own heading)`);
           return;
         }
         const ref = refFor(el, role, name);
@@ -332,14 +391,11 @@
         if (el.tagName === 'SELECT' || el.isContentEditable) return;
         if (!['listbox', 'combobox', 'tablist', 'menu', 'tree', 'grid'].includes(role)) return;
       }
-      if (el.shadowRoot) for (const child of el.shadowRoot.childNodes) walk(child);
-      for (const child of el.childNodes) walk(child);
-      if (el.tagName === 'IFRAME') {
-        try {
-          const doc = el.contentDocument;
-          if (doc && doc.body) walk(doc.body);
-        } catch {}
+      if (el.shadowRoot) {
+        watchFlips(el.shadowRoot);
+        for (const child of el.shadowRoot.childNodes) walk(child);
       }
+      for (const child of el.childNodes) walk(child);
       if (block) flush();
     };
     walk(root);
@@ -406,21 +462,55 @@
   // catches downloads the page makes itself (blob and data links, showSaveFilePicker),
   // file pickers, and alert, confirm and prompt, and posts them here.
 
+  // The page can post these messages itself, so only well-formed ones that arrive while
+  // this content script has an action armed count, and only a few of each.
+  let armNonce = null;
+  let armUntil = 0;
+  const MAX_CAPTURE_BYTES = 512 * 1024 * 1024;
+  const KINDS = new Set(['download', 'download-error', 'file-picker', 'popup-blocked', 'popup-opened', 'dialog']);
+  const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : null);
+
   window.addEventListener('message', ev => {
     if (ev.source !== window || !ev.data || ev.data.__ebuHook !== true) return;
     const d = ev.data;
+    if (!armNonce || d.nonce !== armNonce || Date.now() > armUntil || !KINDS.has(d.kind)) return;
+    if (pageEvents.length >= 20) return;
     if (d.kind === 'download') {
-      pendingDownloads.push({ name: d.name, mime: d.mime, buffer: d.buffer, source: d.source });
-      pageEvents.push({ kind: 'download', name: d.name, bytes: d.buffer.byteLength, source: d.source });
+      if (!(d.buffer instanceof ArrayBuffer) || d.buffer.byteLength > MAX_CAPTURE_BYTES || pendingDownloads.length >= 5) return;
+      const name = (str(d.name, 200) || 'download').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+      const source = d.source === 'save picker' ? 'save picker' : 'link';
+      pendingDownloads.push({ name, mime: str(d.mime, 100) || 'application/octet-stream', buffer: d.buffer, source });
+      pageEvents.push({ kind: 'download', name, bytes: d.buffer.byteLength, source });
     } else if (d.kind === 'download-error') {
-      pageEvents.push({ kind: 'download-error', message: d.message, source: d.source });
+      pageEvents.push({ kind: 'download-error', message: str(d.message, 200) || 'failed' });
+    } else if (d.kind === 'dialog') {
+      pageEvents.push({ kind: 'dialog', type: str(d.type, 10), message: str(d.message, 500) || '', answer: str(d.answer, 200) });
+    } else if (d.kind === 'file-picker') {
+      pageEvents.push({ kind: 'file-picker', api: str(d.api, 30), multiple: !!d.multiple, accept: str(d.accept, 200) });
     } else {
-      pageEvents.push(d);
+      pageEvents.push({ kind: d.kind, url: str(d.url, 2000) });
     }
   });
 
-  function arm(ms) {
-    window.postMessage({ __ebuArm: true, ms }, '*');
+  function arm(ms, dialogs) {
+    armNonce = Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join('');
+    armUntil = Date.now() + ms;
+    pageEvents.length = 0;
+    pendingDownloads.length = 0;
+    document.dispatchEvent(new CustomEvent('__ebu-arm', { detail: JSON.stringify({ arm: true, ms, nonce: armNonce, dialogs }) }));
+  }
+
+  let hooksHere = false;
+  document.addEventListener('__ebu-hooks-here', () => { hooksHere = true; });
+  function hooksPresent() {
+    hooksHere = false;
+    document.dispatchEvent(new CustomEvent('__ebu-arm', { detail: JSON.stringify({ ping: true }) }));
+    return hooksHere;
+  }
+
+  function disarm() {
+    if (armNonce) document.dispatchEvent(new CustomEvent('__ebu-arm', { detail: JSON.stringify({ arm: false, nonce: armNonce }) }));
+    armUntil = 0;
   }
 
   // ---------- actions ----------
@@ -490,6 +580,7 @@
     const out = { clicked: describe(el) };
     // Chrome blocks a new-tab link without a user gesture, so the worker opens it.
     const a = target.closest && target.closest('a[href]');
+    if (a && /^https?:/i.test(a.href)) out.link = a.href;
     if (notPrevented && a && (el === a || el.contains(a) || a.contains(el))) {
       const t = (a.getAttribute('target') || '').toLowerCase();
       if (t && !['_self', '_parent', '_top'].includes(t) && /^https?:/i.test(a.href)) out.newTabLink = a.href;
@@ -541,6 +632,9 @@
       const inner = el.querySelector('input:not([type=hidden]),textarea,[contenteditable=""],[contenteditable="true"]');
       if (!inner) throw new Fail('NOT_INTERACTABLE', `${describe(el)} is not a text field, list or checkbox, so it cannot be filled. Click it instead.`);
       editable = inner;
+    }
+    if (isPassword(editable)) {
+      throw new Fail('PASSWORD_FIELD', `${describe(editable)} is a password field. Agents never type passwords: use sign_in_with_saved_login on it so Chrome fills the saved one.`);
     }
     try { editable.focus({ preventScroll: true }); } catch {}
     let how = 'typed';
@@ -642,6 +736,10 @@
     if (el) {
       try { el.focus({ preventScroll: true }); } catch {}
       target = document.activeElement && el.contains(document.activeElement) ? document.activeElement : el;
+    }
+    const printableKey = key.length === 1 && !mods.ctrlKey && !mods.metaKey && !mods.altKey;
+    if ((printableKey || ((mods.ctrlKey || mods.metaKey) && key.toLowerCase() === 'v')) && isPassword(target)) {
+      throw new Fail('PASSWORD_FIELD', `${describe(target)} is a password field. Agents never type passwords: use sign_in_with_saved_login on it so Chrome fills the saved one.`);
     }
     const init = { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true, composed: true, view: window, ...mods };
     const notPrevented = target.dispatchEvent(new KeyboardEvent('keydown', init));
@@ -800,11 +898,13 @@
 
   const uploads = new Map();
 
-  function uploadPart({ key, part, index, total }) {
-    let list = uploads.get(key);
-    if (!list) uploads.set(key, (list = []));
-    list[index] = part;
-    return { have: list.filter(Boolean).length, total };
+  function uploadPart({ key, part, index, total, bytes }) {
+    let entry = uploads.get(key);
+    if (!entry) uploads.set(key, (entry = { parts: new Array(total), total, bytes }));
+    entry.parts[index] = part;
+    let have = 0;
+    for (let i = 0; i < entry.total; i++) if (typeof entry.parts[i] === 'string') have++;
+    return { have, total: entry.total };
   }
 
   function b64ToBytes(b64) {
@@ -814,38 +914,65 @@
     return out;
   }
 
-  function setFiles(el, files) {
+  function fileFieldFor(el) {
+    if (el.tagName === 'INPUT' && el.type === 'file') return el;
+    if (el.tagName === 'LABEL' && el.control && el.control.type === 'file') return el.control;
+    return el.querySelector('input[type=file]');
+  }
+
+  function setFiles(el, files, opts = {}) {
     const dt = new DataTransfer();
+    const expected = [];
     for (const f of files) {
-      const parts = uploads.get(f.key) || [];
-      const bytes = parts.map(b64ToBytes);
-      dt.items.add(new File(bytes, f.name, { type: f.mime || 'application/octet-stream', lastModified: Date.now() }));
+      const entry = uploads.get(f.key);
+      if (!entry) throw new Fail('UPLOAD_FAILED', `The bytes of ${f.name} are not in this page any more. The page may have reloaded. Try again.`);
+      const chunks = [];
+      for (let i = 0; i < entry.total; i++) {
+        if (typeof entry.parts[i] !== 'string') throw new Fail('UPLOAD_FAILED', `Part ${i + 1} of ${entry.total} of ${f.name} did not arrive.`);
+        chunks.push(b64ToBytes(entry.parts[i]));
+      }
+      const file = new File(chunks, f.name, { type: f.mime || 'application/octet-stream', lastModified: Date.now() });
+      if (entry.bytes != null && file.size !== entry.bytes) throw new Fail('UPLOAD_FAILED', `${f.name} arrived as ${file.size} bytes, not ${entry.bytes}.`);
+      dt.items.add(file);
+      expected.push({ name: file.name, size: file.size });
       uploads.delete(f.key);
     }
-    let input = el.tagName === 'INPUT' && el.type === 'file' ? el : el.querySelector('input[type=file]');
-    if (!input && el.tagName === 'LABEL' && el.control && el.control.type === 'file') input = el.control;
-    if (!input) {
+    let input = fileFieldFor(el);
+    let how = 'file field';
+    // Click only a control that says it picks files, never some other button the agent
+    // pointed at by mistake.
+    const label = `${el.innerText || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''} ${el.className && typeof el.className === 'string' ? el.className : ''} ${el.id || ''}`;
+    const looksLikeUpload = /upload|attach|choose|browse|select (a )?file|add (a )?(file|photo|image|picture|video|document)|import|drop (files|here)|\bfiles?\b/i.test(label);
+    if (!input && opts.armed && looksLikeUpload) {
       // A custom button that opens a hidden file field: click it (with no user gesture
       // Chrome opens no picker) and use the field the page tried to open.
-      for (const old of document.querySelectorAll('[data-ebu-picked]')) old.removeAttribute('data-ebu-picked');
       try { click(el, { force: true }); } catch {}
       input = document.querySelector('input[type=file][data-ebu-picked]');
-      if (input) input.removeAttribute('data-ebu-picked');
+      for (const old of document.querySelectorAll('[data-ebu-picked]')) old.removeAttribute('data-ebu-picked');
+      if (input) how = 'field the button opens';
     }
     if (input) {
-      if (!input.multiple && dt.files.length > 1) throw new Fail('INVALID_ARGUMENT', `${describe(input)} takes one file, and ${dt.files.length} were given.`);
+      if (!input.multiple && dt.files.length > 1) throw new Fail('INVALID_ARGUMENT', `${describe(input) || 'The file field'} takes one file, and ${dt.files.length} were given.`);
       input.files = dt.files;
       input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-      return { set: input.files.length, how: 'file field', field: describe(input) };
+      const now = [...(input.files || [])].map(f => ({ name: f.name, size: f.size }));
+      const confirmed = now.length === expected.length && expected.every((e, i) => now[i] && now[i].name === e.name && now[i].size === e.size);
+      return { set: now.length, confirmed, how, field: describe(input) || 'file field' };
     }
-    // No file field: hand the files to the element the way a drop does.
-    bringIntoView(el);
-    const { x, y } = center(el);
-    for (const type of ['dragenter', 'dragover', 'drop']) {
-      el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt }));
+    if (opts.drop) {
+      // Asked for: hand the files over the way a drop does. Whether the page took them
+      // cannot be seen from here, so the result says so.
+      bringIntoView(el);
+      const { x, y } = center(el);
+      let accepted = false;
+      for (const type of ['dragenter', 'dragover', 'drop']) {
+        const ok = el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt }));
+        if (type === 'drop' && !ok) accepted = true;
+      }
+      return { set: dt.files.length, confirmed: false, accepted, how: 'dropped', field: describe(el) };
     }
-    return { set: dt.files.length, how: 'dropped', field: describe(el) };
+    throw new Fail('NOT_FILE_INPUT', `${describe(el)} is not a file field and does not open one. Pass drop: true to drop the files on it instead.`);
   }
 
   // ---------- downloads read in the page ----------
@@ -853,6 +980,7 @@
   async function fetchInPage(url) {
     const res = await fetch(url, { credentials: 'include' });
     if (!res.ok) throw new Fail('FETCH_FAILED', `The page's request for the file failed: HTTP ${res.status}.`);
+    notAWebPage(url, res);
     const buffer = await res.arrayBuffer();
     const cd = res.headers.get('content-disposition') || '';
     let name = null;
@@ -863,7 +991,20 @@
     if (!name) {
       try { name = decodeURIComponent(new URL(res.url || url).pathname.split('/').pop()) || null; } catch {}
     }
-    return { buffer, name: name || 'download', mime: (res.headers.get('content-type') || '').split(';')[0] || 'application/octet-stream' };
+    return { buffer, name: name || 'download', url: res.url || url, mime: (res.headers.get('content-type') || '').split(';')[0] || 'application/octet-stream' };
+  }
+
+  // A site whose sign-in expired answers a file link with a web page. That page is not
+  // the file, so say so rather than save it under the file's name.
+  function notAWebPage(url, res) {
+    const type = (res.headers.get('content-type') || '').toLowerCase();
+    if (!type.startsWith('text/html')) return;
+    if (/attachment/i.test(res.headers.get('content-disposition') || '')) return;
+    let path = '';
+    try { path = new URL(url).pathname.toLowerCase(); } catch {}
+    if (/\.(html?|xhtml|php|aspx?|jsp)$/.test(path)) return;
+    const where = res.redirected ? ` after a redirect to ${res.url}` : '';
+    throw new Fail('FETCH_FAILED', `The site answered with a web page instead of the file${where}, which usually means its sign-in expired.`);
   }
 
   function bytesToB64(bytes) {
@@ -874,7 +1015,7 @@
 
   // Streams a buffer to the worker in 384 KB pieces (512 KB of base64), which forwards
   // each one to the server as a file.chunk request.
-  async function streamOut(transfer, { buffer, name, mime }) {
+  async function streamOut(transfer, { buffer, name, mime, url }) {
     const bytes = new Uint8Array(buffer);
     const size = 384 * 1024;
     let seq = 0;
@@ -887,13 +1028,23 @@
       seq++;
       if (last) break;
     }
-    return { name, mime, bytes: bytes.length };
+    return { name, mime, bytes: bytes.length, ...(url ? { url } : {}) };
   }
 
-  async function sendCaptured(transfer) {
-    const d = pendingDownloads.shift();
-    if (!d) return null;
-    return { ...(await streamOut(transfer, d)), source: d.source };
+  // Every file the page saved during the action, each in its own transfer named c...,
+  // the prefix the server takes as a capture to save in Downloads.
+  async function sendCaptured() {
+    const out = [];
+    while (pendingDownloads.length) {
+      const d = pendingDownloads.shift();
+      const transfer = `c${Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join('')}`;
+      try {
+        out.push({ transfer, ...(await streamOut(transfer, d)), source: d.source });
+      } catch (e) {
+        out.push({ name: d.name, error: e.message });
+      }
+    }
+    return out;
   }
 
   // ---------- watchers ----------
@@ -975,12 +1126,35 @@
     async find(p) { return find(p); },
     async state() { return pageState(); },
     async prepare(p) {
-      arm(p.armMs || 4000);
-      pageEvents.length = 0;
+      arm(p.armMs || 4000, p.dialogs);
       return pageState();
+    },
+    async disarm() {
+      disarm();
+      return {};
     },
     async act(p) {
       const el = p.ref ? resolve(p.ref) : null;
+      // Arm in the same call that acts, so no delay between the two can let the
+      // page's answer slip past the hooks.
+      let before = null;
+      if (p.arm) {
+        if (!hooksPresent()) throw new Fail('NEED_HOOKS', 'The page hooks are not in this document yet.');
+        arm(p.arm.ms, p.arm.dialogs);
+        before = pageState();
+      }
+      const did = await doAction(el, p);
+      return p.arm ? { did, before } : did;
+    },
+    async events(p) {
+      const out = pageEvents.splice(0);
+      const result = { events: out, state: pageState(), downloads: pendingDownloads.length };
+      if (p && p.disarm) disarm();
+      return result;
+    },
+  };
+  async function doAction(el, p) {
+    {
       const needsEl = ['click', 'fill', 'select', 'check', 'hover'];
       if (needsEl.includes(p.action) && !el) throw new Fail('INVALID_ARGUMENT', `${p.action} needs a ref.`);
       switch (p.action) {
@@ -993,12 +1167,10 @@
         case 'scroll': return scroll(el, p.direction || p.value);
         default: throw new Fail('INVALID_ARGUMENT', `Unknown action "${p.action}".`);
       }
-    },
-    async events() {
-      const out = pageEvents.splice(0);
-      return { events: out, state: pageState(), downloads: pendingDownloads.length };
-    },
-    async sendCaptured(p) { return sendCaptured(p.transfer); },
+    }
+  }
+  Object.assign(ops, {
+    async sendCaptured() { return sendCaptured(); },
     async rect(p) { return rectOf(resolve(p.ref)); },
     async focusField(p) {
       const el = resolve(p.ref);
@@ -1017,12 +1189,12 @@
       return streamOut(p.transfer, got);
     },
     async uploadPart(p) { return uploadPart(p); },
-    async setFiles(p) { return setFiles(resolve(p.ref), p.files); },
+    async setFiles(p) { return setFiles(resolve(p.ref), p.files, { drop: !!p.drop, armed: !!p.armed }); },
     async watchStart(p) { return watchStart(p); },
     async watchCheck(p) { return watchCheck(p); },
     async watchStop(p) { watchers.delete(p.watch); return {}; },
     async setFramePrefix(p) { framePrefix = p.prefix || ''; return {}; },
-  };
+  });
 
   E.handle = async msg => {
     try {
