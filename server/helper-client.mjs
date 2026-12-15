@@ -51,6 +51,8 @@ export class HelperClient {
       onJsonLines(child.stdout, message => {
         if (message.type === 'ready') { clearTimeout(timer); this.log('helper ready', child.pid); resolve(); return; }
         if (message.type === 'event') { this.onEvent?.(message); return; }
+        // The helper could not start, and says why before it exits
+        if (message.type === 'unavailable') { this.lastError = `${message.code ?? 'UNAVAILABLE'}: ${message.message ?? 'the helper could not start'}`; this.log('helper unavailable', this.lastError); return; }
         if (message.type === 'response') {
           const call = this.pending.get(message.id);
           if (call) { this.pending.delete(message.id); call(message); }
@@ -61,7 +63,7 @@ export class HelperClient {
       child.once('exit', code => {
         clearTimeout(timer);
         this.log('helper exited', code);
-        this.lastError = `the helper exited with code ${code}`;
+        if (!this.lastError?.includes(':') || code !== 3) this.lastError = `the helper exited with code ${code}`;
         reject(new Error(this.lastError));
         for (const [id, call] of this.pending) {
           this.pending.delete(id);
