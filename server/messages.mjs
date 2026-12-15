@@ -51,13 +51,13 @@ export const tools = {
   },
   find: {
     title: 'Find elements',
-    description: 'Look up matching elements and their references without reading the whole page.',
-    args: { tab, query: 'Text, role or name to look for.' },
+    description: 'Find controls, headings and visible text. Only results with a reference can be acted on. Use wait_for with text to check for a message on the page.',
+    args: { tab, query: 'Words to search for, or a role and name such as button "Save".' },
   },
   click: {
     title: 'Click an element',
-    description: `Click a page control. If the result reports a saved file, move it to its destination. ${files} ${login} Check the result with read_page or wait_for before clicking again.`,
-    args: { tab, ref },
+    description: `Click a page control. Check the outcome before repeating a click. If a scripted click is refused, real: true brings Chrome forward and briefly uses the mouse. ${files} ${login}`,
+    args: { tab, ref, real: 'Use the desktop helper for a real click. This brings Chrome forward and briefly uses the mouse.' },
   },
   fill: {
     title: 'Fill a form',
@@ -81,9 +81,9 @@ export const tools = {
   },
   wait_for: {
     title: 'Wait for a change',
-    description: 'Watch for a result, including a sign-in the user finishes. If a watch id comes back, pass it to wait_for again to catch changes between calls. Check that the change is the one you need.',
+    description: 'Watch for a specific result. If the user needs to act, first send a message they can see while you wait. If you cannot, ask in your reply and end the turn. Continue with the returned watch id to catch changes between calls.',
     args: {
-      tab, text: 'Text to appear.', text_gone: 'Text to disappear.', url: 'URL fragment or /pattern/flags to match.',
+      tab, text: 'Page text to wait for. Returns immediately if already present.', text_gone: 'Text to disappear.', url: 'URL fragment or /pattern/flags to match.',
       title_changes: 'Wait for a different title.', any_change: 'Wait for any change.',
       ref: 'Element to appear.', ref_gone: 'Element to disappear.',
       timeout_s: 'Seconds to wait on this call (default 40, maximum 50).',
@@ -92,13 +92,13 @@ export const tools = {
   },
   download: {
     title: 'Download a file',
-    description: 'Download a link, attachment or export in one call, including Save As. For an open Save As, omit ref and url and give the folder. Check the returned path and size.',
+    description: 'Download a link, attachment or export in one call. Omit ref and url only if browser_prompts or a result identifies an open Save As for this tab. Give the destination folder and check the returned path and size.',
     args: { tab, ref: 'Reference to the link or control that starts the download.', url: 'Direct file URL in place of a reference.', folder: 'Full destination folder. Downloads is temporary. Use the project or a Desktop folder for files the user keeps.', filename: 'File name including extension, without folders.' },
   },
   upload: {
     title: 'Attach files',
-    description: 'Use directly on a file input or picker button. If Chrome already shows the Open dialog, omit ref. Wait for the site to finish uploading before sending or submitting.',
-    args: { tab, ref, paths: 'Full paths of the local files to attach.' },
+    description: 'Use directly on a file input or picker button. Omit ref only if browser_prompts or a result says the Open dialog is waiting for this tab. Check the attachment list and wait for the upload to finish before submitting.',
+    args: { tab, ref, paths: 'Full paths of the local files to attach.', drop: 'Set true for a drop zone that accepts dragged files. Verify the attachment on the page afterward.' },
   },
   sign_in_with_saved_login: {
     title: 'Use a saved login',
@@ -125,7 +125,10 @@ const issue = (message, hint) => ({ message, hint })
 export const errors = {
   CHROME_NOT_RUNNING: issue('Chrome did not start.', 'Open the usual Chrome profile and run status.'),
   EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Enable Easy Browser Use in the usual Chrome profile and check the connection in Setup.'),
-  HELPER_UNAVAILABLE: issue('The desktop helper is unavailable.', 'Check server.log for the startup error, fix it and run status again. See Setup for the log folder.'),
+  HELPER_UNAVAILABLE: issue('The desktop helper is unavailable. Page tools still work.', 'For real clicks, Save As, Open, saved logins or Chrome prompts, check status and report the blocker to the user.'),
+  DOWNLOAD_AMBIGUOUS: issue('Several downloads matched the same action. Nothing was moved.', 'Check the files in Downloads and move only the one you can identify. Do not click again.'),
+  NEED_HOOKS: issue('The page is not ready for this action.', 'Read the page again and check the outcome before retrying with a fresh reference.'),
+  PASSWORD_FIELD: issue('This field is for a password.', 'Use sign_in_with_saved_login so Chrome fills it. Never read or type a password.'),
   SERVER_UNAVAILABLE: issue('The shared server did not start or respond.', 'Check server.log and the registered adapter path in Setup.'),
   SERVER_RESTARTED: issue('The server restarted during the call. The action may have run.', check),
   TAB_NOT_FOUND: issue('That tab is gone.', 'Use list_tabs to locate the page again.'),
@@ -141,8 +144,8 @@ export const errors = {
   DOWNLOAD_FAILED: issue('The download could not be confirmed.', 'Check the destination and any Save As prompt before trying download again.'),
   NOT_FILE_INPUT: issue('That element does not accept files.', 'Use upload with the file input or the button that opens the picker.'),
   UPLOAD_FAILED: issue('The attachment could not be confirmed.', 'Check the file paths and read the form before trying upload again.'),
-  DIALOG_UNANSWERED: issue('The file dialog could not be answered.', 'If still open, use download with a folder for Save As or upload with paths for Open. Omit ref and url.'),
-  SAVED_LOGIN_NOT_FOUND: issue('Chrome did not offer that login.', "Match the name or email in the autofill menu or use the site's account chooser. If only the user can sign in, use focus_tab and wait_for."),
+  DIALOG_UNANSWERED: issue('The file dialog could not be answered.', 'Check browser_prompts. Only for a matching open dialog, omit ref and url and use download for Save As or upload for Open.'),
+  SAVED_LOGIN_NOT_FOUND: issue('Chrome did not offer that login.', "Check the name or email or use the site's account chooser. If only the user can sign in, use focus_tab and send a visible request before waiting."),
   SAVED_LOGIN_AMBIGUOUS: issue('More than one saved login matches.', 'Pass the exact account shown for the intended login.'),
   AMBIGUOUS: issue('Several Chrome windows or dialogs match.', 'List the tabs or prompts again and identify the right one before acting.'),
   BAD_PATH: issue('The file path is invalid.', 'Give a full Windows path and check that each upload file exists.'),
@@ -159,8 +162,8 @@ export const errors = {
   TAKEN: issue('A file already has that name.', 'Give download a new filename and the destination folder. Omit ref and url while Save As is open.'),
   ERROR: issue('The desktop action failed.', 'Use browser_prompts to check the current dialog before retrying.'),
   DESKTOP_BUSY: issue('Another desktop action is in progress.', 'Wait for it to finish and check the current prompt before retrying.'),
-  USER_ONLY_PROMPT: issue('Only the user can answer this Windows prompt.', 'Leave it open and tell the user which prompt is waiting and what you were doing.'),
-  NOT_VISIBLE: issue('The tab is not visible in its window.', 'Use read_page or call focus_tab before screenshot.'),
+  USER_ONLY_PROMPT: issue('Only the user can answer this Windows prompt.', 'Leave it open. Name the prompt and blocked step in a message the user can see now or in your reply. Pause desktop actions until it closes.'),
+  NOT_VISIBLE: issue('The tab is not visible in its window.', 'Use read_page or bring the tab forward with focus_tab before a screenshot or real click.'),
   NOT_CHROME: issue('The prompt could not be tied to Chrome.', 'Leave it open. Check browser_prompts for the Chrome prompt you need.'),
   NOT_RESPONDING: issue('The window stopped responding.', 'Check status and wait for the window to respond before retrying.'),
   INVALID_ARGUMENT: issue('The tool arguments are invalid.', 'Check the field names and types against the tool description.'),
@@ -171,8 +174,34 @@ export const errors = {
 const line = value => String(value ?? '').replace(/\s+/g, ' ').trim()
 
 export function errorText(code, detail, data) {
+  const text = formatError(code, detail, data)
+  return data?.windowBroughtForward && !text.includes('brought forward') ? `${text} Chrome was brought forward.` : text
+}
+
+function formatError(code, detail, data) {
   const { message, hint } = Object.hasOwn(errors, code) ? errors[code] : errors.INTERNAL
   const reason = line(detail)
+  if (code === 'DOWNLOAD_AMBIGUOUS') {
+    const files = (data?.effect?.chromeDownloads ?? []).map(d => {
+      const name = line(d.filename || d.url)
+      return name && d.state === 'complete' && Number.isSafeInteger(d.bytes) && d.bytes >= 0 ? `${name} (${d.bytes} bytes)` : name
+    }).filter(Boolean)
+    return [`${code}: ${message}`, ...files, hint].join(' ')
+  }
+  if (code === 'DOWNLOAD_FAILED' && data?.reason === 'html_instead_of_file') {
+    const url = reason.match(/https?:\/\/[^\s)]+/i)?.[0]?.replace(/[,.;]$/, '')
+    return `${code}: The site returned a web page${url ? ` at ${url}` : ''} instead of the file. Nothing was saved. Check that the tab is signed in and use a fresh download link.`
+  }
+  if (code === 'DOWNLOAD_FAILED' && data?.reason === 'empty_capture') {
+    return `${code}: The page generated an empty file. Nothing was saved. Check the export settings and wait for the file to be ready before retrying.`
+  }
+  if (code === 'UPLOAD_FAILED' && data?.reason === 'not_file_input') {
+    return `${code}: This control does not open a file picker. Use upload on a file input or attachment button. For a drop zone, use upload with drop: true.`
+  }
+  if (code === 'UPLOAD_FAILED' && data?.how === 'dropped') {
+    return `${code}: ${line(data.field) || 'The page'} did not accept the drop. Check the attachment list before using upload on the file input or picker button.`
+  }
+  if (code === 'PASSWORD_FIELD') return `${code}: ${message} ${hint}`
   const title = code === 'USER_ONLY_PROMPT' ? line(data?.prompt?.title) : ''
   if (title) return `${code}: Only the user can answer "${title}". ${hint}`
   const names = (code === 'SAVED_LOGIN_AMBIGUOUS' || code === 'SAVED_LOGIN_NOT_FOUND') && Array.isArray(data?.shown)
@@ -184,11 +213,13 @@ export function errorText(code, detail, data) {
 }
 
 const heading = ({ tab, title, url }) => [tab, line(title), line(url)].filter(Boolean).join(' | ')
-const saved = ({ path, bytes }) => `Saved ${path} (${bytes} ${bytes === 1 ? 'byte' : 'bytes'}).`
+const saved = ({ path, bytes }) => Number.isSafeInteger(bytes) && bytes >= 0
+  ? `Saved ${line(path)} (${bytes} ${bytes === 1 ? 'byte' : 'bytes'}).`
+  : `Saved ${line(path)}. Check the file size on disk.`
 const ownerLabels = { yours: 'yours', agent: 'another agent', left: 'disconnected agent', user: 'user' }
 
-function fileDialog({ kind, title, window, saved, error }) {
-  if (saved) return `Save As reported ${saved}. Check the file before downloading again.`
+function fileDialog({ kind, title, window, saved: path, bytes, error }) {
+  if (path) return saved({ path, bytes })
   const owner = line(typeof window === 'string' ? window : window?.title)
   const name = [line(title) || (kind === 'open' ? 'Open' : 'Save As'), owner].filter(Boolean).join(' in ')
   const next = kind === 'open' ? 'use upload with paths and no ref' : 'use download with a folder and no ref or url'
@@ -198,35 +229,47 @@ function fileDialog({ kind, title, window, saved, error }) {
 function action(verb) {
   return data => {
     const { tab, fields, dialogs = [] } = data
-    const did = fields?.length === 1 ? fields[0].effect?.did : data.effect?.did
-    const target = fields ? did?.filled ?? did?.checked : did?.clicked
-    const summary = typeof target === 'string' && target && !did.mismatch
-      ? `${fields ? 'Edited' : verb} ${line(target)}`
-      : fields ? `Edited ${fields.length} ${fields.length === 1 ? 'field' : 'fields'}` : verb
-    const lines = [`${tab}: ${summary}.`]
+    const lines = []
+    if (data.real) {
+      lines.push(data.effect?.windowBroughtForward ? 'Chrome came forward and the helper used the mouse.' : 'The helper used the mouse.')
+      if (data.focusRestored) lines.push('Focus returned to the previous window.')
+    }
+    const before = lines.length
     for (const item of fields ?? [data]) {
       const effect = item.effect ?? item
       if (effect.did?.mismatch) lines.push(`[${item.ref}] did not keep the requested value. Check the form for a validation message.`)
       if (effect.navigated) lines.push(`Now at ${heading(effect.navigated)}`)
+      else if (effect.title) lines.push(`New title: ${line(effect.title)}.`)
+      if (effect.newText?.length) lines.push(`New page text: ${effect.newText.map(text => JSON.stringify(line(text))).join(' ')}`)
+      if (effect.focus) lines.push(`Focus moved to ${line(effect.focus)}.`)
+      if (!fields && (effect.needsTrustedInput || effect.did?.needsTrustedInput) && !data.real) {
+        lines.push('This control may need a mouse click. Check the outcome before retrying with click and real: true. Chrome will come forward and briefly use the mouse.')
+      }
+      if (effect.partial || effect.note) lines.push(`${line(effect.note) || 'Only part of the result was observed.'} Check with read_page before repeating the action.`)
       for (const t of effect.openedTabs ?? []) lines.push(`Opened t${t.id} ${line(t.url)}`)
       if (effect.popupBlocked?.length) lines.push('Chrome blocked a popup. Check browser_prompts.')
       if (effect.downloadError) lines.push(`Download failed: ${line(effect.downloadError)} Check the destination before retrying.`)
       if (effect.filePicker && !dialogs.length) lines.push('A file picker was requested. Check browser_prompts before using upload.')
       for (const d of effect.chromeDownloads ?? []) {
-        lines.push(`Chrome download (${line(d.state)}): ${line(d.filename || d.url)}. Check that the file belongs to this task.`)
+        if (d.state === 'complete' && d.filename) lines.push(saved({ path: d.filename, bytes: d.bytes }))
+        else lines.push(`Chrome download (${line(d.state)}): ${line(d.filename || d.url)}. Check the destination before retrying.`)
       }
-      if (effect.download?.saved) lines.push(saved({ path: effect.download.saved, bytes: effect.download.bytes }))
+      if (effect.download?.error) lines.push(`Could not save the download: ${line(effect.download.error)} Check the destination before retrying.`)
+      else if (effect.download?.saved) lines.push(saved({ path: effect.download.saved, bytes: effect.download.bytes }))
       else if ((effect.download || effect === 'download') && !dialogs.length) lines.push('Download started. Verify the file before trying again.')
-      if (!fields && !dialogs.length && (effect === 'none' || (effect.changed === false && lines.length === 1))) {
-        lines.push('No visible change yet. Check the page before repeating the action.')
-      }
       if (item.effect) for (const d of effect.dialogs ?? []) lines.push(pageDialog(d))
     }
     for (const d of dialogs) lines.push(d.type ? pageDialog(d) : fileDialog(d))
-    if (lines.length === 1 && (data.effect?.changed || fields?.some(item => item.effect?.changed))) {
-      lines.push('The page changed. Check the result with read_page or wait_for.')
+    if (data.real && !data.effect?.newText?.length) {
+      lines.push('Only the address and title were checked on the page. Use read_page to verify the outcome.')
+    } else if (lines.length === before) {
+      const changed = (fields ?? [data]).map(item => item.effect?.changed)
+      const observation = changed.some(Boolean) ? 'Page activity detected without a specific outcome.'
+        : changed.every(value => value === false) ? 'No page response observed yet.' : 'Outcome unknown.'
+      lines.push(`${observation} Check with read_page or wait_for before repeating the action.`)
     }
-    return lines.join(' ')
+    const target = fields ? fields.map(item => item.ref && `[${item.ref}]`).filter(Boolean).join(', ') : line(data.effect?.did?.clicked)
+    return [tab, [verb, target].filter(Boolean).join(' '), ...new Set(lines)].join(' | ')
   }
 }
 
@@ -251,7 +294,10 @@ function status({ server, chrome, extension, helper, agents, missing = [], dialo
   parts.push(`${agents} ${agents === 1 ? 'session' : 'sessions'}`)
   const advice = missing.map(line)
   if (chrome.running && !extension.connected && !advice.some(item => item.includes('setup.mjs'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
-  if (!helper.running) advice.push(errors.HELPER_UNAVAILABLE.hint)
+  if (!helper.running) {
+    if (!helper.lastError) advice.push('The desktop helper is unavailable.')
+    advice.push('Page tools do not need the helper. Check server.log for the startup error. See Setup for the log folder.')
+  }
   const prompts = dialogs.map(dialog => {
     if (dialog.kind === 'credential' && advice.some(item => item.includes('only the user') && item.includes(line(dialog.title)))) {
       return errors.USER_ONLY_PROMPT.hint
@@ -276,14 +322,15 @@ export const results = {
   navigate: heading,
   read_page: data => [
     heading(data), data.text || 'No page text returned.',
+    data.framesSkipped === true && 'Some frames were skipped. Read again if the content you need is missing.',
     data.truncated && 'More content available. Narrow the scope or increase max_chars.',
   ].filter(Boolean).join('\n'),
   find: ({ tab, matches }) => [
-    tab, ...matches.map(m => `[${m.ref}] ${line(m.role)} ${line(m.name)}${m.state?.length ? ` ${line(m.state)}` : ''}`.trim()),
-    !matches.length && 'No matches. Check the wording with read_page.',
+    tab, ...matches.map(m => [m.ref && `[${m.ref}]`, line(m.role), line(m.name), line(m.state)].filter(Boolean).join(' ')),
+    !matches.length && 'No matches. Check the page with read_page or use wait_for with text for a specific message.',
   ].filter(Boolean).join('\n'),
-  click: action('Clicked'),
-  fill: action('Filled'),
+  click: action('Click'),
+  fill: action('Fill'),
   press_key: action('Sent key'),
   scroll: action('Scrolled'),
   screenshot: data => `${data.tab}: ${saved(data)}`,
@@ -292,7 +339,16 @@ export const results = {
     : `Still waiting after ${data.waited_s} s. Continue with wait_for ${JSON.stringify({ watch: data.watch })}.`,
   download: saved,
   downloadSaved: saved,
-  upload: ({ tab, attached }) => `${tab}: Selected ${attached} ${attached === 1 ? 'file' : 'files'}. Wait for the site to finish uploading before submitting.`,
+  upload: ({ tab, attached, confirmed, how }) => {
+    const count = `${attached} ${attached === 1 ? 'file' : 'files'}`
+    if (how === 'open_dialog') return `${tab}: Answered Open with ${count}. Check that the site lists the files and finishes uploading before submitting.`
+    if (how === 'dropped' || confirmed === false || attached === 0) {
+      const shown = how === 'dropped' ? `Dropped ${count} on the page.`
+        : attached ? `The file field shows ${count}.` : 'The file field is empty.'
+      return `${tab}: ${shown} Attachment unconfirmed. Check the attachment list before submitting or retrying.`
+    }
+    return `${tab}: Selected ${count}. Wait for the site to finish uploading before submitting.`
+  },
   sign_in_with_saved_login: ({ tab, picked }) => `${tab}: Selected ${line(picked) || 'the saved login'}. Submit if needed and verify the name or email on the site.`,
   browser_prompts: ({ pressed, title, prompts = [] }) => pressed
     ? `Pressed ${line(pressed)}${title ? ' in ' + line(title) : ''}. Check the result.`
