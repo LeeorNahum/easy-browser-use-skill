@@ -182,9 +182,10 @@ const heading = ({ tab, title, url }) => [tab, line(title), line(url)].filter(Bo
 const saved = ({ path, bytes }) => `Saved ${path} (${bytes} ${bytes === 1 ? 'byte' : 'bytes'}).`
 const ownerLabels = { yours: 'yours', agent: 'another agent', left: 'disconnected agent', user: 'user' }
 
-function fileDialog({ kind, title, saved, error }) {
+function fileDialog({ kind, title, window, saved, error }) {
   if (saved) return `Save As reported ${saved}. Check the file before downloading again.`
-  const name = line(title) || (kind === 'open' ? 'Open' : 'Save As')
+  const owner = line(typeof window === 'string' ? window : window?.title)
+  const name = [line(title) || (kind === 'open' ? 'Open' : 'Save As'), owner].filter(Boolean).join(' in ')
   const next = kind === 'open' ? 'use upload with paths and no ref' : 'use download with a folder and no ref or url'
   return `${name}: ${line(error) || 'Check whether this dialog is still open.'} If it belongs to your task, ${next}.`
 }

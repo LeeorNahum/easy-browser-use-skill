@@ -4,11 +4,15 @@
 
 - `SKILL.md` holds what an agent needs across calls, the order to make them in and the traps. Keep the description in everyday browser language. Both the description and the opening name the user's choice of browser when the harness also offers a preview. Keep product names out of that comparison.
 - `server/messages.mjs` supplies the tool and argument descriptions, results and error messages. An agent may see just one tool. Put the rule that changes its use there too, especially where a click could start a file transfer. Give the reason for a failure and the next action on one line. Say what was confirmed. A click is no proof a file arrived, and a timeout is no proof the action failed.
-- `server/adapter.mjs` serves the MCP catalog from `server/tools.mjs` even before Chrome connects. Keep one adapter per session. The adapter and `server/native-host.mjs` share one `server/server.mjs` per Windows user. Preserve tab ownership through a server restart. Never replay an action whose result was lost. Check that `status` distinguishes missing parts on a fresh install.
+- `server/adapter.mjs` serves the MCP catalog from `server/tools.mjs` even before Chrome connects. Keep one adapter per session. After a lost connection, retry only read-only tools. Return `SERVER_RESTARTED` for anything else. The native host in `server/native-host.mjs` replays the extension's last hello so the extension can stay connected.
+- `server/server.mjs` runs once per Windows user. Listening on the named pipe is the lock. A second server exits. Generate a fresh token in `server.json` on each start and require it from every client. Exit after ten idle minutes with no adapter or extension. The helper exits when its input closes.
+- Write each change in tab ownership to `state.json` with Chrome's `browserSession`. A server restart preserves ownership. A Chrome restart clears it because tab ids can repeat. When an adapter disconnects, keep its tabs for the grace period. An agent acting on one takes it over. Close the remaining tabs when the grace period ends.
+- Start Chrome with `start /min` and no Chrome arguments to preserve the user's profile, session restore and focus. Answer an unexpected Save As only when the helper identifies the same Chrome window by title and bounds and exactly one action is in progress there. Leave uncertain matches alone.
 - `server/setup.mjs` registers the native host for the current user. Keep the extension id in the host registration tied to the key in `extension/manifest.json`.
 - `extension/` lists tabs in bar order per window and serves page reads and actions. Recheck references after a page changes. Keep password values out of results. Check downloads against the bytes saved, including generated files that take a different route through Chrome.
 - `helper/launch.json` starts `helper/run.mjs`, which builds the Windows helper from `helper/src/` when needed. Keep native actions serial. Match a dialog to its window before answering it. Use window messages for file paths so keystrokes cannot go to another app. Recheck the control ids and titles in Chrome if the helper stops finding a file name box.
 - `references/setup.md` covers installation, registration and recovery. Keep setup detail out of the skill body. `README.md` gives a human reader the purpose and a way in.
+- Keep the old route until the replacement passes in the user's Chrome. It uses `scripts/launch-server.mjs`, `scripts/allow-remote-debugging.ps1`, `scripts/answer-file-dialog.ps1` and `scripts/update.mjs`. Remove this note with the old route.
 
 ## Editing rules
 
@@ -19,5 +23,6 @@
 
 ## Checks
 
+- `server/test/` runs the real adapter and native host with a simulated extension and helper. Give each test its own pipe, state folder and Downloads folder. Leave no processes running.
 - Compare tool text with the schemas and actual responses, including failures. Check registration commands against `claude mcp add --help` and `codex mcp add --help`. Verify setup with a fresh session that lists the expected tabs.
 - Follow release-versioning for `metadata.version`. Match it in `package.json` and the extension manifest. Run the skill-forge validator from a copy named `easy-browser-use`.

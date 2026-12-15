@@ -22,6 +22,12 @@ claude mcp add --scope user easy-browser-use -- node "$adapter"
 codex mcp add easy-browser-use -- node "$adapter"
 ```
 
+For Codex, open `config.toml` in the Codex home folder (normally `~\.codex`). Add this line inside the existing `[mcp_servers.easy-browser-use]` section. It lets Codex run this server's tools without a prompt, including in `codex exec`.
+
+```toml
+default_tools_approval_mode = "approve"
+```
+
 Other MCP clients use the same stdio command, `node` with the full path to `server\adapter.mjs` as its argument. The adapter starts the shared server on demand. A tab call opens Chrome if closed.
 
 ## Check the connection
