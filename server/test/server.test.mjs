@@ -317,3 +317,31 @@ test('no test can reach the real chrome.exe: the test environment names a Chrome
     if (saved === undefined) delete process.env.EBU_CHROME; else process.env.EBU_CHROME = saved;
   }
 });
+
+test('a link that answers with a web page (a signed-out redirect) is refused, not saved as the file', async () => {
+  const { env, dir } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  extension.handlers['download.fetch'] = async (p, reply, error, fake) => {
+    const page = Buffer.from('<!doctype html><title>Session expired</title><p>Sign in again</p>');
+    await fake.request('file.chunk', { transfer: p.transfer, seq: 0, data: page.toString('base64'), last: true, name: 'old.ino', mime: 'text/html' });
+    reply({ name: 'old.ino', bytes: page.length, mime: 'text/html' });
+  };
+  const folder = join(dir, 'Board');
+  const r = await client.call('download', { tab: 't102', ref: 'e3', folder });
+  assert.ok(r.isError && text(r).startsWith('DOWNLOAD_FAILED'), text(r));
+  assert.ok(!existsSync(join(folder, 'old.ino')));
+  client.kill(); extension.stop();
+});
+
+test('files dropped on a control that does not take them fail the upload', async () => {
+  const { env, dir } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  extension.handlers['upload.set'] = (p, reply) => reply({ set: 1, how: 'dropped', field: 'button "Help"' });
+  const r = await client.call('upload', { tab: 't102', ref: 'e7', paths: [join(dir, 'launch.json')] });
+  assert.ok(r.isError && text(r).startsWith('UPLOAD_FAILED'), text(r));
+  client.kill(); extension.stop();
+});

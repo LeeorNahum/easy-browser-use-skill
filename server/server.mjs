@@ -591,6 +591,7 @@ const handlers1 = {
       const r = await extRequest('download.fetch', { id, ref: a.ref, url: a.url, transfer: transfer.id }, 60000);
       closeIncoming(transfer, true);
       const name = filename ?? safeName(r.name ?? transfer.name, 'download');
+      if (unwantedPage(part, r.mime ?? transfer.mime, name)) refusePage(part, name, r.url);
       const target = uniquePath(folder, name);
       moveFile(part, target);
       return { ...confirmFile(target, r.bytes ?? transfer.bytes), how: 'page_fetch' };
@@ -624,7 +625,9 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
     if (keepPart) {
       dialog.cancel();
       // The page built the file and the extension caught its bytes
-      const target = uniquePath(folder, filename ?? safeName(r.name ?? clickTransfer.name, 'download'));
+      const name = filename ?? safeName(r.name ?? clickTransfer.name, 'download');
+      if (unwantedPage(clickPart, r.mime ?? clickTransfer.mime, name)) refusePage(clickPart, name);
+      const target = uniquePath(folder, name);
       moveFile(clickPart, target);
       return { ...confirmFile(target, r.bytes ?? clickTransfer.bytes), how: 'click_capture' };
     }
@@ -674,7 +677,12 @@ const handlers2 = {
     }
     try {
       const r = await extRequest('upload.set', { id, ref: a.ref, files });
-      return { tab: tabRef(id), attached: r.set ?? files.length, how: 'file_input' };
+      if (r.how === 'dropped') {
+        // Files handed over by a drop are only as good as the page's acceptance of them
+        if (r.accepted !== true) throw new ToolError('UPLOAD_FAILED', `${r.field ?? 'That control'} is not a file field and did not take the files when they were dropped on it.`, { how: 'dropped', field: r.field });
+        return { tab: tabRef(id), attached: r.set ?? files.length, how: 'dropped', confirmed: false, ...(r.field ? { field: r.field } : {}) };
+      }
+      return { tab: tabRef(id), attached: r.set ?? files.length, how: 'file_input', confirmed: true, ...(r.field ? { field: r.field } : {}) };
     } catch (error) {
       if (error.code !== 'NOT_FILE_INPUT') throw error;
     }
@@ -740,6 +748,26 @@ const handlers2 = {
 };
 
 const handlers = { ...handlers1, ...handlers2 };
+
+// A web page where a file was asked for: a sign-in or "session expired" page that a link redirected to. Saving it
+// under the file's name would report a download that never happened. A file meant to be a page (its own name ends
+// in .html and the like) is kept.
+function unwantedPage(file, mime, name) {
+  if (/\.(x?html?|mht(ml)?)$/i.test(name ?? '')) return false;
+  if (/^(text\/html|application\/xhtml)/i.test(mime ?? '')) return true;
+  try {
+    const head = Buffer.alloc(512);
+    const fd = openSync(file, 'r');
+    const n = readSync(fd, head, 0, 512, 0);
+    closeSync(fd);
+    return /^\s*(<!doctype html|<html[\s>])/i.test(head.subarray(0, n).toString('utf8').replace(/^\uFEFF/, ''));
+  } catch { return false; }
+}
+
+function refusePage(file, name, url) {
+  try { unlinkSync(file); } catch {}
+  throw new ToolError('DOWNLOAD_FAILED', `The site sent a web page instead of ${name}${url ? ` (${url})` : ''}, often a sign-in or expired-session page, so nothing was saved. Check the tab is signed in before trying again.`, { reason: 'html_instead_of_file' });
+}
 
 async function actOnce(id, params) {
   return extRequest('page.act', { id, ...params });
