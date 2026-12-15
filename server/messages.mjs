@@ -193,7 +193,7 @@ function formatError(code, detail, data) {
     return `${code}: The site returned a web page${url ? ` at ${url}` : ''} instead of the file. Nothing was saved. Check that the tab is signed in and use a fresh download link.`
   }
   if (code === 'DOWNLOAD_FAILED' && data?.reason === 'empty_capture') {
-    return `${code}: The page generated an empty file. Nothing was saved. Check the export settings and wait for the file to be ready before retrying.`
+    return `${code}: The download capture received no bytes. Nothing was saved. Check the export on the page before trying download again.`
   }
   if (code === 'UPLOAD_FAILED' && data?.reason === 'not_file_input') {
     return `${code}: This control does not open a file picker. Use upload on a file input or attachment button. For a drop zone, use upload with drop: true.`
@@ -223,7 +223,7 @@ function fileDialog({ kind, title, window, saved: path, bytes, error }) {
   const owner = line(typeof window === 'string' ? window : window?.title)
   const name = [line(title) || (kind === 'open' ? 'Open' : 'Save As'), owner].filter(Boolean).join(' in ')
   const next = kind === 'open' ? 'use upload with paths and no ref' : 'use download with a folder and no ref or url'
-  return `${name}: ${line(error) || 'Check whether this dialog is still open.'} If it belongs to your task, ${next}.`
+  return `File dialog (${kind}) | ${JSON.stringify(name)} | ${line(error) || 'Check that this dialog belongs to your tab.'} If it is still open for this tab, ${next}.`
 }
 
 function action(verb) {
@@ -240,10 +240,10 @@ function action(verb) {
       if (effect.did?.mismatch) lines.push(`[${item.ref}] did not keep the requested value. Check the form for a validation message.`)
       if (effect.navigated) lines.push(`Now at ${heading(effect.navigated)}`)
       else if (effect.title) lines.push(`New title: ${line(effect.title)}.`)
-      if (effect.newText?.length) lines.push(`New page text: ${effect.newText.map(text => JSON.stringify(line(text))).join(' ')}`)
-      if (effect.focus) lines.push(`Focus moved to ${line(effect.focus)}.`)
+      if (effect.newText?.length) lines.push(`The page now shows ${effect.newText.map(text => JSON.stringify(line(text))).join(' ')}`)
+      if (effect.focus && verb !== 'Click') lines.push(`Focus moved to ${line(effect.focus)}.`)
       if (!fields && (effect.needsTrustedInput || effect.did?.needsTrustedInput) && !data.real) {
-        lines.push('This control may need a mouse click. Check the outcome before retrying with click and real: true. Chrome will come forward and briefly use the mouse.')
+        lines.push('Check with read_page or wait_for. Use click with real: true only if you confirm the page refused a scripted click.')
       }
       if (effect.partial || effect.note) lines.push(`${line(effect.note) || 'Only part of the result was observed.'} Check with read_page before repeating the action.`)
       for (const t of effect.openedTabs ?? []) lines.push(`Opened t${t.id} ${line(t.url)}`)
@@ -254,22 +254,31 @@ function action(verb) {
         if (d.state === 'complete' && d.filename) lines.push(saved({ path: d.filename, bytes: d.bytes }))
         else lines.push(`Chrome download (${line(d.state)}): ${line(d.filename || d.url)}. Check the destination before retrying.`)
       }
-      if (effect.download?.error) lines.push(`Could not save the download: ${line(effect.download.error)} Check the destination before retrying.`)
+      if (effect.download?.error) lines.push(`Could not save the download: ${line(effect.download.error)} Check the export on the page before retrying.`)
       else if (effect.download?.saved) lines.push(saved({ path: effect.download.saved, bytes: effect.download.bytes }))
       else if ((effect.download || effect === 'download') && !dialogs.length) lines.push('Download started. Verify the file before trying again.')
       if (item.effect) for (const d of effect.dialogs ?? []) lines.push(pageDialog(d))
     }
-    for (const d of dialogs) lines.push(d.type ? pageDialog(d) : fileDialog(d))
+    const prompts = [...(data.prompts ?? [])]
+    for (const d of dialogs) {
+      if (d.type) lines.push(pageDialog(d))
+      else if (d.saved || d.error) lines.push(fileDialog(d))
+      else prompts.push(d)
+    }
+    const shown = promptLines(prompts)
     if (data.real && !data.effect?.newText?.length) {
       lines.push('Only the address and title were checked on the page. Use read_page to verify the outcome.')
-    } else if (lines.length === before) {
+    } else if (!shown.length && lines.length === before) {
       const changed = (fields ?? [data]).map(item => item.effect?.changed)
       const observation = changed.some(Boolean) ? 'Page activity detected without a specific outcome.'
         : changed.every(value => value === false) ? 'No page response observed yet.' : 'Outcome unknown.'
-      lines.push(`${observation} Check with read_page or wait_for before repeating the action.`)
+      lines.push(verb === 'Click'
+        ? `${observation} Check with read_page or wait_for. Use real: true only if you confirm the page refused the click.`
+        : `${observation} Check with read_page or wait_for before repeating the action.`)
     }
     const target = fields ? fields.map(item => item.ref && `[${item.ref}]`).filter(Boolean).join(', ') : line(data.effect?.did?.clicked)
-    return [tab, [verb, target].filter(Boolean).join(' '), ...new Set(lines)].join(' | ')
+    const summary = [tab, [verb, target].filter(Boolean).join(' '), ...new Set(lines)].join(' | ')
+    return [summary, ...shown].join('\n')
   }
 }
 
@@ -277,34 +286,66 @@ function pageDialog({ type, message, answer }) {
   return [line(type), line(message), answer != null && `Answer: ${line(answer)}`].filter(Boolean).join(' | ')
 }
 
-function promptText(prompt) {
-  if (prompt.kind === 'credential' || prompt.kind === 'windows_security') {
-    return errorText('USER_ONLY_PROMPT', '', { prompt })
+// Chrome can repeat a bubble's accessible name in its body and expose the same question twice.
+function promptBody(title, text) {
+  const parts = (Array.isArray(text) ? text : [text]).map(line).filter(t => t && t !== title)
+  let body = [...new Set(parts)].join(' ')
+  while (title && (body.startsWith(title + ': ') || body.startsWith(title + ' '))) {
+    body = body.slice(title.length).replace(/^:?\s+/, '')
   }
-  if (['save', 'open'].includes(prompt.kind)) return fileDialog(prompt)
-  const text = Array.isArray(prompt.text) ? prompt.text.map(line).join(' ') : line(prompt.text)
-  return [line(prompt.title || prompt.kind), text, prompt.buttons?.map(line).join(' / ')].filter(Boolean).join(' | ')
+  const half = (body.length - 1) / 2
+  if (Number.isInteger(half) && body[half] === ' ' && body.slice(0, half) === body.slice(half + 1)) body = body.slice(0, half)
+  return body === title ? '' : body
+}
+
+function promptLines(prompts) {
+  const seen = new Map()
+  for (const p of prompts) {
+    const kind = line(p.kind) || 'prompt'
+    const title = line(p.title)
+    const body = promptBody(title, p.text)
+    const buttons = [...new Set((p.buttons ?? []).map(line).filter(Boolean))]
+    if (kind === 'prompt' && (/^(recent )?download(s| history)$/i.test(title || body) ||
+        (!title && !buttons.length && /^(?:https?:\/\/)?[\w.-]+(?::\d+)?\/\S+$/i.test(body)))) continue
+    const key = JSON.stringify([kind, title, body, line(p.window?.title ?? p.window)])
+    if (!seen.has(key) || buttons.length > seen.get(key).buttons.length) seen.set(key, { p, kind, title, body, buttons })
+  }
+  return [...seen.values()].map(({ p, kind, title, body, buttons }) => {
+    if (kind === 'credential' || kind === 'windows_security') return `Windows prompt (${kind}) | ${errorText('USER_ONLY_PROMPT', '', { prompt: p })}`
+    if (kind === 'save' || kind === 'open') return fileDialog(p)
+    const label = kind === 'prompt' ? 'Chrome prompt' : `Prompt (${kind})`
+    const question = [title, body].filter(Boolean).map(s => JSON.stringify(s)).join(' | ')
+    const choices = buttons.length ? ` (${buttons.join(' / ')})` : ''
+    const next = kind === 'system' ? 'Leave this Windows prompt to the user.'
+      : kind === 'folder' ? 'Check which task opened this folder picker.'
+      : buttons.length ? 'Use browser_prompts to answer it.' : 'Check browser_prompts for available buttons.'
+    return `${label} | ${question}${choices} | ${next}`
+  })
 }
 
 function status({ server, chrome, extension, helper, agents, missing = [], dialogs = [] }) {
   const parts = [`Easy Browser Use ${server.version}`]
+  if (server.build) parts.push(`server build ${line(server.build)}`)
   if (chrome.running) parts.push('Chrome running')
   if (extension.connected) parts.push(`extension ${extension.version} connected`)
+  if (extension.build) parts.push(`extension build ${line(extension.build)}`)
+  if (extension.contentBuild) parts.push(`page script build ${line(extension.contentBuild)}`)
   if (helper.running) parts.push('desktop helper running')
   parts.push(`${agents} ${agents === 1 ? 'session' : 'sessions'}`)
-  const advice = missing.map(line)
+  const mismatch = extension.contentBuild && extension.build && extension.contentBuild !== extension.build
+  const advice = missing.map(line).filter(item => {
+    if (item.startsWith('A Windows sign-in prompt is open') && dialogs.some(d => d.kind === 'credential')) return false
+    return !(mismatch && item.startsWith("The extension's background") && item.includes('different builds'))
+  })
+  if (mismatch) {
+    advice.push('The extension and page scripts have different builds. Reload Easy Browser Use in chrome://extensions and check status again.')
+  }
   if (chrome.running && !extension.connected && !advice.some(item => item.includes('setup.mjs'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
   if (!helper.running) {
     if (!helper.lastError) advice.push('The desktop helper is unavailable.')
     advice.push('Page tools do not need the helper. Check server.log for the startup error. See Setup for the log folder.')
   }
-  const prompts = dialogs.map(dialog => {
-    if (dialog.kind === 'credential' && advice.some(item => item.includes('only the user') && item.includes(line(dialog.title)))) {
-      return errors.USER_ONLY_PROMPT.hint
-    }
-    return promptText(dialog)
-  })
-  return [...advice, parts.join(', ') + '.', ...new Set(prompts)].join(' ')
+  return [[...advice, parts.join(', ') + '.'].join(' '), ...promptLines(dialogs)].join('\n')
 }
 
 export const results = {
@@ -352,6 +393,6 @@ export const results = {
   sign_in_with_saved_login: ({ tab, picked }) => `${tab}: Selected ${line(picked) || 'the saved login'}. Submit if needed and verify the name or email on the site.`,
   browser_prompts: ({ pressed, title, prompts = [] }) => pressed
     ? `Pressed ${line(pressed)}${title ? ' in ' + line(title) : ''}. Check the result.`
-    : prompts.map(promptText).join('\n') || 'No Chrome prompts found.',
+    : promptLines(prompts).join('\n') || 'No Chrome prompts found.',
   status,
 }

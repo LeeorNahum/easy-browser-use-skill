@@ -30,6 +30,8 @@ default_tools_approval_mode = "approve"
 
 Other MCP clients use the same stdio command, `node` with the full path to `server\adapter.mjs` as its argument. The adapter starts the shared server on demand. A tab call opens Chrome if closed.
 
+After updating the files in place, open `chrome://extensions` and reload Easy Browser Use. Restarting Chrome can leave the previous background script running. Call `status` and check that the extension and page script builds match when both are shown.
+
 ## Check the connection
 
 Run `node .\server\setup.mjs --check` to check registration without changing it. Reload MCP tools or start a new session. Call `status`, then `list_tabs` and check for a tab in the everyday profile. A tool list alone only shows that the adapter can start.
