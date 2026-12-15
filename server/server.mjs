@@ -304,7 +304,8 @@ async function withWindowLock(windowId, run) {
   }
 }
 
-async function onHelperEvent({ event, data }) {
+async function onHelperEvent({ event: kind, data }) {
+  let event = kind;
   if (event === 'dialog.gone') {
     const i = dialogs.findIndex(d => d.id === data?.id);
     if (i >= 0) dialogs.splice(i, 1);
@@ -314,8 +315,18 @@ async function onHelperEvent({ event, data }) {
     }
     return;
   }
+  // A dialog the helper first saw as one kind and now sees as another (a box that became a Save As) is handled as
+  // new, unless it was already answered or claimed
+  if (event === 'dialog.changed') {
+    const old = dialogs.find(d => d.id === data?.id);
+    if (old?.handled || old?.action) return;
+    if (old) dialogs.splice(dialogs.indexOf(old), 1);
+    event = 'dialog.appeared';
+  }
   if (event !== 'dialog.appeared') return;
-  const dialog = { ...data, at: Number(data?.firstSeen) || Date.now() };
+  // firstSeen 0 means the helper found it already open when it started, so it is older than any action
+  const seenAt = Number(data?.firstSeen);
+  const dialog = { ...data, at: data?.firstSeen === 0 ? 0 : (seenAt || Date.now()) };
   log('dialog appeared', dialog);
   if (dialog.answering) return; // a request of ours is already answering it
   dialogs.push(dialog);
@@ -337,6 +348,7 @@ async function onHelperEvent({ event, data }) {
     if (dialog.kind === 'prompt' && !waiters.length) {
       if (!unclaimedPrompts.has(windowId)) unclaimedPrompts.set(windowId, []);
       const list = unclaimedPrompts.get(windowId);
+      dialog.unclaimed = true; // named later in this window, possibly raised by another agent sharing it
       list.push(dialog);
       if (list.length > 10) list.shift();
     }
@@ -767,8 +779,8 @@ const handlers2 = {
   async sign_in_with_saved_login(session, a) {
     const id = parseTab(a.tab);
     touch(session, id);
-    // Chrome shows its saved-login list only in the window in front, under a field that has focus
-    await extRequest('tabs.activate', { id, focusWindow: true });
+    // The tab in front of its window. The helper brings the window forward itself and puts it back afterwards
+    await extRequest('tabs.activate', { id, focusWindow: false });
     const place = await extRequest('login.prepare', { id, ref: a.ref });
     const r = await helperCall('saved_login.pick', {
       window: helperWindow({ ...place.window, activeTabTitle: place.title }),
@@ -887,6 +899,7 @@ async function dialogNews(action) {
       ...(d.handled?.saved ? { saved: d.handled.saved, bytes: d.handled.bytes } : {}),
       ...(d.handled?.error ? { error: d.handled.error.message } : {}),
       ...(!d.handled ? { waiting: true } : {}),
+      ...(d.unclaimed ? { possiblyAnotherAgents: true } : {}),
     })),
   };
 }
@@ -937,7 +950,7 @@ async function realClick(session, a) {
   touch(session, id);
   const before = await tabInfo(id);
   const { r, news } = await expectDialogs(session, id, async () => {
-    await extRequest('tabs.activate', { id, focusWindow: true });
+    await extRequest('tabs.activate', { id, focusWindow: false }); // the tab in front of its window; the helper brings the window
     const place = await extRequest('page.rect', { id, ref: a.ref });
     // The mouse lands wherever the tab's place is on screen, so it must be the tab showing in its window
     if (place.tabActive === false) throw new ToolError('NOT_VISIBLE', `${tabRef(id)} could not be brought to the front of its window, so the mouse was not used.`);
