@@ -1111,7 +1111,9 @@ function onClient(socket) {
         if (code === 'INTERNAL' || !error.code) log('tool failed', message.tool, error.stack);
         reply = { type: 'result', id: message.id, ok: false, error: { code, detail: error.detail ?? error.message }, ...(error.data ? { data: error.data } : {}) };
       }
-      log('call', session, message.tool, reply.ok ? 'ok' : reply.error.code, `${Date.now() - started} ms`, ...(reply.ok && reply.data?.how ? [`how ${reply.data.how}`] : []));
+      log('call', session, message.tool, reply.ok ? 'ok' : reply.error.code, `${Date.now() - started} ms`,
+        ...(reply.ok && reply.data?.how ? [`how ${reply.data.how}`] : []),
+        ...(!reply.ok && reply.error.detail ? [String(reply.error.detail).slice(0, 600)] : []));
       sendLine(socket, reply);
     }
   }, line => log('pipe line was not JSON', line.slice(0, 200)));
