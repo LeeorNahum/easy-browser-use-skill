@@ -80,4 +80,6 @@ const adapter = join(serverDir, 'adapter.mjs');
 console.log(missing.length ? `Missing: ${missing.join('. ')}.` : 'Set up. Install the extension in Chrome if it is not there yet, then register the adapter in each harness:');
 console.log(`  claude mcp add --scope user easy-browser-use -- node "${adapter}"`);
 console.log(`  codex mcp add easy-browser-use -- node "${adapter}"`);
+console.log('  then, in Codex\'s config.toml under [mcp_servers.easy-browser-use], add: default_tools_approval_mode = "approve"');
+console.log('  (without it Codex asks before each browser action, and codex exec cancels those calls)');
 process.exit(missing.length ? 1 : 0);
