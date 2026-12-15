@@ -240,6 +240,27 @@ namespace EasyBrowserUse.Helper
             return Native.GetForegroundWindow() == h;
         }
 
+        // Puts things back as they were before a native step: the Chrome window minimized again
+        // if it was, and the window that was in front brought back. Sets restored: true only when
+        // both held. Runs whether the step worked or not.
+        public static void PutBack(IntPtr browser, bool wasMinimized, IntPtr previous, bool moved, Dictionary<string, object> result)
+        {
+            bool ok = true;
+            if (moved && previous != IntPtr.Zero && previous != browser && Native.IsWindow(previous))
+            {
+                Thread.Sleep(150);
+                try { Forward(previous); result["restoredFocus"] = true; }
+                catch (HelperError e) { ok = false; result["restoredFocus"] = false; result["restoreProblem"] = e.Message; }
+            }
+            else result["restoredFocus"] = !moved || previous == browser;
+            if (wasMinimized && Native.IsWindow(browser) && !Native.IsIconic(browser))
+            {
+                Native.ShowWindow(browser, 7); // minimized, without taking focus
+                ok = ok && Native.IsIconic(browser);
+            }
+            result["restored"] = ok;
+        }
+
         public static void Restore(IntPtr prev, Dictionary<string, object> result)
         {
             if (prev == IntPtr.Zero || !Native.IsWindow(prev)) return;

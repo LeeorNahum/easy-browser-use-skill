@@ -40,6 +40,8 @@ namespace EasyBrowserUse.Helper
             var result = new Dictionary<string, object>();
             result["window"] = Windows.Describe(browser);
             IntPtr previous = IntPtr.Zero;
+            bool wasMinimized = Native.IsIconic(browser);
+            bool movedIt = false;
             var started = Program.NowMs();
             if (!(req.ContainsKey("field") && req["field"] is Dictionary<string, object>))
                 throw new HelperError("INVALID_ARGUMENT", "saved_login.pick needs field, the field's rect from page.rect");
@@ -57,6 +59,7 @@ namespace EasyBrowserUse.Helper
                     previous = Native.GetForegroundWindow();
                     bool moved = Focus.Forward(browser);
                     result["broughtForward"] = moved;
+                    movedIt = movedIt || moved;
                     if (!moved) previous = IntPtr.Zero;
                     // A window that was minimized has moved, so place the field again
                     point = FieldPoint(req, browser);
@@ -131,6 +134,7 @@ namespace EasyBrowserUse.Helper
                     var prev = Native.GetForegroundWindow();
                     bool moved = Focus.Forward(browser);
                     result["broughtForward"] = moved;
+                    movedIt = movedIt || moved;
                     if (moved) previous = prev;
                 }
                 for (int step = 0; step < 30; step++)
@@ -157,7 +161,7 @@ namespace EasyBrowserUse.Helper
             }
             finally
             {
-                if (restore && previous != IntPtr.Zero) Focus.Restore(previous, result);
+                if (restore) Focus.PutBack(browser, wasMinimized, previous, movedIt, result);
             }
         }
 
@@ -327,6 +331,7 @@ namespace EasyBrowserUse.Helper
             int[] point = null;
             var result = new Dictionary<string, object>();
             IntPtr previous = Native.GetForegroundWindow();
+            bool wasMinimized = Native.IsIconic(browser);
             bool moved = false;
             try
             {
@@ -345,8 +350,7 @@ namespace EasyBrowserUse.Helper
             finally
             {
                 // restoredFocus is true when focus went back to the window that was in front
-                if (restore && moved) { Thread.Sleep(150); Focus.Restore(previous, result); result["restoredFocus"] = result.ContainsKey("restoredFocus") && !(result["restoredFocus"] is bool); }
-                else result["restoredFocus"] = !moved;
+                if (restore) Focus.PutBack(browser, wasMinimized, previous, moved, result);
             }
         }
     }
