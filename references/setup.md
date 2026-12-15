@@ -30,7 +30,11 @@ default_tools_approval_mode = "approve"
 
 Other MCP clients use the same stdio command, `node` with the full path to `server\adapter.mjs` as its argument. The adapter starts the shared server on demand. A tab call opens Chrome if closed.
 
-After updating the files in place, open `chrome://extensions` and reload Easy Browser Use. Restarting Chrome can leave the previous background script running. Call `status` and check that the extension and page script builds match when both are shown.
+## Update in place
+
+Wait for other agents to finish their browser work. Reload Easy Browser Use in `chrome://extensions`. Reloading the extension alone can leave the old shared server running.
+
+If the server was running during the update, look up its `pid` in `%LOCALAPPDATA%\easy-browser-use\v3\server.json`. Verify that the process runs this installation's `server\server.mjs` before stopping it. The clients reconnect automatically. Reload the tools in your harness and call `status`. Check the server and extension builds against the installed files. The server may show a version instead of a commit.
 
 ## Check the connection
 
