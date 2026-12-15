@@ -56,7 +56,7 @@ export const tools = {
   },
   click: {
     title: 'Click an element',
-    description: `Click a page control. ${files} ${login} Check the result with read_page or wait_for before clicking again.`,
+    description: `Click a page control. If the result reports a saved file, move it to its destination. ${files} ${login} Check the result with read_page or wait_for before clicking again.`,
     args: { tab, ref },
   },
   fill: {
@@ -66,7 +66,7 @@ export const tools = {
   },
   press_key: {
     title: 'Press a key',
-    description: `Send a key or shortcut to the page. Chrome's saved login menu is outside the page. ${login}`,
+    description: `Send a key or shortcut to the page. Keys sent here cannot select a saved login or answer a Chrome dialog. ${login}`,
     args: { tab, key: 'Key or key combination.', ref: 'Target element. Omit for the focused element.' },
   },
   scroll: {
@@ -77,7 +77,7 @@ export const tools = {
   screenshot: {
     title: 'Capture a visible tab',
     description: 'Capture the visible part of the active tab in its window as a PNG. For a background tab, use read_page or bring it forward with focus_tab first.',
-    args: { tab, path: 'Full path for the PNG.' },
+    args: { tab, path: 'Full path for the PNG. Omit to save in the server screenshots folder.' },
   },
   wait_for: {
     title: 'Wait for a change',
@@ -112,35 +112,37 @@ export const tools = {
   },
   status: {
     title: 'Check the Chrome connection',
-    description: `Check the server, Chrome extension and desktop helper when a connection fails. ${route}`,
+    description: `Check the server, Chrome extension and desktop helper when a connection fails.`,
     args: {},
   },
 }
 
 const check = 'Check the tab and any expected file before repeating the action.'
 const fresh = 'Use read_page or find on the same tab for a current reference.'
-const setup = 'Run status and follow the setup instructions for the missing part.'
+const setup = 'Check status and the outcome of the action before retrying.'
 const issue = (message, hint) => ({ message, hint })
 
 export const errors = {
   CHROME_NOT_RUNNING: issue('Chrome did not start.', 'Open the usual Chrome profile and run status.'),
-  EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Check that Easy Browser Use is enabled in the usual Chrome profile and rerun setup if the host is missing.'),
-  HELPER_UNAVAILABLE: issue('The desktop helper is unavailable.', 'Check the helper log and run status before trying a native dialog again.'),
+  EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Enable Easy Browser Use in the usual Chrome profile and check the connection in Setup.'),
+  HELPER_UNAVAILABLE: issue('The desktop helper is unavailable.', 'Check %LOCALAPPDATA%\\easy-browser-use\\v3\\helper.log and run status again.'),
   SERVER_UNAVAILABLE: issue('The shared server did not start or respond.', 'Check server.log and the registered adapter path in Setup.'),
   SERVER_RESTARTED: issue('The server restarted during the call. The action may have run.', check),
   TAB_NOT_FOUND: issue('That tab is gone.', 'Use list_tabs to locate the page again.'),
-  TAB_NOT_OWNED: issue('This session does not own that tab.', 'Use list_tabs to find your own tabs. Leave other agents\' tabs open.'),
+  TAB_NOT_OWNED: issue('This session does not own that tab.', 'Check list_tabs. Use user_tab only for a specific tab the user asked to close. Leave other agents\' tabs open.'),
   PAGE_NOT_SCRIPTABLE: issue('Chrome blocks page access here.', 'Open the regular website or use the original file.'),
   ELEMENT_NOT_FOUND: issue('No element matches that reference on this tab.', fresh),
   ELEMENT_STALE: issue('The page changed and the reference expired.', fresh),
   NOT_INTERACTABLE: issue('The control is unavailable.', 'Use read_page to identify and clear any obstruction or wait for the control to become enabled.'),
   NAVIGATION_FAILED: issue('The page failed to load.', 'Check the URL and use read_page to see where the tab landed.'),
   TIMEOUT: issue('The call timed out. The action may have run.', check),
+  FETCH_FAILED: issue('The page could not fetch the file.', 'Use download with the link reference on the signed-in page.'),
+  NOT_A_LINK: issue('The control has no direct link.', 'Use download with the reference to the export control.'),
   DOWNLOAD_FAILED: issue('The download could not be confirmed.', 'Check the destination and any Save As prompt before trying download again.'),
   NOT_FILE_INPUT: issue('That element does not accept files.', 'Use upload with the file input or the button that opens the picker.'),
   UPLOAD_FAILED: issue('The attachment could not be confirmed.', 'Check the file paths and read the form before trying upload again.'),
-  DIALOG_UNANSWERED: issue('A file dialog is still open.', 'Use download with a folder for Save As or upload with paths for Open. Omit ref and url.'),
-  SAVED_LOGIN_NOT_FOUND: issue('Chrome did not offer that login.', 'Check the account and field or use the site\'s account chooser. Never read or type a password.'),
+  DIALOG_UNANSWERED: issue('The file dialog could not be answered.', 'If still open, use download with a folder for Save As or upload with paths for Open. Omit ref and url.'),
+  SAVED_LOGIN_NOT_FOUND: issue('Chrome did not offer that login.', 'Check the account and field or use the site\'s account chooser. If only the user can sign in, use focus_tab and wait_for.'),
   SAVED_LOGIN_AMBIGUOUS: issue('More than one saved login matches.', 'Pass the exact account shown for the intended login.'),
   DESKTOP_BUSY: issue('Another desktop action is in progress.', 'Wait for it to finish and check the current prompt before retrying.'),
   NOT_VISIBLE: issue('The tab is not visible in its window.', 'Use read_page or call focus_tab before screenshot.'),
@@ -158,6 +160,76 @@ export function errorText(code, detail) {
   return [`${line(code) || 'INTERNAL'}: ${message}`, extra, hint].filter(Boolean).join(' ')
 }
 
+const heading = ({ tab, title, url }) => [tab, line(title), line(url)].filter(Boolean).join(' | ')
+const saved = ({ path, bytes }) => `Saved ${path} (${bytes} ${bytes === 1 ? 'byte' : 'bytes'}).`
+const ownerLabels = { yours: 'yours', agent: 'another agent', left: 'disconnected agent', user: 'user' }
+
+function fileDialog({ kind, title, saved, error }) {
+  if (saved) return `Save As reported ${saved}. Check the file before downloading again.`
+  const name = line(title) || (kind === 'open' ? 'Open' : 'Save As')
+  const next = kind === 'open' ? 'use upload with paths and no ref' : 'use download with a folder and no ref or url'
+  return `${name}: ${line(error) || 'Check whether this dialog is still open.'} If it belongs to this tab, ${next}.`
+}
+
+function action(verb) {
+  return ({ tab, effect, dialogs = [], fields }) => {
+    const outcome = typeof effect === 'string' ? effect : effect?.type
+    const summary = fields ? `Set ${fields.length} ${fields.length === 1 ? 'field' : 'fields'}` : verb
+    const lines = [`${tab}: ${summary}.`]
+    if (outcome) lines.push(line(outcome))
+    if (dialogs.length) lines.push(...dialogs.map(fileDialog))
+    else if (/download|picker|dialog/i.test(outcome)) lines.push('Check the file or browser_prompts before repeating the action.')
+    return lines.join(' ')
+  }
+}
+
+function status({ server, chrome, extension, helper, agents, missing = [], dialogs = [] }) {
+  const parts = [`Easy Browser Use ${server.version}`]
+  if (chrome.running) parts.push('Chrome running')
+  if (extension.connected) parts.push(`extension ${extension.version} connected`)
+  if (helper.running) parts.push('desktop helper running')
+  parts.push(`${agents} ${agents === 1 ? 'session' : 'sessions'}`)
+  const advice = missing.map(line)
+  if (chrome.running && !extension.connected) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
+  if (!helper.running) advice.push(errors.HELPER_UNAVAILABLE.hint)
+  return [...advice, parts.join(', ') + '.', ...dialogs.map(fileDialog)].join(' ')
+}
+
 export const results = {
-  downloadSaved: ({ path, bytes }) => `Saved ${path} (${bytes} bytes).`,
+  list_tabs: ({ windows }) => windows.map(w => [
+    [w.window, w.focused && 'focused', w.state].filter(Boolean).join(' '),
+    ...w.tabs.map(t => [
+      `${t.position}. ${t.tab}`, t.active && 'active', t.pinned && 'pinned',
+      ownerLabels[t.owner], line(t.title), line(t.url),
+    ].filter(Boolean).join(' | ')),
+  ].join('\n')).join('\n') || 'No Chrome windows. Use open_tab to start.',
+  open_tab: data => `Opened ${data.tab} in ${data.window} at position ${data.position}. ${line(data.url)}`,
+  close_tab: ({ closed }) => `Closed ${closed}.`,
+  keep_tab: ({ tab }) => `${tab} will stay open for the user.`,
+  focus_tab: ({ tab }) => `Brought ${tab} forward.`,
+  navigate: heading,
+  read_page: data => [
+    heading(data), data.text || 'No page text returned.',
+    data.truncated && 'More content available. Narrow the scope or increase max_chars.',
+  ].filter(Boolean).join('\n'),
+  find: ({ tab, matches }) => [
+    tab, ...matches.map(m => `[${m.ref}] ${line(m.role)} ${line(m.name)}`),
+    !matches.length && 'No matches. Check the wording with read_page.',
+  ].filter(Boolean).join('\n'),
+  click: action('Clicked'),
+  fill: action('Filled'),
+  press_key: action('Sent key'),
+  scroll: action('Scrolled'),
+  screenshot: data => `${data.tab}: ${saved(data)}`,
+  wait_for: data => data.fired
+    ? [`Matched ${line(data.what) || 'the requested condition'}.`, heading(data)].filter(Boolean).join(' ')
+    : `Still waiting after ${data.waited_s} s. Continue with wait_for ${JSON.stringify({ watch: data.watch })}.`,
+  download: saved,
+  downloadSaved: saved,
+  upload: ({ tab, attached }) => `${tab}: Selected ${attached} ${attached === 1 ? 'file' : 'files'}. Wait for the site to finish uploading before submitting.`,
+  sign_in_with_saved_login: ({ tab, picked }) => `${tab}: Selected ${line(picked) || 'the saved login'}. Check the account, submit if needed and verify sign-in.`,
+  browser_prompts: ({ pressed, title, prompts = [] }) => pressed
+    ? `Pressed ${line(pressed)}${title ? ' in ' + line(title) : ''}. Check the result.`
+    : prompts.map(p => [line(p.title || p.kind), line(p.text), p.buttons?.map(line).join(' / ')].filter(Boolean).join(' | ')).join('\n') || 'No Chrome prompts found.',
+  status,
 }
