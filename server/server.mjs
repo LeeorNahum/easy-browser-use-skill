@@ -499,7 +499,10 @@ const handlers1 = {
     return { tab: tabRef(id), ...(await extRequest('page.find', { id, query: a.query })) };
   },
 
-  async click(session, a) { return act(session, a, { action: 'click', ref: a.ref }); },
+  async click(session, a) {
+    if (a.real === true) return realClick(session, a);
+    return act(session, a, { action: 'click', ref: a.ref });
+  },
   async press_key(session, a) { return act(session, a, { action: 'press', ref: a.ref, key: a.key }); },
   async scroll(session, a) { return act(session, a, { action: 'scroll', ref: a.ref, direction: a.direction ?? 'down' }, { takeOver: false }); },
 
@@ -814,6 +817,38 @@ async function expectDialogs(session, id, run) {
     return { r, news: win ? news : { ...news, dialogsWatched: false } };
   };
   return win ? withWindowLock(win.windowId, go) : go();
+}
+
+// A click with the real mouse, for controls that refuse a scripted click. Its window has to come forward and the
+// mouse is used for a moment, so the result says so. What the page then shows is reported as observed, never as a
+// verdict on whether the click worked.
+async function realClick(session, a) {
+  const id = parseTab(a.tab);
+  touch(session, id);
+  const before = await tabInfo(id);
+  const { r, news } = await expectDialogs(session, id, async () => {
+    await extRequest('tabs.activate', { id, focusWindow: true });
+    const place = await extRequest('page.rect', { id, ref: a.ref });
+    const done = await helperCall('input.click', {
+      window: { ...place.window, activeTabTitle: place.title },
+      target: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
+    }, 20000);
+    await sleep(800); // let the page answer before looking
+    const after = await tabInfo(id);
+    const effect = { did: 'real click', windowBroughtForward: true };
+    if (after && before && (after.url !== before.url)) effect.navigated = { url: after.url, title: after.title };
+    else if (after && before && after.title !== before.title) effect.title = after.title;
+    return { effect, ...(done.restoredFocus ? { focusRestored: true } : {}) };
+  });
+  return { tab: tabRef(id), real: true, ...r, ...news };
+}
+
+async function tabInfo(id) {
+  try {
+    const { windows = [] } = await extRequest('tabs.list', {}, 5000);
+    for (const w of windows) for (const t of w.tabs ?? []) if (t.id === id) return { url: t.url, title: t.title };
+  } catch {}
+  return undefined;
 }
 
 async function act(session, a, params, { takeOver = true } = {}) {

@@ -17,7 +17,7 @@ const specs = {
   navigate: { args: { tab, url: str, action: { type: 'string', enum: ['back', 'forward', 'reload'] } }, required: ['tab'], openWorld: true },
   read_page: { args: { tab, mode: { type: 'string', enum: ['snapshot', 'text'] }, scope: ref, max_chars: { type: 'integer', minimum: 200 } }, required: ['tab'], readOnly: true },
   find: { args: { tab, query: str }, required: ['tab', 'query'], readOnly: true },
-  click: { args: { tab, ref }, required: ['tab', 'ref'], openWorld: true },
+  click: { args: { tab, ref, real: bool }, required: ['tab', 'ref'], openWorld: true },
   fill: {
     args: {
       tab,
