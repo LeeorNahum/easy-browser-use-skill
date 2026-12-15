@@ -125,7 +125,7 @@ const issue = (message, hint) => ({ message, hint })
 export const errors = {
   CHROME_NOT_RUNNING: issue('Chrome did not start.', 'Open the usual Chrome profile and run status.'),
   EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Enable Easy Browser Use in the usual Chrome profile and check the connection in Setup.'),
-  HELPER_UNAVAILABLE: issue('The desktop helper is unavailable.', 'Check %LOCALAPPDATA%\\easy-browser-use\\v3\\helper.log and run status again.'),
+  HELPER_UNAVAILABLE: issue('The desktop helper is unavailable.', 'Check server.log for the startup error, fix it and run status again. See Setup for the log folder.'),
   SERVER_UNAVAILABLE: issue('The shared server did not start or respond.', 'Check server.log and the registered adapter path in Setup.'),
   SERVER_RESTARTED: issue('The server restarted during the call. The action may have run.', check),
   TAB_NOT_FOUND: issue('That tab is gone.', 'Use list_tabs to locate the page again.'),
