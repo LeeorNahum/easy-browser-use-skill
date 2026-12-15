@@ -74,7 +74,8 @@ export class HelperClient {
         this.restarts.push(Date.now());
         // It comes back by itself, sooner after a rare exit and slower when it keeps failing
         const recent = this.restarts.filter(t => Date.now() - t < 60000).length;
-        if (!this.stopped) setTimeout(() => this.start().catch(() => {}), Math.min(1000 * 2 ** (recent - 1), 30000));
+        // A helper that cannot be built on this computer (no compiler) is not retried, since it cannot succeed
+        if (!this.stopped && !this.lastError?.startsWith('NO_COMPILER')) setTimeout(() => this.start().catch(() => {}), Math.min(1000 * 2 ** (recent - 1), 30000));
       });
     });
     this.ready.catch(() => {});

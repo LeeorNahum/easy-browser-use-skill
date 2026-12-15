@@ -273,7 +273,7 @@ function sameWindow(helperWindow, win) {
 
 const describeWindow = w => {
   const active = (w.tabs ?? []).find(t => t.active);
-  return { windowId: w.id, left: w.left, top: w.top, width: w.width, height: w.height, state: w.state, activeTabTitle: active?.title };
+  return { windowId: w.id, left: w.left, top: w.top, width: w.width, height: w.height, state: w.state, activeTabTitle: active?.title, tabs: (w.tabs ?? []).map(t => t.title ?? '') };
 };
 
 // Which Chrome window (the extension's id) owns a dialog, read fresh at the moment it appears, since other agents'
@@ -405,7 +405,8 @@ async function windowOf(id) {
 }
 
 // The helper takes a window as its own id, or as bounds and a title. Its own id is better when a dialog gave one.
-const helperWindow = win => ({ left: win.left, top: win.top, width: win.width, height: win.height, activeTabTitle: win.activeTabTitle });
+// The tab titles in tab-bar order let the helper tell apart windows with the same title and bounds
+const helperWindow = win => ({ left: win.left, top: win.top, width: win.width, height: win.height, activeTabTitle: win.activeTabTitle, ...(win.tabs ? { tabs: win.tabs } : {}) });
 
 async function helperCall(op, params, timeoutMs = 20000) {
   const answer = await helper.request(op, params, timeoutMs);
@@ -788,7 +789,7 @@ const handlers2 = {
     await extRequest('tabs.activate', { id, focusWindow: false });
     const place = await extRequest('login.prepare', { id, ref: a.ref });
     const r = await helperCall('saved_login.pick', {
-      window: helperWindow({ ...place.window, activeTabTitle: place.title }),
+      window: helperWindow({ ...place.window, activeTabTitle: place.title, tabs: (await windowOf(id).catch(() => undefined))?.tabs }),
       field: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
       ...(a.account ? { account: a.account } : {}),
     }, 30000);
@@ -962,7 +963,7 @@ async function realClick(session, a) {
     let done;
     const request = {
       // Only bounds and title: the helper reads an `id` as its own window handle, and Chrome's ids are not those
-      window: helperWindow({ ...place.window, activeTabTitle: place.title }),
+      window: helperWindow({ ...place.window, activeTabTitle: place.title, tabs: (await windowOf(id).catch(() => undefined))?.tabs }),
       target: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
     };
     log('real click asks the helper', request);
