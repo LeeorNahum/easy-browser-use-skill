@@ -1,45 +1,46 @@
 # Setup
 
-Use Chrome 120 or later on Windows with Node.js 20 or later. You need a complete copy of Easy Browser Use, including the `extension`, `server` and `helper` folders. Keep it where you register it. If you received only the instructions, get the matching release of [Easy Browser Use](https://github.com/LeeorNahum/easy-browser-use-skill) first.
+Easy Browser Use needs Windows, Chrome 120 or later and Node.js 20 or later. It installs once per Windows user, into `%LOCALAPPDATA%\easy-browser-use\app`. Its logs and other state sit beside that folder.
 
-## Connect Chrome
+Each command below has two routes. The first runs from GitHub and works with only these instructions. It also needs Git. The second runs from a copy of the skill on disk, where `<skill-root>` is the folder holding `SKILL.md`.
 
-From the folder containing `SKILL.md`, run this in PowerShell to register the connection between Chrome and the server for the current Windows user.
-
-```powershell
-node .\server\setup.mjs
-```
-
-In the user's everyday Chrome profile, open `chrome://extensions`, turn on Developer mode and choose **Load unpacked**. Select the `extension` folder beside `SKILL.md`. Check that Easy Browser Use is enabled and has access to the site.
-
-## Register the tools
-
-Run the first line in PowerShell from the same folder, then the line for each harness you use.
+## Install
 
 ```powershell
-$adapter = (Resolve-Path .\server\adapter.mjs).Path
-claude mcp add --scope user easy-browser-use -- node "$adapter"
-codex mcp add easy-browser-use -- node "$adapter"
+npx --yes github:LeeorNahum/easy-browser-use-skill install
+node <skill-root>\server\setup.mjs install
 ```
 
-For Codex, open `config.toml` in the Codex home folder (normally `~\.codex`). Add this line inside the existing `[mcp_servers.easy-browser-use]` section. It lets Codex run this server's tools without a prompt, including in `codex exec`.
+This copies the extension, server and desktop helper into the installed folder and connects Chrome to the server. It also registers the tools in Claude Code and in Codex when their commands are on PATH. Codex runs them without asking for approval. Running it again is safe. It replaces registrations that point elsewhere and restarts what still runs the old files.
 
-```toml
-default_tools_approval_mode = "approve"
+It ends with a short report. While the extension is not connected, the report names the one step that needs a person, or an agent that can use the desktop. In the everyday Chrome profile, open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and select `%LOCALAPPDATA%\easy-browser-use\app\extension`.
+
+Then reload the tools in the harness or start a new session. Call `status`, then `list_tabs`, and look for a tab from the everyday profile. A tool list alone only shows that the tools can start.
+
+Another MCP client runs `node` with the full path to `%LOCALAPPDATA%\easy-browser-use\app\server\adapter.mjs` as its argument, over stdio.
+
+## Updates
+
+The installed server checks GitHub for a newer version when it starts and every few hours. It installs one once no browser call is running, reloads the extension and restarts. Agents reconnect on their own. `status` gives the installed version, and when an update failed, the reason. A failed update leaves the installed version in place, and `update.log` in `%LOCALAPPDATA%\easy-browser-use` has the details. Running the install again also brings the installed copy up to the version it runs from.
+
+## Check
+
+```powershell
+npx --yes github:LeeorNahum/easy-browser-use-skill check
+node <skill-root>\server\setup.mjs check
 ```
 
-Other MCP clients use the same stdio command, `node` with the full path to `server\adapter.mjs` as its argument. The adapter starts the shared server on demand. A tab call opens Chrome if closed.
+This changes nothing. It names what is missing, one line each, including whether the extension is connected.
 
-## Update in place
+- **Tools missing in the harness.** Run the install, then reload the tools in that harness.
+- **Extension not connected.** Check that Chrome runs the everyday profile and that Easy Browser Use is listed and turned on in `chrome://extensions`.
+- **Desktop helper unavailable.** Page tools still run. Real mouse clicks, saved logins, file dialogs and Chrome prompts need it. `status` gives the reason, and `server.log` and `helper.log` in `%LOCALAPPDATA%\easy-browser-use` give the details.
 
-Wait for other agents to finish their browser work. Reload Easy Browser Use in `chrome://extensions`. Reloading the extension alone can leave the old shared server running.
+## Uninstall
 
-If the server was running during the update, look up its `pid` in `%LOCALAPPDATA%\easy-browser-use\v3\server.json`. Verify that the process runs this installation's `server\server.mjs` before stopping it. The clients reconnect automatically. Reload the tools in your harness and call `status`. Check the server and extension builds against the installed files. The server may show a version instead of a commit.
+```powershell
+npx --yes github:LeeorNahum/easy-browser-use-skill uninstall
+node <skill-root>\server\setup.mjs uninstall
+```
 
-## Check the connection
-
-Run `node .\server\setup.mjs --check` to check registration without changing it. Reload MCP tools or start a new session. Call `status`, then `list_tabs` and check for a tab in the everyday profile. A tool list alone only shows that the adapter can start.
-
-- **Tools missing.** Run `claude mcp get easy-browser-use` or `codex mcp get easy-browser-use` and check the adapter path. Reload the tools in the harness that lost them.
-- **Extension disconnected or familiar tabs missing.** Check the profile and extension in Chrome. If you moved the files, rerun setup from the new location, update the adapter path and reload the extension.
-- **Desktop helper unavailable.** Page tools can still run. For real mouse clicks, saved logins, file dialogs and Chrome prompts, check `status` and `server.log` for the startup error. Additional details may appear in `helper.log`. Both logs use the server's state folder, normally `%LOCALAPPDATA%\easy-browser-use\v3`.
+Let other agents finish their browser work first. When the extension is connected, it removes itself from Chrome. The uninstall then stops the server and helper, removes the registrations with Chrome, Claude Code and Codex, and deletes `%LOCALAPPDATA%\easy-browser-use`. Its report names anything left for a person. When the extension was not connected, for example, that means removing Easy Browser Use in `chrome://extensions`.
