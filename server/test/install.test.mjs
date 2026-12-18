@@ -708,7 +708,7 @@ test('setup explains its commands, and names an unknown argument before pointing
   const wrong = await setup(process.env, 'instal');
   assert.equal(wrong.code, 2);
   const used = `node "${join(serverDir, 'setup.mjs')}"`;
-  assert.ok(help.out.startsWith(`Usage: ${used} [install | check | uninstall | call [<tool> name=value ... | <tool> @file.json]]`), help.out);
+  assert.ok(help.out.startsWith(`Usage: ${used} [install | check | uninstall | call [<tool> name=value ... | <tool> --json file]]`), help.out);
   assert.equal(wrong.out.trim(), `Unknown argument: instal. Run ${used} --help for the commands.`);
   const npx = await setup({ ...process.env, npm_command: 'exec' }, 'instal');
   assert.equal(npx.out.trim(), 'Unknown argument: instal. Run npx --yes github:LeeorNahum/easy-browser-use-skill --help for the commands.');
@@ -734,14 +734,24 @@ test('call makes one tool call through the installed copy, reading name=value by
   for (const [tool, pairs] of [['open_tab', ['focus=yes']], ['wait_for', ['timeout_s=5s']], ['navigate', ['action=up']], ['open_tab', ['nope=1']], ['fill', ['fields=x']], ['nope', []], ['open_tab', ['url=a', 'url=b']]]) {
     assert.ok(argumentsOf(tool, pairs).problem, `${tool} ${pairs.join(' ')} is refused`);
   }
-  const file = join(t.dir, 'fill.json');
-  writeFileSync(file, '\uFEFF' + JSON.stringify({ tab: 't1', fields: [{ ref: 'e1', value: 'Ada' }] }));
-  assert.deepEqual(argumentsOf('fill', [`@${file}`]).args, { tab: 't1', fields: [{ ref: 'e1', value: 'Ada' }] });
+  // A JSON file in UTF-8 with a mark, or in UTF-16 as Windows PowerShell 5.1 writes it, checked like name=value
+  const fill = { tab: 't1', fields: [{ ref: 'e1', value: 'Ada' }] };
+  const utf8 = join(t.dir, 'fill-utf8.json');
+  writeFileSync(utf8, '\uFEFF' + JSON.stringify(fill));
+  assert.deepEqual(argumentsOf('fill', ['--json', utf8]).args, fill);
+  const utf16 = join(t.dir, 'fill-utf16.json');
+  writeFileSync(utf16, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(JSON.stringify(fill), 'utf16le')]));
+  assert.deepEqual(argumentsOf('fill', ['--json', utf16]).args, fill);
+  for (const bad of [{ url: 'https://a/', focus: 'False' }, { url: 'https://a/', nope: 1 }, { url: 1 }]) {
+    const file = join(t.dir, 'bad.json');
+    writeFileSync(file, JSON.stringify(bad));
+    assert.ok(argumentsOf('open_tab', ['--json', file]).problem, JSON.stringify(bad));
+  }
   const catalog = await setup(t.env, 'call');
   assert.equal(catalog.code, 0);
   assert.match(catalog.out, /^open_tab: /m);
   assert.match(catalog.out, /^    paths: a list, by repeating the name/m);
-  for (const bad of [['call', 'read_page', 'tab'], ['call', 'open_tab', 'url=x', 'focus=maybe'], ['call', 'list_tabs', '@missing.json']]) {
+  for (const bad of [['call', 'read_page', 'tab'], ['call', 'open_tab', 'url=x', 'focus=maybe'], ['call', 'list_tabs', '--json', 'missing.json']]) {
     const r = await setup(t.env, ...bad);
     assert.equal(r.code, 2, `${bad.join(' ')}: ${r.out}`);
     assert.match(r.out, /--help for how call takes arguments/);

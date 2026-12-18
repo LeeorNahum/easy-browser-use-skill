@@ -45,14 +45,15 @@ export async function callTool(tool, args) {
   try {
     const start = await request(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'command line', version: '1' } }, START_MS, 'its start');
     if (start.failed) return { ok: false, text: start.failed };
-    if (start.error || !start.result) return { ok: false, text: `The easy-browser-use adapter refused to start: ${start.error?.message ?? 'no answer'}. Run check.` };
+    if (!start || typeof start !== 'object' || start.error || !start.result) return { ok: false, text: `The easy-browser-use adapter refused to start: ${start.error?.message ?? 'no answer'}. Run check.` };
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
     const answer = await request(2, 'tools/call', { name: tool, arguments: args }, CALL_MS, tool);
     if (answer.failed) return { ok: false, text: answer.failed };
-    if (answer.error) return { ok: false, text: answer.error.message ?? 'The call was refused.' };
-    const text = (answer.result?.content ?? []).filter(c => c.type === 'text').map(c => c.text).join('\n');
-    if (!answer.result || !text) return { ok: false, text: `The easy-browser-use adapter answered ${tool} with nothing readable. Run check.` };
-    return { ok: !answer.result.isError, text };
+    if (answer.error) return { ok: false, text: String(answer.error.message ?? 'The call was refused.') };
+    const content = Array.isArray(answer.result?.content) ? answer.result.content : [];
+    const text = content.filter(c => c && c.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n');
+    if (!text) return { ok: false, text: `The easy-browser-use adapter answered ${tool} with nothing readable. Run check.` };
+    return { ok: answer.result.isError !== true, text };
   } finally {
     child.stdin.end();
     setTimeout(() => child.kill(), 2000).unref();
@@ -69,46 +70,73 @@ export function toolCatalog() {
   }).join('\n\n');
 }
 
-const typeLabel = s => s.enum ? `one of ${s.enum.join(', ')}` : s.type === 'array' ? (s.items?.type === 'string' ? 'a list, by repeating the name' : 'only through a JSON file, @path') : s.type === 'integer' ? 'a whole number' : s.type === 'boolean' ? 'true or false' : 'text';
+const typeLabel = s => s.enum ? `one of ${s.enum.join(', ')}` : s.type === 'array' ? (s.items?.type === 'string' ? 'a list, by repeating the name' : 'only through a JSON file, --json path') : s.type === 'integer' ? 'a whole number' : s.type === 'boolean' ? 'true or false' : 'text';
+
+// Whether a value fits what the tool declares for that argument. Undefined when it fits, otherwise the problem.
+function misfit(name, value, declared) {
+  const { type } = declared;
+  if (type === 'boolean') return typeof value === 'boolean' ? undefined : `${name} takes true or false.`;
+  if (type === 'integer') return Number.isInteger(value) ? undefined : `${name} takes a whole number.`;
+  if (type === 'array') {
+    if (!Array.isArray(value) || !value.length) return `${name} takes a list.`;
+    if (declared.items?.type === 'string') return value.every(v => typeof v === 'string') ? undefined : `${name} takes a list of text.`;
+    return value.every(v => v && typeof v === 'object' && !Array.isArray(v)) ? undefined : `${name} takes a list of objects.`;
+  }
+  if (typeof value !== 'string') return `${name} takes text.`;
+  if (declared.enum && !declared.enum.includes(value)) return `${name} takes one of ${declared.enum.join(', ')}.`;
+  return undefined;
+}
+
+// A JSON file as Windows tools write it: UTF-8 with or without a byte order mark, or UTF-16 with one, which Windows
+// PowerShell 5.1 writes by default
+function readJsonFile(path) {
+  const bytes = readFileSync(path);
+  const text = bytes[0] === 0xff && bytes[1] === 0xfe ? bytes.subarray(2).toString('utf16le')
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? Buffer.from(bytes.subarray(2)).swap16().toString('utf16le')
+    : bytes.toString('utf8').replace(/^\uFEFF/, '');
+  return JSON.parse(text);
+}
 
 // The arguments of a call. name=value pairs, each read as the type the tool declares: text stays text, true or false
 // for a switch, a whole number where one is asked for, and a list by repeating its name (name=a name=b). Arguments that
-// need more, such as fill's fields, come from a JSON file given as @path. Returns { args } or { problem }.
+// need more, such as fill's fields, come from a JSON file given as --json path. Either way every argument must be one
+// the tool has and fit its type. Returns { args } or { problem }.
 export function argumentsOf(tool, pairs) {
   const schema = schemaOf(tool);
   if (!schema) return { problem: `There is no tool named ${tool}. Run call with no tool for the list.` };
-  if (pairs.length === 1 && pairs[0].startsWith('@')) {
-    let value;
-    try { value = JSON.parse(readFileSync(pairs[0].slice(1), 'utf8').replace(/^\uFEFF/, '')); } catch (error) { return { problem: `Could not read the arguments from ${pairs[0].slice(1)}: ${error.message}` }; }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return { problem: `${pairs[0].slice(1)} must hold one JSON object of arguments.` };
-    return { args: value };
+  let args = {};
+  if (pairs[0] === '--json') {
+    if (pairs.length !== 2) return { problem: '--json takes one file path and nothing else.' };
+    try { args = readJsonFile(pairs[1]); } catch (error) { return { problem: `Could not read the arguments from ${pairs[1]}: ${error.message}` }; }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return { problem: `${pairs[1]} must hold one JSON object of arguments.` };
+  } else {
+    for (const pair of pairs) {
+      const at = pair.indexOf('=');
+      if (at < 1) return { problem: `${pair} is not name=value.` };
+      const name = pair.slice(0, at);
+      const raw = pair.slice(at + 1);
+      const declared = schema.args[name];
+      if (!declared) break; // reported below with the rest
+      if (declared.type === 'array') {
+        if (declared.items?.type !== 'string') return { problem: `${name} needs a JSON file: put all the arguments in one JSON object in a file and pass --json and its path.` };
+        (args[name] ??= []).push(raw);
+        continue;
+      }
+      if (Object.hasOwn(args, name)) return { problem: `${name} is given twice.` };
+      args[name] = declared.type === 'boolean' && /^(true|false)$/i.test(raw) ? raw.toLowerCase() === 'true'
+        : declared.type === 'integer' && /^-?\d+$/.test(raw) ? Number(raw)
+        : raw;
+    }
+    for (const pair of pairs) {
+      const name = pair.slice(0, pair.indexOf('='));
+      if (!schema.args[name]) return { problem: `${tool} has no argument named ${name}. Its arguments: ${Object.keys(schema.args).join(', ') || 'none'}.` };
+    }
   }
-  const args = {};
-  for (const pair of pairs) {
-    const at = pair.indexOf('=');
-    if (at < 1) return { problem: `${pair} is not name=value.` };
-    const name = pair.slice(0, at);
-    const raw = pair.slice(at + 1);
+  for (const [name, value] of Object.entries(args)) {
     const declared = schema.args[name];
     if (!declared) return { problem: `${tool} has no argument named ${name}. Its arguments: ${Object.keys(schema.args).join(', ') || 'none'}.` };
-    if (declared.type === 'array') {
-      if (declared.items?.type !== 'string') return { problem: `${name} needs a JSON file: put all the arguments in one JSON object in a file and pass @path.` };
-      (args[name] ??= []).push(raw);
-      continue;
-    }
-    if (name in args) return { problem: `${name} is given twice.` };
-    if (declared.type === 'boolean') {
-      if (!/^(true|false)$/i.test(raw)) return { problem: `${name} takes true or false, not ${raw}.` };
-      args[name] = raw.toLowerCase() === 'true';
-    } else if (declared.type === 'integer') {
-      if (!/^-?\d+$/.test(raw)) return { problem: `${name} takes a whole number, not ${raw}.` };
-      args[name] = Number(raw);
-    } else if (declared.type === 'string' || !declared.type) {
-      if (declared.enum && !declared.enum.includes(raw)) return { problem: `${name} takes one of ${declared.enum.join(', ')}, not ${raw}.` };
-      args[name] = raw;
-    } else {
-      return { problem: `${name} needs a JSON file: put all the arguments in one JSON object in a file and pass @path.` };
-    }
+    const problem = misfit(name, value, declared);
+    if (problem) return { problem };
   }
   return { args };
 }

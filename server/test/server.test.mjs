@@ -1029,7 +1029,9 @@ test('an address without a scheme opens as https, never as a page inside the ext
   assert.equal(extension.log.find(m => m.op === 'tabs.open').params.url, 'https://example.com/x');
   await a.call('navigate', { tab: opened.structuredContent.tab, url: 'example.org' });
   assert.equal(extension.log.find(m => m.op === 'tabs.navigate').params.url, 'https://example.org');
-  await a.call('open_tab', { url: 'about:blank' });
-  assert.equal(extension.log.filter(m => m.op === 'tabs.open')[1].params.url, 'about:blank');
+  for (const [given, opened] of [['about:blank', 'about:blank'], ['localhost:3000/app', 'http://localhost:3000/app'], ['example.test:8443/app', 'https://example.test:8443/app'], ['http://example.com/', 'http://example.com/']]) {
+    await a.call('open_tab', { url: given });
+    assert.equal(extension.log.filter(m => m.op === 'tabs.open').at(-1).params.url, opened, given);
+  }
   a.kill(); extension.stop();
 });

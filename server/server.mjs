@@ -559,11 +559,12 @@ function parseTab(tab) {
 }
 const tabRef = id => `t${id}`;
 
-// An address as the address bar takes it: one without a scheme is an https address, never a path inside the
-// extension, which is what Chrome makes of it otherwise
+// An address as the address bar takes it: one without a scheme is an https address (http for this computer itself),
+// never a path inside the extension, which is what Chrome makes of it otherwise. localhost:3000 has no scheme either.
 function fullAddress(url) {
   const text = String(url ?? '').trim();
-  return /^[a-z][a-z0-9+.-]*:/i.test(text) ? text : `https://${text}`;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) || /^(about|data|blob|mailto|javascript|view-source):/i.test(text)) return text;
+  return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])([:/?#]|$)/i.test(text) ? `http://${text}` : `https://${text}`;
 }
 
 // Acting on a tab (not just reading it) that another agent opened and then left takes it over, so an agent whose

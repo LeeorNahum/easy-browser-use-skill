@@ -13,7 +13,7 @@ const invocation = process.env.npm_command === 'exec'
   ? 'npx --yes github:LeeorNahum/easy-browser-use-skill'
   : `node "${fileURLToPath(import.meta.url)}"`;
 
-const HELP = `Usage: ${invocation} [install | check | uninstall | call [<tool> name=value ... | <tool> @file.json]]
+const HELP = `Usage: ${invocation} [install | check | uninstall | call [<tool> name=value ... | <tool> --json file]]
 
   install     Install or update easy-browser-use for this Windows user, the default. Copies the extension,
               server and desktop helper into %LOCALAPPDATA%\\easy-browser-use\\app, connects Chrome to the
@@ -27,7 +27,7 @@ const HELP = `Usage: ${invocation} [install | check | uninstall | call [<tool> n
               argument as name=value, for example
               ${invocation} call open_tab url=https://example.com/
               Switches take true or false, and a list repeats its name, as in paths=C:\\a.txt paths=C:\\b.txt.
-              For fill's fields, put all the arguments in one JSON object in a file and pass @path.
+              For fill's fields, put all the arguments in one JSON object in a file and pass --json and its path.
               Each call is a session of its own. Exit code 0 means the tool succeeded, 1 that it reported a
               problem, and 2 that the arguments were wrong.
 

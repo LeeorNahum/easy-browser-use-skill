@@ -23,11 +23,12 @@ A session that cannot load the tools, such as one that began before the install,
 
 ```powershell
 npx --yes github:LeeorNahum/easy-browser-use-skill call status
+node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call list_tabs
 node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call open_tab url=https://example.com/
 node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call upload tab=t812 ref=e14 paths=C:\Reports\a.pdf paths=C:\Reports\b.pdf
 ```
 
-Each argument is `name=value`. Switches take `true` or `false`, and a list repeats its name. For arguments that need more, such as `fill`'s fields, write all the arguments as one JSON object in a file and pass `@` and its path. Each call is a session of its own: the next call that acts on a tab takes it over, a tab no call acts on for five minutes is closed unless `keep_tab` kept it, and a `wait_for` watch belongs to the call that started it, so give `wait_for` a `timeout_s` long enough to finish in one call.
+Each argument is `name=value`. Switches take `true` or `false`, and a list repeats its name. For arguments that need more, such as `fill`'s fields, write all the arguments as one JSON object in a file and pass `--json` and its path. Each call is a session of its own: the next call that acts on a tab takes it over, a tab no call acts on for five minutes is closed unless `keep_tab` kept it, and a later call can continue a `wait_for` with its watch id for about five minutes after the call that started it.
 
 Another MCP client runs `node` with the full path to `%LOCALAPPDATA%\easy-browser-use\app\server\adapter.mjs` as its argument, over stdio.
 
