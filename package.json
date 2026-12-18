@@ -4,10 +4,9 @@
   "type": "module",
   "description": "The user's own signed-in Chrome for any agent: one shared server per Windows user, an extension, and a desktop helper.",
   "bin": {
-    "easy-browser-use": "server/adapter.mjs"
+    "easy-browser-use": "server/setup.mjs"
   },
   "scripts": {
-    "setup": "node server/setup.mjs",
     "test": "node --test server/test/"
   },
   "engines": {
@@ -15,13 +14,8 @@
   },
   "files": [
     "server/",
+    "!server/test/",
     "extension/",
-    "helper/",
-    "scripts/launch-server.mjs",
-    "scripts/update.mjs",
-    "scripts/allow-remote-debugging.ps1"
-  ],
-  "dependencies": {
-    "chrome-devtools-mcp": "^1.13.0"
-  }
+    "helper/"
+  ]
 }
