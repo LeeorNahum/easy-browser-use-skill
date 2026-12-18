@@ -970,16 +970,17 @@
 
   // What the page has at a point of the viewport, for a real mouse press there. Only the element
   // itself, something inside it (through shadow roots too), or its own label counts. Anything
-  // else, such as a menu that opened over it or the element having moved away, is named.
+  // else, such as a menu that opened over it or the element having moved away, is named. A point
+  // outside the visible page says so.
   function hitTest(el, x, y) {
-    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { hit: false, coveredBy: 'the edge of the visible page' };
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { hit: false, outside: true };
     let hit = document.elementFromPoint(x, y);
     while (hit && hit.shadowRoot) {
       const inner = hit.shadowRoot.elementFromPoint(x, y);
       if (!inner || inner === hit) break;
       hit = inner;
     }
-    if (!hit) return { hit: false, coveredBy: 'nothing on the page' };
+    if (!hit) return { hit: false, outside: true };
     for (let n = hit; n; n = n.parentNode || n.host) if (n === el) return { hit: true };
     if (hit.tagName === 'LABEL' && hit.control === el) return { hit: true };
     return { hit: false, coveredBy: describe(hit) || hit.tagName.toLowerCase() };

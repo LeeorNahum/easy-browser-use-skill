@@ -10,7 +10,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const sourceDir = path.join(here, 'src');
 
 // Every Windows 10 and 11 ships the .NET Framework 4.x with this compiler. Prefer the 64-bit one.
-function findCompiler() {
+export function findCompiler() {
   const windir = process.env.WINDIR || 'C:\\Windows';
   for (const fw of ['Framework64', 'Framework']) {
     const dir = path.join(windir, 'Microsoft.NET', fw, 'v4.0.30319');
@@ -22,6 +22,17 @@ function findCompiler() {
 
 function sources() {
   return fs.readdirSync(sourceDir).filter((f) => f.endsWith('.cs')).sort().map((f) => path.join(sourceDir, f));
+}
+
+// The compiler's arguments for the helper's sources into out, with any further arguments after them
+export function compileArgs(compiler, out, extra = []) {
+  const wpf = path.join(compiler.dir, 'WPF');
+  return [
+    '-nologo', '-target:exe', '-optimize+', `-out:${out}`,
+    '-r:System.Web.Extensions.dll', '-r:System.Core.dll',
+    `-r:${path.join(wpf, 'UIAutomationClient.dll')}`, `-r:${path.join(wpf, 'UIAutomationTypes.dll')}`, `-r:${path.join(wpf, 'WindowsBase.dll')}`,
+    ...sources(), ...extra,
+  ];
 }
 
 // The compiled helper lives in the state folder, in a folder named for a hash of its source, so an
@@ -49,13 +60,7 @@ export async function ensureHelper() {
   // leave a half-written exe where the other would run it.
   const tmp = `${dir}.${randomUUID().slice(0, 8)}.tmp`;
   fs.mkdirSync(tmp, { recursive: true });
-  const wpf = path.join(compiler.dir, 'WPF');
-  const args = [
-    '-nologo', '-target:exe', '-optimize+', `-out:${path.join(tmp, 'ebu-helper.exe')}`,
-    '-r:System.Web.Extensions.dll', '-r:System.Core.dll',
-    `-r:${path.join(wpf, 'UIAutomationClient.dll')}`, `-r:${path.join(wpf, 'UIAutomationTypes.dll')}`, `-r:${path.join(wpf, 'WindowsBase.dll')}`,
-    ...sources(),
-  ];
+  const args = compileArgs(compiler, path.join(tmp, 'ebu-helper.exe'));
   try {
     await new Promise((resolve, reject) => {
       execFile(compiler.csc, args, { windowsHide: true, timeout: 120000 }, (err, stdout, stderr) => {

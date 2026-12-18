@@ -19,33 +19,58 @@ namespace EasyBrowserUse.Helper
         const string NotChosen = "No saved login was chosen.";
 
         // A row of Chrome's list. Chrome exposes a row and the content inside it as two list items,
-        // so the inner one is part of the row: its name is another name for it and its selection is
-        // the row's.
-        sealed class Row
+        // so the inner one is part of the row: its name is another name for it.
+        internal sealed class Row
         {
             public AutomationElement Element;
             public readonly List<AutomationElement> Parts = new List<AutomationElement>();
             public string Name = "";
             public readonly List<string> Names = new List<string>();
-            public bool Selected;
+            public readonly List<string> Texts = new List<string>();  // the lines of text the row shows
             public string Place = "";  // where the row sits, so two rows with one name stay two
             public bool Login;         // above the list's first separator, where Chrome puts saved logins
-            public bool Same(Row other) { return other != null && Place == other.Place && Name == other.Name; }
         }
 
-        // The account matches a whole row name, its first line, or one of its words, compared whole
-        // and without regard to case, so it holds in any language Chrome labels the row in
-        static bool AccountMatches(Row row, string account)
+        // Chrome builds a saved password's row from its username, a line of password dots, and the
+        // name "Password for <username>", followed by the site when it differs. Its other rows, such
+        // as the offer to suggest a strong password, have neither the dots nor that name. The dots
+        // mark the row in any language. The name is read only in English.
+        const char Dot = '\u2022';
+        const string PasswordFor = "Password for ";
+
+        static bool IsDots(string s) { var t = s.Trim(); return t.Length > 0 && t.All(ch => ch == Dot); }
+
+        // The username a saved password's row fills, as its own line shows it. Null for any other row.
+        internal static string Username(Row row)
+        {
+            if (row.Texts.Any(IsDots)) return row.Texts.Where(t => !IsDots(t)).Select(t => t.Trim()).FirstOrDefault();
+            foreach (var name in row.Names)
+                if (name.StartsWith(PasswordFor, StringComparison.OrdinalIgnoreCase) && name.Trim().Length > PasswordFor.Length)
+                    return name.Substring(PasswordFor.Length).Trim();
+            return null;
+        }
+
+        // The account is the row's whole username, never a part of it, without regard to case. A
+        // username read from the name may be followed by ", " and the site.
+        internal static bool Offers(Row row, string account)
         {
             var c = StringComparison.OrdinalIgnoreCase;
             var a = account.Trim();
-            foreach (var name in row.Names)
-            {
-                if (string.Equals(name.Trim(), a, c) || string.Equals(FirstLine(name), a, c)) return true;
-                foreach (var word in name.Split(new[] { ' ', '\t', '\r', '\n', ',', ';', '"', '\'', '(', ')', '<', '>', '\u00a0' }, StringSplitOptions.RemoveEmptyEntries))
-                    if (string.Equals(word.TrimEnd('.'), a, c)) return true;
-            }
-            return false;
+            var user = Username(row);
+            if (user == null) return false;
+            if (row.Texts.Any(IsDots)) return string.Equals(user, a, c);
+            return string.Equals(user, a, c) || user.StartsWith(a + ", ", c);
+        }
+
+        // The saved passwords' rows that fill this account, and the usernames of every saved password
+        // the list offers. Only a saved password's row above the list's first separator is a login.
+        // Chrome's commands, such as managing passwords, sit below it, or alone in a list with no
+        // separator at all, and its offer to make up a new password is no saved password.
+        internal static List<Row> Matching(List<Row> rows, string account, out List<string> offered)
+        {
+            var logins = rows.Where(r => r.Login && Username(r) != null).ToList();
+            offered = logins.Select(Username).Distinct().ToList();
+            return logins.Where(r => Offers(r, account)).ToList();
         }
 
         public static object Pick(Dictionary<string, object> req, Watcher watcher)
@@ -85,13 +110,6 @@ namespace EasyBrowserUse.Helper
                     Input.ClickAt(browser, point, 1, NotChosen);
                     result["clickedField"] = true;
                     popup = FindList(watcher, browser, openWait, clickedAt, point);
-                    if (popup == null && Native.GetForegroundWindow() == browser && Input.PageAt(browser, point))
-                    {
-                        // Chrome also opens the list on the down arrow in the field just clicked
-                        Keys(browser, Input.VK_DOWN);
-                        result["pressedDown"] = true;
-                        popup = FindList(watcher, browser, openWait, clickedAt, point);
-                    }
                     if (popup == null)
                     {
                         // Say where Chrome's lists were, if any, so a list in the wrong place shows up
@@ -106,16 +124,14 @@ namespace EasyBrowserUse.Helper
                 var rows = Rows(popup.Hwnd);
                 var names = rows.Select(r => r.Name).Distinct().ToList();
                 result["shown"] = names;
-                // Only a row above the list's first separator is a saved login. Chrome's commands, such
-                // as managing passwords, sit below it, or alone in a list with no separator at all.
-                var logins = rows.Where(r => r.Login).ToList();
-                var hits = logins.Where(r => AccountMatches(r, account)).ToList();
+                List<string> offered;
+                var hits = Matching(rows, account, out offered);
                 if (hits.Count == 0)
-                    throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome's list has no saved login for '" + account + "'").With("shown", names);
+                    throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome's list has no saved login for '" + account + "'").With("shown", offered).With("rows", names);
                 if (hits.Count > 1)
-                    throw new HelperError("SAVED_LOGIN_AMBIGUOUS", "More than one saved login matches '" + account + "'").With("shown", names);
+                    throw new HelperError("SAVED_LOGIN_AMBIGUOUS", "More than one saved login matches '" + account + "'").With("shown", offered).With("rows", names);
                 var target = hits[0];
-                result["picked"] = account;
+                result["picked"] = Username(target);
                 result["row"] = target.Name;
 
                 // Chrome ignores a choice made in the first moments after its list opens, a guard
@@ -123,40 +139,22 @@ namespace EasyBrowserUse.Helper
                 var age = Program.NowMs() - popup.FirstSeen;
                 if (age < SettleMs) Thread.Sleep((int)Math.Min(SettleMs - age, Due.Ms(SettleMs, NotChosen)));
 
-                // First try UI Automation, which needs neither focus nor input
-                string how = TryInvoke(target);
-                if (how == null) result["invokeProblem"] = "Chrome's row could not be chosen through UI Automation";
-                if (how != null && FileDialogs.WaitGone(popup.Hwnd, Math.Min(1200, Due.Left)))
-                {
-                    result["method"] = how;
-                    Verified(result);
-                    return result;
-                }
+                // The page confirms that the tab still shows in its window with the field at the point.
+                // Chrome closes the list when its tab is hidden, so a list still open after that
+                // belongs to this field.
+                Program.Confirm(point.CssX, point.CssY, NotChosen);
+                if (!Native.IsWindowVisible(popup.Hwnd) || !AtField(popup.Hwnd, point))
+                    throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome closed or moved its list before a login was chosen. " + NotChosen);
 
-                // Otherwise walk the list with the arrow keys, which Chrome takes only in front
-                if (!result.ContainsKey("broughtForward")) result["broughtForward"] = lease.Bring(NotChosen);
-                for (int step = 0; step < 30; step++)
-                {
-                    if (!Native.IsWindowVisible(popup.Hwnd))
-                        throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome closed its list before a login was chosen, so no key was sent. Try again.");
-                    var now = Rows(popup.Hwnd);
-                    var sel = now.FirstOrDefault(r => r.Selected);
-                    // Reading the rows takes a moment, so check again that the list is still there
-                    if (!Native.IsWindowVisible(popup.Hwnd))
-                        throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome closed its list before a login was chosen, so no key was sent. Try again.");
-                    if (target.Same(sel))
-                    {
-                        Keys(browser, Input.VK_RETURN);
-                        if (!FileDialogs.WaitGone(popup.Hwnd, Math.Min(1500, Due.Left)))
-                            throw new HelperError("TIMEOUT", "Enter was pressed on '" + result["picked"] + "', but Chrome's list stayed open, so whether Chrome took the login is unknown.").With("outcomeUnknown", true);
-                        result["method"] = "keys";
-                        Verified(result);
-                        return result;
-                    }
-                    Keys(browser, Input.VK_DOWN);
-                    Thread.Sleep(60);
-                }
-                throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Walking Chrome's list never reached '" + result["picked"] + "'").With("shown", names);
+                // Chosen through UI Automation, which needs neither focus nor a key press
+                string how = TryInvoke(target);
+                if (how == null)
+                    throw new HelperError("INTERNAL", "Chrome's row for '" + result["picked"] + "' could not be chosen through UI Automation. " + NotChosen);
+                if (!FileDialogs.WaitGone(popup.Hwnd, Math.Min(1500, Due.Left)))
+                    throw new HelperError("TIMEOUT", "Chrome was asked to choose '" + result["picked"] + "', but its list stayed open, so whether Chrome took the login is unknown.").With("outcomeUnknown", true);
+                result["method"] = how;
+                Verified(result);
+                return result;
             }
             finally
             {
@@ -178,21 +176,6 @@ namespace EasyBrowserUse.Helper
                 if (Environment.TickCount >= until) return;
                 Thread.Sleep(150);
             }
-        }
-
-        // A key goes only to the window in front, so check that first, every time
-        static void Keys(IntPtr browser, ushort vk)
-        {
-            Due.Before("No key was sent, so " + NotChosen.ToLowerInvariant());
-            if (Native.GetForegroundWindow() != browser)
-                throw new HelperError("NO_FOCUS", "Another window came to the front, so no key was sent").With("foreground", Focus.Describe(Native.GetForegroundWindow()));
-            Native.Key(vk);
-        }
-
-        static string FirstLine(string s)
-        {
-            var i = s.IndexOfAny(new[] { '\n', '\r' });
-            return (i < 0 ? s : s.Substring(0, i)).Trim();
         }
 
         // Chrome's list is a popup owned by the browser window that holds a List with rows, first
@@ -222,9 +205,10 @@ namespace EasyBrowserUse.Helper
             return across && (below || above);
         }
 
-        // The rows of Chrome's list, in the order Chrome shows them, read from the list in its own popup
-        // window only. Chrome lists the logins it offers first, and its commands after a separator, so
-        // a row counts as a login only when a separator follows it. With no separator there is no login.
+        // The rows of Chrome's list, in the order Chrome shows them, with the lines of text each shows,
+        // read from the list in its own popup window only. Chrome lists the logins it offers first, and
+        // its commands after a separator, so a row can be a login only when a separator follows it.
+        // With no separator there is no login.
         static List<Row> Rows(IntPtr popup)
         {
             return Bounded.Run("Reading Chrome's saved-login list", Due.Ms(ReadMs, NotChosen), () =>
@@ -248,8 +232,6 @@ namespace EasyBrowserUse.Helper
                         if (c.ControlType == ControlType.Separator && owner == null) { separated = true; continue; }
                         if (c.ControlType == ControlType.ListItem)
                         {
-                            object p; bool selected = false;
-                            if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) selected = ((SelectionItemPattern)p).Current.IsSelected;
                             if (row == null)
                             {
                                 var b = c.BoundingRectangle;
@@ -258,8 +240,8 @@ namespace EasyBrowserUse.Helper
                             }
                             else row.Parts.Add(e);
                             if (!string.IsNullOrEmpty(c.Name)) { row.Names.Add(c.Name); if (row.Name.Length == 0) row.Name = c.Name; }
-                            row.Selected = row.Selected || selected;
                         }
+                        else if (c.ControlType == ControlType.Text && row != null && !string.IsNullOrEmpty(c.Name)) row.Texts.Add(c.Name);
                         visit(e, row);
                     }
                 };
@@ -271,8 +253,8 @@ namespace EasyBrowserUse.Helper
                 {
                     var twin = list.FirstOrDefault(x => x.Place.Length > 0 && x.Place == r.Place);
                     if (twin == null) { list.Add(r); continue; }
-                    twin.Names.AddRange(r.Names); twin.Parts.Add(r.Element); twin.Parts.AddRange(r.Parts);
-                    twin.Selected = twin.Selected || r.Selected; twin.Login = twin.Login && r.Login;
+                    twin.Names.AddRange(r.Names); twin.Texts.AddRange(r.Texts); twin.Parts.Add(r.Element); twin.Parts.AddRange(r.Parts);
+                    twin.Login = twin.Login && r.Login;
                 }
                 return list;
             });
@@ -337,6 +319,7 @@ namespace EasyBrowserUse.Helper
         public int Left, Top, Right, Bottom;   // the element's edges on screen
         public int[] Area;                     // the page area on screen the point was placed in
         public bool Measured;                  // placed in Chrome's own page window, not estimated
+        public IntPtr Page;                    // that page window. Each tab's page has its own.
 
         // The element's centre, or near its left edge for a text field, where a field's own buttons
         // never sit. A point to click needs a measured page area. allowEstimate is for finding
@@ -353,9 +336,9 @@ namespace EasyBrowserUse.Helper
             double w = field.ContainsKey("width") ? Convert.ToDouble(field["width"]) : 0;
             double h = field.ContainsKey("height") ? Convert.ToDouble(field["height"]) : 0;
             double dpr = field.ContainsKey("devicePixelRatio") ? Convert.ToDouble(field["devicePixelRatio"]) : 1;
-            bool measured;
-            var page = Input.PageArea(browser, (Dictionary<string, object>)field["viewport"], dpr, allowEstimate, out measured);
-            var p = new PagePoint { Area = page, Measured = measured };
+            bool measured; IntPtr pageWindow;
+            var page = Input.PageArea(browser, (Dictionary<string, object>)field["viewport"], dpr, allowEstimate, out measured, out pageWindow);
+            var p = new PagePoint { Area = page, Measured = measured, Page = pageWindow };
             p.CssX = x + (nearLeft ? Math.Min(w / 2, 24) : w / 2);
             p.CssY = y + h / 2;
             p.X = page[0] + (int)Math.Round(p.CssX * dpr);
@@ -410,7 +393,6 @@ namespace EasyBrowserUse.Helper
 
     static class Input
     {
-        public const ushort VK_DOWN = 0x28, VK_RETURN = 0x0D;
         const string PageClass = "Chrome_RenderWidgetHostHWND";
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
@@ -439,7 +421,7 @@ namespace EasyBrowserUse.Helper
         // window comes forward, so it is waited for. With allowEstimate, a page window that stays
         // hidden is estimated at the bottom of the client area instead, viewport wide and high.
         // Without, a page area that cannot be measured stops the step.
-        public static int[] PageArea(IntPtr browser, Dictionary<string, object> viewport, double dpr, bool allowEstimate, out bool measured)
+        public static int[] PageArea(IntPtr browser, Dictionary<string, object> viewport, double dpr, bool allowEstimate, out bool measured, out IntPtr pageWindow)
         {
             if (!viewport.ContainsKey("width") || !viewport.ContainsKey("height"))
                 throw new HelperError("INVALID_ARGUMENT", "viewport needs width and height, from page.rect");
@@ -447,7 +429,7 @@ namespace EasyBrowserUse.Helper
             var until = Environment.TickCount + Math.Min(1000, Due.Left);
             while (true)
             {
-                var r = MeasuredArea(browser, w, hgt, dpr);
+                var r = MeasuredArea(browser, w, hgt, dpr, out pageWindow);
                 if (r != null) { measured = true; return r; }
                 if (Environment.TickCount >= until) break;
                 Thread.Sleep(50);
@@ -462,21 +444,22 @@ namespace EasyBrowserUse.Helper
             return new[] { left, top, w, hgt };
         }
 
-        // The one visible page window of this size. Null when there is none. Two of that size, as in
-        // a split view, leave which one shows the tab uncertain, which stops the step.
-        static int[] MeasuredArea(IntPtr browser, int w, int h, double dpr)
+        // The one visible page window of this size, and its place. Null when there is none. Two of that
+        // size, as in a split view, leave which one shows the tab uncertain, which stops the step.
+        static int[] MeasuredArea(IntPtr browser, int w, int h, double dpr, out IntPtr pageWindow)
         {
             int slack = (int)Math.Max(3, Math.Ceiling(2 * dpr));
-            var hits = new List<int[]>();
+            var hits = new List<IntPtr>();
             foreach (var c in Native.Children(browser))
             {
                 if (Native.Class(c) != PageClass || !Native.IsWindowVisible(c)) continue;
                 var r = Native.Rect(c);
-                if (Math.Abs(r[2] - w) <= slack && Math.Abs(r[3] - h) <= slack) hits.Add(r);
+                if (Math.Abs(r[2] - w) <= slack && Math.Abs(r[3] - h) <= slack) hits.Add(c);
             }
             if (hits.Count > 1)
                 throw new HelperError("NOT_VISIBLE", "Chrome shows " + hits.Count + " pages of this tab's size in the window, so which one is the tab is uncertain.");
-            return hits.Count == 1 ? hits[0] : null;
+            pageWindow = hits.Count == 1 ? hits[0] : IntPtr.Zero;
+            return hits.Count == 1 ? Native.Rect(hits[0]) : null;
         }
 
         // Waits up to limitMs for the browser window to be in front with its page at the point, seen
@@ -501,17 +484,23 @@ namespace EasyBrowserUse.Helper
             return Environment.TickCount - started;
         }
 
-        // Chrome in front, its page at the point, and the page area where it was measured
+        // Chrome in front, showing the same page window where it was measured, with that page at the
+        // point. Another tab, even one with the same title, shows in a page window of its own.
         static void CheckNative(IntPtr browser, PagePoint p, string what, string notDone)
         {
             if (Native.GetForegroundWindow() != browser)
                 throw new HelperError("NO_FOCUS", "The Chrome window was no longer in front " + what + ". " + notDone).With("foreground", Focus.Describe(Native.GetForegroundWindow()));
-            var now = MeasuredArea(browser, p.Area[2], p.Area[3], 1);
+            IntPtr page;
+            var now = MeasuredArea(browser, p.Area[2], p.Area[3], 1, out page);
             if (now == null || now[0] != p.Area[0] || now[1] != p.Area[1])
                 throw new HelperError("NOT_VISIBLE", "Chrome's page moved or was hidden " + what + ". " + notDone);
+            if (page != p.Page)
+                throw new HelperError("NOT_VISIBLE", "Chrome showed another tab or a new page " + what + ". " + notDone);
             if (!PageAt(browser, p))
-                throw new HelperError("NOT_INTERACTABLE", "Something other than the page was at the point " + what + ". " + notDone)
-                    .With("covering", Focus.Describe(Windows.Root(WindowFromPoint(new POINT { X = p.X, Y = p.Y }))));
+            {
+                var over = Windows.Root(WindowFromPoint(new POINT { X = p.X, Y = p.Y }));
+                throw new HelperError("COVERED", "'" + Native.Text(over) + "' was over the page " + what + ". " + notDone).With("covering", Focus.Describe(over));
+            }
         }
 
         static bool PointerAt(PagePoint p) { POINT at; return GetCursorPos(out at) && at.X == p.X && at.Y == p.Y; }
@@ -519,8 +508,8 @@ namespace EasyBrowserUse.Helper
         // Every real mouse click goes through here. The pointer rests on the point first, so the page
         // sees it arrive as with a person's hand. Then the page itself confirms that the tab still
         // shows in front and that the element is what is under the point, after any hover change.
-        // Just before each button press the window in front, the pointer, the page window and the
-        // window title (the tab showing) are checked again. The pointer always goes back where it was.
+        // Just before each button press the window in front, the pointer, the page window measured for
+        // the tab and the window title are checked again. The pointer always goes back where it was.
         // Returns how many clicks went out.
         public static int ClickAt(IntPtr browser, PagePoint p, int count, string notDone)
         {
@@ -535,6 +524,9 @@ namespace EasyBrowserUse.Helper
                     throw new HelperError("NO_FOCUS", "The pointer could not be placed on the element. " + notDone);
                 Thread.Sleep(60);
                 var title = Native.Text(browser);
+                // Checked right before and right after the page's own check, so the page that agreed is
+                // the page window that gets the press
+                CheckNative(browser, p, "before the page was checked", notDone);
                 Program.Confirm(p.CssX, p.CssY, notDone);
                 for (int i = 0; i < count; i++)
                 {

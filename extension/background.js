@@ -1127,13 +1127,17 @@ const OPS = {
   },
   // The check the desktop helper makes just before it presses the mouse at a point it already
   // moved the pointer to: the tab still shows in its window, and the element is what the page has
-  // under that point. Nothing scrolls or moves.
+  // under that point. Nothing scrolls or moves. The page answers in the tab whether it shows or
+  // not, so the tab is checked again once the page has answered.
   async 'page.hit'({ id, ref, x, y }) {
     if (refFrame(ref)) throw new Fail('UNSUPPORTED', `${ref} is inside a frame, and its position on screen cannot be given yet.`);
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Fail('INVALID_ARGUMENT', 'page.hit needs x and y in CSS pixels of the viewport.');
-    const tab = await getTab(Number(id));
-    if (!tab.active) return { tabActive: false };
-    return { tabActive: true, ...(await page(Number(id), 'hitTest', { ref, x, y }, 0, 4000)) };
+    const before = await getTab(Number(id));
+    if (!before.active) return { tabActive: false };
+    const hit = await page(Number(id), 'hitTest', { ref, x, y }, 0, 4000);
+    const after = await getTab(Number(id));
+    if (!after.active || after.windowId !== before.windowId) return { tabActive: false };
+    return { tabActive: true, ...hit };
   },
   'page.screenshot': screenshot,
   'page.eval': evaluate,

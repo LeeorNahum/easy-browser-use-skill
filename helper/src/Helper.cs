@@ -58,12 +58,6 @@ namespace EasyBrowserUse.Helper
         [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
         public static extern IntPtr ReadText(IntPtr h, uint m, IntPtr w, StringBuilder l, uint flags, uint ms, out IntPtr result);
 
-        [StructLayout(LayoutKind.Sequential)]
-        public struct INPUT { public uint type; public KEYBDINPUT ki; public uint pad1; public uint pad2; }
-        [StructLayout(LayoutKind.Sequential)]
-        public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
-        [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
-
         public const uint WM_SETTEXT = 0x000C, WM_GETTEXT = 0x000D, WM_GETTEXTLENGTH = 0x000E, WM_COMMAND = 0x0111;
         public const int IDOK = 1, IDCANCEL = 2;
         public const uint GW_OWNER = 4, GA_ROOT = 2, GA_ROOTOWNER = 3, SMTO_ABORTIFHUNG = 2;
@@ -86,14 +80,6 @@ namespace EasyBrowserUse.Helper
             var list = new List<IntPtr>();
             EnumChildWindows(parent, (h, l) => { list.Add(h); return true; }, IntPtr.Zero);
             return list;
-        }
-
-        public static void Key(ushort vk)
-        {
-            var down = new INPUT { type = 1, ki = new KEYBDINPUT { wVk = vk } };
-            var up = new INPUT { type = 1, ki = new KEYBDINPUT { wVk = vk, dwFlags = 2 } };
-            if (SendInput(2, new[] { down, up }, Marshal.SizeOf(typeof(INPUT))) != 2)
-                throw new HelperError("INTERNAL", "Windows refused the key press (SendInput error " + Marshal.GetLastWin32Error() + ")");
         }
     }
 
@@ -137,7 +123,7 @@ namespace EasyBrowserUse.Helper
         public string Kind;      // save, open, folder, box, bubble, system, credential
         public string Process;   // set for system and credential prompts
         public string Title;
-        public IntPtr Browser;   // the browser window it belongs to, when known
+        public IntPtr Browser;   // the browser window it belongs to, or for a credential prompt the one owning it, when known
         public long FirstSeen;   // Unix ms
         public Dictionary<string, object> ToJson()
         {
@@ -203,10 +189,13 @@ namespace EasyBrowserUse.Helper
             {
                 // Windows' own prompts. A sign-in prompt only the user can answer, such as Windows
                 // Security, and the location consent prompt. Windows does not say which program
-                // raised either.
+                // raised either. A sign-in prompt owned by a Chrome window is tied to it.
                 if (Native.Text(h).Length == 0) return null;
                 if (string.Equals(proc, "CredentialUIBroker", StringComparison.OrdinalIgnoreCase) || string.Equals(proc, "consent", StringComparison.OrdinalIgnoreCase))
-                    return new Seen { Hwnd = h, Kind = "credential", Title = Native.Text(h), Process = proc };
+                {
+                    var root = Root(h);
+                    return new Seen { Hwnd = h, Kind = "credential", Title = Native.Text(h), Process = proc, Browser = root != h && IsBrowser(root) ? root : IntPtr.Zero };
+                }
                 if (string.Equals(proc, "PickerHost", StringComparison.OrdinalIgnoreCase))
                     return new Seen { Hwnd = h, Kind = "system", Title = Native.Text(h), Process = proc };
                 return null;
@@ -425,8 +414,10 @@ namespace EasyBrowserUse.Helper
     static class Due
     {
         static int at = Environment.TickCount + 15000;
+        // When the request arrived, in Unix ms, so a prompt first seen after it appeared during the request
+        public static long StartedAt;
 
-        public static void Start(long ms) { at = Environment.TickCount + (int)Math.Max(0, Math.Min(ms, 600000)); }
+        public static void Start(long ms) { at = Environment.TickCount + (int)Math.Max(0, Math.Min(ms, 600000)); StartedAt = Program.NowMs(); }
 
         public static int Left { get { return Math.Max(0, unchecked(at - Environment.TickCount)); } }
 
@@ -439,8 +430,8 @@ namespace EasyBrowserUse.Helper
             return Math.Min(cap, left);
         }
 
-        // Before each step that changes something: time left, and no Windows sign-in prompt waiting
-        // for the user, which a desktop action could bury or answer
+        // Before each step that changes something: time left, and no Windows sign-in prompt for Chrome
+        // waiting for the user, which a desktop action could bury or answer
         public static void Before(string notDone)
         {
             if (Left <= 0) throw Expired(notDone);
@@ -676,8 +667,8 @@ namespace EasyBrowserUse.Helper
             }
         }
 
-        // A Windows sign-in prompt is answered only by the user, and while it is open Chrome may not
-        // respond, so a desktop step stops at once and names it instead of acting behind it.
+        // A Windows sign-in prompt for Chrome is answered only by the user, and while it is open Chrome
+        // may not respond, so a desktop step stops at once and names it instead of acting behind it.
         // notDone says what that leaves undone.
         public static void NoUserOnlyPrompt(string notDone)
         {
@@ -685,7 +676,27 @@ namespace EasyBrowserUse.Helper
             if (c != null) throw UserOnly(c, notDone);
         }
 
-        public static Seen OpenUserOnlyPrompt() { return watcher.Snapshot().FirstOrDefault(x => x.Kind == "credential"); }
+        // Sign-in prompts that appeared while a request of this helper ran, which Chrome may have
+        // raised, such as its own check of the user after a saved login is chosen. Each one counts
+        // until it closes.
+        static readonly HashSet<IntPtr> raisedMeanwhile = new HashSet<IntPtr>();
+
+        public static Seen OpenUserOnlyPrompt()
+        {
+            var open = watcher.Snapshot().Where(x => x.Kind == "credential").ToList();
+            lock (raisedMeanwhile) return ForChrome(open, Due.StartedAt, raisedMeanwhile);
+        }
+
+        // A sign-in prompt for Chrome among those open: one a Chrome window owns, or one that appeared
+        // while a request of this helper ran, since the request that started at since. raised keeps the
+        // latter until they close. A prompt another program raised before is left out, since it is no
+        // reason to stop.
+        internal static Seen ForChrome(List<Seen> open, long since, HashSet<IntPtr> raised)
+        {
+            raised.RemoveWhere(h => !open.Any(x => x.Hwnd == h));
+            foreach (var x in open) if (x.FirstSeen >= since) raised.Add(x.Hwnd);
+            return open.FirstOrDefault(x => x.Browser != IntPtr.Zero || raised.Contains(x.Hwnd));
+        }
 
         public static HelperError UserOnly(Seen c, string message)
         {
