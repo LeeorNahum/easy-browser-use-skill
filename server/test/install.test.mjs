@@ -6,9 +6,11 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as pipeServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
-import { codexApproved, commandLineOf, copyRuntime, setCodexApproval, swapRuntime } from '../install.mjs';
+import { extensionBuild } from '../common.mjs';
+import { codexApproved, commandLineOf, commandWords, copyRuntime, putBack, setCodexApproval, swapRuntime } from '../install.mjs';
 import { FakeExtension } from './fake-extension.mjs';
 import { Client, serverDir, started as running, testEnv, text } from './fakes.mjs';
 
@@ -82,15 +84,18 @@ function setupFrom(from, env, ...args) {
     (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: String(stdout) + String(stderr) })));
 }
 
-// A copy of the checkout's runtime that says it is another version
+// A copy of the checkout's runtime that says it is another version, with an extension build of its own
 function sourceAt(t, version) {
   const dir = join(t.dir, `source-${version}`);
   copyRuntime(checkout, dir);
   const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...pkg, version }, null, 2));
+  const worker = join(dir, 'extension', 'background.js');
+  writeFileSync(worker, readFileSync(worker, 'utf8').replace(/\bconst BUILD = '[^']+'/, `const BUILD = '${version}-2000-01-01.1'`));
   return dir;
 }
 const appVersion = t => JSON.parse(readFileSync(join(t.app, 'package.json'), 'utf8')).version;
+const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return undefined; } };
 const leftovers = t => readdirSync(t.state).filter(name => /^app\./i.test(name));
 
 const cli = t => (existsSync(t.env.EBU_FAKE_CLI_STORE) ? JSON.parse(readFileSync(t.env.EBU_FAKE_CLI_STORE, 'utf8')) : { claude: {}, calls: [] });
@@ -185,6 +190,101 @@ test('install restarts the server running from the installed copy, and the exten
   client.kill(); extension.stop();
 });
 
+test('an install whose extension does not come back puts the previous version back', async () => {
+  const t = installEnv({ EBU_RECONNECT_MS: '3000' });
+  assert.equal((await setup(t.env, 'install')).code, 0);
+  const { extension, client } = await connected(t);
+  client.kill();
+  // Chrome reloads the extension but never starts it again
+  extension.handlers['extension.reload'] = (p, reply, error, fake) => { reply({ reloading: true }); setTimeout(() => fake.stop(), 100); };
+  const r = await setupFrom(sourceAt(t, '3.0.1'), t.env, 'install');
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^3\.0\.1 was put in .*\\app, but the extension did not connect within 3 s\.\r?\n3\.0\.0 is back in its place\.$/m);
+  assert.doesNotMatch(r.out, /Installed 3\.0\.1/);
+  assert.equal(appVersion(t), '3.0.0');
+  assert.deepEqual(leftovers(t), [], 'neither the new version nor a copy of the old one is left beside app');
+});
+
+test('an automatic update that Chrome does not run goes back, says why in status, and waits for the next check', async () => {
+  const t = installEnv({ EBU_RECONNECT_MS: '3000' });
+  const github = await fakeGitHub(t, { advertised: '3.0.1', archived: '3.0.1', build: true });
+  Object.assign(t.env, github.env);
+  assert.equal((await setup(t.env, 'install')).code, 0);
+  // Chrome loads Easy Browser Use from another folder, so a reload never runs the installed files
+  const extension = new FakeExtension(t.env, { host: t.host, build: '3.0.0-1999-01-01.1' }).start();
+  const client = new Client(t.env, t.adapter);
+  await client.init();
+  const update = await until('the update to fail', 90000, () => readJson(join(t.state, 'update.json'))?.failed === '3.0.1' && readJson(join(t.state, 'update.json')));
+  assert.match(update.error, /^3\.0\.1 was put in .*, but Chrome did not run its extension\. Chrome runs build 3\.0\.0-1999-01-01\.1 of Easy Browser Use, not build 3\.0\.1-2000-01-01\.1 from ".*\\app\\extension", so Chrome loads it from another folder\. .* 3\.0\.0 is back in its place\.$/);
+  assert.equal(appVersion(t), '3.0.0');
+  const status = await until('the previous server', 30000, async () => {
+    const s = await client.call('status');
+    return s.structuredContent?.server?.version === '3.0.0' && s.structuredContent.extension.connected && s;
+  });
+  assert.match(text(status), /^The last automatic update failed: 3\.0\.1 was put in /m);
+  assert.match(text(status), /^Chrome runs build 3\.0\.0-1999-01-01\.1 of Easy Browser Use, not build 3\.0\.0-/m);
+  await sleep(6000); // past the first check the restarted server makes
+  assert.equal(github.hits.filter(h => h.endsWith('.tar.gz')).length, 1, 'the failed version was not downloaded again');
+  client.kill(); extension.stop();
+});
+
+test('install and check say when Chrome runs Easy Browser Use from another folder', async () => {
+  const t = installEnv({ EBU_RECONNECT_MS: '3000' });
+  assert.equal((await setup(t.env, 'install')).code, 0);
+  const extension = new FakeExtension(t.env, { host: t.host, build: '3.0.0-1999-01-01.1' }).start();
+  const client = new Client(t.env, t.adapter);
+  await client.init();
+  await until('the extension to connect', 15000, async () => (await client.call('status')).structuredContent?.extension?.connected);
+  const folder = join(t.app, 'extension');
+  const line = `Chrome runs build 3.0.0-1999-01-01.1 of Easy Browser Use, not build ${extensionBuild(checkout)} from "${folder}", so Chrome loads it from another folder. In the everyday Chrome profile, open chrome://extensions, remove Easy Browser Use, then choose Load unpacked and select "${folder}".`;
+  const r = await setup(t.env, 'install');
+  assert.equal(r.code, 1, r.out);
+  assert.ok(r.out.trim().endsWith(line), r.out);
+  assert.doesNotMatch(r.out, /The extension is connected/);
+  const check = await setup(t.env, 'check');
+  assert.equal(check.code, 1);
+  assert.ok(check.out.includes(line), check.out);
+  client.kill(); extension.stop();
+});
+
+test('uninstall stops a server an open session starts while it runs, before any file goes', async () => {
+  const t = installEnv();
+  assert.equal((await setup(t.env, 'install')).code, 0);
+  // An agent session starts the installed server between the first stop and the delete
+  const starter = join(t.dir, 'start-server.mjs');
+  const pidFile = join(t.dir, 'late-server.pid');
+  writeFileSync(starter, `import { spawn } from 'node:child_process'; import { writeFileSync } from 'node:fs'; import { connect } from 'node:net';
+const child = spawn(process.execPath, [process.argv[2]], { detached: true, stdio: 'ignore', env: process.env });
+child.unref();
+writeFileSync(process.argv[3], String(child.pid));
+const up = () => new Promise(resolve => { const s = connect(process.env.EBU_PIPE); s.once('connect', () => { s.destroy(); resolve(true); }); s.once('error', () => resolve(false)); });
+while (!(await up())) await new Promise(r => setTimeout(r, 100));
+`);
+  const r = await setup({ ...t.env, EBU_FAKE_CLI_ON_REMOVE: JSON.stringify([starter, join(t.app, 'server', 'server.mjs'), pidFile]) }, 'uninstall');
+  const late = Number(readFileSync(pidFile, 'utf8'));
+  assert.equal(r.code, 3, r.out);
+  assert.match(r.out, /^A server started again during the uninstall\. Stopped the server\.$/m);
+  assert.ok(!alive(late), 'the server that started during the uninstall was stopped');
+  assert.ok(!existsSync(t.state), r.out);
+});
+
+test('one setup at a time, and a setup that died leaves nothing in the way', async () => {
+  const t = installEnv();
+  const lock = pipeServer();
+  await new Promise(done => lock.listen(`${t.env.EBU_PIPE}-setup`, done));
+  const r = await setup(t.env, 'install');
+  lock.close();
+  assert.equal(r.code, 75, r.out);
+  assert.equal(r.out.trim(), 'Another install or uninstall is running. Run this again once it ends.');
+  assert.ok(!existsSync(t.app), 'nothing was installed');
+  // A setup process that holds the lock and dies
+  const holder = spawn(process.execPath, ['-e', `require('net').createServer().listen(process.env.EBU_PIPE + '-setup', () => console.log('held')); setTimeout(() => {}, 60000)`], { env: t.env, windowsHide: true });
+  await new Promise(done => holder.stdout.once('data', done));
+  holder.kill();
+  await until('the holder to end', 5000, () => !alive(holder.pid));
+  assert.equal((await setup(t.env, 'install')).code, 0);
+});
+
 test('uninstall has the extension remove itself, stops the server, and removes every registration and file', async () => {
   const t = installEnv();
   assert.equal((await setup(t.env, 'install')).code, 0);
@@ -208,8 +308,8 @@ test('uninstall with no extension connected leaves the extension to the person',
   const t = installEnv();
   assert.equal((await setup(t.env, 'install')).code, 0);
   const r = await setup(t.env, 'uninstall');
-  assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /removes it there\./);
+  assert.equal(r.code, 3, r.out);
+  assert.match(r.out, /removes it there\.$/m);
   assert.ok(!existsSync(t.state));
 });
 
@@ -224,21 +324,37 @@ test('the Codex approval line goes into its server\'s table only, once, keeping 
   assert.equal(setCodexApproval('[mcp_servers.other]\ncommand = "x"\n'), undefined);
 });
 
-test('a process named in server.json is stopped only when its command line runs the installed server', async () => {
+// A stand-in server.mjs in a copy of easy-browser-use, which holds the pipe when given one and otherwise just waits
+function standInServer(t, name, body = 'setTimeout(() => {}, 60000);') {
+  const root = join(t.dir, name);
+  mkdirSync(join(root, 'server'), { recursive: true });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'easy-browser-use', version: '3.0.0' }));
+  writeFileSync(join(root, 'server', 'server.mjs'), body);
+  return join(root, 'server', 'server.mjs');
+}
+
+test('a process named in server.json is stopped only when Node runs an easy-browser-use server.mjs as its script', async () => {
   const t = installEnv();
   assert.equal((await setup(t.env, 'install')).code, 0);
+  const script = standInServer(t, 'stand-in');
   const hold = 'setTimeout(() => {}, 60000)';
-  const other = spawn(process.execPath, ['-e', hold, join(t.dir, 'something-else.mjs')], { windowsHide: true });
-  const ours = spawn(process.execPath, ['-e', hold, join(t.app, 'server', 'server.mjs')], { windowsHide: true });
+  // Node running something else that takes the server file as an argument, as an editor or test runner might
+  const other = spawn(process.execPath, ['-e', hold, script], { windowsHide: true });
+  const ours = spawn(process.execPath, [script], { windowsHide: true });
   try {
     writeFileSync(join(t.state, 'server.json'), JSON.stringify({ pid: other.pid }));
     assert.equal((await setup(t.env, 'install')).code, 0);
-    assert.ok(alive(other.pid), 'a process that is not the server was left alone');
+    assert.ok(alive(other.pid), 'a process that only names the server file was left alone');
     writeFileSync(join(t.state, 'server.json'), JSON.stringify({ pid: ours.pid }));
     const r = await setup(t.env, 'install');
     assert.match(r.out, new RegExp(`Stopped the server \\(process ${ours.pid}\\) running .*server\\.mjs, which did not take part in setup\\.`));
     assert.ok(!alive(ours.pid));
   } finally { other.kill(); ours.kill(); }
+});
+
+test('command lines split into the words a program receives', () => {
+  assert.deepEqual(commandWords('"C:\\Program Files\\nodejs\\node.exe" "C:\\a b\\server\\server.mjs"'), ['C:\\Program Files\\nodejs\\node.exe', 'C:\\a b\\server\\server.mjs']);
+  assert.deepEqual(commandWords('node.exe -e x C:\\s\\server.mjs'), ['node.exe', '-e', 'x', 'C:\\s\\server.mjs']);
 });
 
 test('the command line check finds a process by the script it runs', async () => {
@@ -248,26 +364,27 @@ test('the command line check finds a process by the script it runs', async () =>
   } finally { child.kill(); }
 });
 
-// A local stand-in for GitHub: the version in main's package.json, and main's archive
-async function fakeGitHub(t, { advertised, archived }) {
+// A local stand-in for GitHub: main's latest commit, the version in that commit's package.json, and its archive
+const SHA = 'a'.repeat(40);
+async function fakeGitHub(t, { advertised, archived, build }) {
   const src = join(t.dir, 'src');
-  const top = join(src, 'easy-browser-use-skill-main');
-  copyRuntime(checkout, top);
+  const top = join(src, `easy-browser-use-skill-${SHA}`);
+  copyRuntime(build ? sourceAt(t, archived) : checkout, top);
   const pkg = JSON.parse(readFileSync(join(top, 'package.json'), 'utf8'));
   writeFileSync(join(top, 'package.json'), JSON.stringify({ ...pkg, version: archived }, null, 2));
-  const archive = join(t.dir, 'main.tar.gz');
-  assert.equal(spawnSync(join(system, 'System32', 'tar.exe'), ['-czf', archive, '-C', src, 'easy-browser-use-skill-main'], { windowsHide: true }).status, 0);
+  const archive = join(t.dir, 'source.tar.gz');
+  assert.equal(spawnSync(join(system, 'System32', 'tar.exe'), ['-czf', archive, '-C', src, `easy-browser-use-skill-${SHA}`], { windowsHide: true }).status, 0);
   const hits = [];
   const server = createServer((req, res) => {
     hits.push(req.url);
-    if (req.url === '/package.json') res.end(JSON.stringify({ name: 'easy-browser-use', version: advertised }));
-    else if (req.url === '/main.tar.gz') res.end(readFileSync(archive));
+    if (req.url === '/commit') res.end(`${SHA}\n`);
+    else if (req.url === `/${SHA}/package.json`) res.end(JSON.stringify({ name: 'easy-browser-use', version: advertised }));
+    else if (req.url === `/${SHA}.tar.gz`) res.end(readFileSync(archive));
     else { res.statusCode = 404; res.end(); }
   });
   httpServers.push(server);
   await new Promise(done => server.listen(0, '127.0.0.1', done));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  return { hits, env: { EBU_UPDATE: 'on', EBU_UPDATE_VERSION_URL: `${base}/package.json`, EBU_UPDATE_ARCHIVE_URL: `${base}/main.tar.gz` } };
+  return { hits, env: { EBU_UPDATE: 'on', EBU_UPDATE_SOURCE: `http://127.0.0.1:${server.address().port}` } };
 }
 
 test('the installed server finds a newer version, installs it when idle, reloads the extension and restarts', async () => {
@@ -291,11 +408,11 @@ test('the installed server finds a newer version, installs it when idle, reloads
   assert.match(text(status), /^Easy Browser Use 3\.0\.1, /m);
   await until('the install to finish', 30000, () => /Installed 3\.0\.1 in .*, replacing 3\.0\.0\./.test(readFileSync(join(t.state, 'update.log'), 'utf8')));
   assert.doesNotMatch(text(await client.call('status')), /update failed/);
-  assert.ok(github.hits.includes('/main.tar.gz'));
+  assert.deepEqual(github.hits.slice(0, 3), ['/commit', `/${SHA}/package.json`, `/${SHA}.tar.gz`], 'the version and the archive come from one commit');
   client.kill(); extension.stop();
 });
 
-test('an archive that is not newer is refused, the installed copy stays, and status names the failure', async () => {
+test('an archive that holds another version than the one read is refused, the installed copy stays, and status names the failure', async () => {
   const t = installEnv();
   const github = await fakeGitHub(t, { advertised: '3.0.1', archived: '3.0.0' });
   Object.assign(t.env, github.env);
@@ -305,7 +422,7 @@ test('an archive that is not newer is refused, the installed copy stays, and sta
   const pid = serverPid(t);
   const status = await until('the failure to show', 30000, async () => {
     const s = await client.call('status');
-    return /The last automatic update failed: The archive holds 3\.0\.0, which is not newer than 3\.0\.0/.test(text(s)) && s;
+    return /The last automatic update failed: The archive holds 3\.0\.0, not 3\.0\.1, so it was not installed\./.test(text(s)) && s;
   });
   assert.ok(status);
   assert.equal(serverPid(t), pid, 'the server kept running');
@@ -354,9 +471,13 @@ test('a swap whose second rename fails puts the previous runtime back whole', as
   assert.equal(JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')).version, '1.0.0');
   assert.ok(!existsSync(`${target}.old`), 'the previous runtime went back under its own name');
 
-  // Without a failure the new runtime takes the same path, and nothing else is left
-  await swapRuntime(staged, target);
+  // Without a failure the new runtime takes the same path, and the previous one waits beside it
+  const previous = await swapRuntime(staged, target);
   assert.equal(readFileSync(join(target, 'server', 'server.mjs'), 'utf8'), '2.0.0');
+  assert.deepEqual(readdirSync(join(t.dir, 'swap')), ['app', 'app.old']);
+  // and goes back whole when the new one does not run
+  await putBack(previous, target);
+  assert.equal(readFileSync(join(target, 'server', 'server.mjs'), 'utf8'), '1.0.0');
   assert.deepEqual(readdirSync(join(t.dir, 'swap')), ['app']);
 });
 
@@ -435,7 +556,7 @@ test('uninstall says the extension did not remove itself when it stays connected
   client.kill();
   extension.handlers['extension.uninstall'] = (p, reply) => reply({ uninstalling: true }); // Chrome declined
   const r = await setup(t.env, 'uninstall');
-  assert.equal(r.code, 0, r.out);
+  assert.equal(r.code, 3, r.out);
   assert.doesNotMatch(r.out, /did not come back/);
   assert.match(r.out, /The extension did not remove itself from Chrome\. If Easy Browser Use is still in chrome:\/\/extensions/);
   assert.ok(!existsSync(t.state));
@@ -472,12 +593,8 @@ test('install stops an easy-browser-use server on the pipe that does not take pa
   const t = installEnv();
   assert.equal((await setup(t.env, 'install')).code, 0);
   // A server from another copy, of a version that predates setup's requests: it drops every connection
-  const holdPipe = `require('net').createServer(s => s.destroy()).listen(process.env.EBU_PIPE); setTimeout(() => {}, 60000);`;
-  const old = join(t.dir, 'old copy');
-  mkdirSync(join(old, 'server'), { recursive: true });
-  writeFileSync(join(old, 'package.json'), JSON.stringify({ name: 'easy-browser-use', version: '3.0.0' }));
-  writeFileSync(join(old, 'server', 'server.mjs'), '');
-  const oldServer = spawn(process.execPath, ['-e', holdPipe, join(old, 'server', 'server.mjs')], { env: t.env, windowsHide: true });
+  const holdPipe = `import { createServer } from 'node:net'; createServer(s => s.destroy()).listen(process.env.EBU_PIPE); setTimeout(() => {}, 60000);`;
+  const oldServer = spawn(process.execPath, [standInServer(t, 'old copy', holdPipe)], { env: t.env, windowsHide: true });
   try {
     await sleep(500);
     writeFileSync(join(t.state, 'server.json'), JSON.stringify({ pid: oldServer.pid }));
@@ -488,14 +605,19 @@ test('install stops an easy-browser-use server on the pipe that does not take pa
     assert.equal(appVersion(t), '3.0.1');
   } finally { oldServer.kill(); }
 
-  // Something that is not easy-browser-use on the pipe is never stopped, and install waits for it
-  const stranger = spawn(process.execPath, ['-e', holdPipe, join(t.dir, 'stranger.mjs')], { env: t.env, windowsHide: true });
+  // The install started the new server to see it run. Something else takes the pipe once it is gone.
+  const started = serverPid(t);
+  process.kill(started);
+  await until('the installed server to stop', 10000, () => !alive(started));
+  // Something that is not easy-browser-use on the pipe is never stopped, and install says how to free the pipe
+  writeFileSync(join(t.dir, 'stranger.mjs'), holdPipe);
+  const stranger = spawn(process.execPath, [join(t.dir, 'stranger.mjs')], { env: t.env, windowsHide: true });
   try {
     await sleep(500);
     writeFileSync(join(t.state, 'server.json'), JSON.stringify({ pid: stranger.pid }));
     const r = await setupFrom(sourceAt(t, '3.0.2'), t.env, 'install');
-    assert.equal(r.code, 75, r.out);
-    assert.match(r.out, /Nothing was changed: A program that is not an easy-browser-use server answers on /);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /^Nothing was changed: A program that is not an easy-browser-use server answers on \\\\\.\\pipe\\[^ ]+\. Close the program that holds it, then run the install again\.$/m);
     assert.ok(alive(stranger.pid));
     assert.equal(appVersion(t), '3.0.1');
   } finally { stranger.kill(); }
@@ -507,7 +629,11 @@ test('setup explains its commands, and names an unknown argument before pointing
   for (const command of ['install', 'check', 'uninstall']) assert.match(help.out, new RegExp(`^  ${command} +\\S`, 'm'));
   const wrong = await setup(process.env, 'instal');
   assert.equal(wrong.code, 2);
-  assert.equal(wrong.out.trim(), 'Unknown argument: instal. Run easy-browser-use --help for the commands.');
+  const used = `node "${join(serverDir, 'setup.mjs')}"`;
+  assert.ok(help.out.startsWith(`Usage: ${used} [install | check | uninstall]`), help.out);
+  assert.equal(wrong.out.trim(), `Unknown argument: instal. Run ${used} --help for the commands.`);
+  const npx = await setup({ ...process.env, npm_command: 'exec' }, 'instal');
+  assert.equal(npx.out.trim(), 'Unknown argument: instal. Run npx --yes github:LeeorNahum/easy-browser-use-skill --help for the commands.');
   const flag = await setup(process.env, 'check', '--update');
   assert.equal(flag.code, 2);
   assert.match(flag.out, /^Unknown argument: --update\./);

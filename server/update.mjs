@@ -1,19 +1,26 @@
 // Keeps the installed copy as current as the skill's instructions, which come from the main branch on GitHub. The
-// server running from the installed copy reads the version in main's package.json at start and every few hours. When
-// it is newer, it downloads and unpacks that branch's archive into the state folder, checks it, and once no browser
-// call or transfer is running, runs the install from the new copy. That install pauses this server, swaps in the new
-// files, has the extension reload and restarts the server. When browser calls start again before it can pause, it
-// changes nothing and the update is tried again a little later. A server running from anywhere else, a checkout or a
-// test, never updates.
+// server running from the installed copy looks up main's latest commit at start and every few hours, and reads the
+// version in that commit's package.json. When it is newer, it downloads and unpacks the archive of that same commit
+// into the state folder, checks it, and once no browser call or transfer is running, runs the install from the new
+// copy. That install pauses this server, swaps in the new files, has the extension reload and restarts the server.
+// When browser calls start again before it can pause, it changes nothing and the update is tried again a little later.
+// A version whose install failed waits for the next regular check. A server running from anywhere else, a checkout or
+// a test, never updates.
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { VERSION, installed, readJson, serverEnv, sleep, stateDir, writeJsonAtomic } from './common.mjs';
 
 const REPO = 'LeeorNahum/easy-browser-use-skill';
-// EBU_UPDATE_VERSION_URL and EBU_UPDATE_ARCHIVE_URL point tests at a local copy, and EBU_UPDATE=off turns updates off
-const versionUrl = process.env.EBU_UPDATE_VERSION_URL ?? `https://raw.githubusercontent.com/${REPO}/main/package.json`;
-const archiveUrl = process.env.EBU_UPDATE_ARCHIVE_URL ?? `https://github.com/${REPO}/archive/refs/heads/main.tar.gz`;
+// EBU_UPDATE_SOURCE points tests at a local stand-in for GitHub, and EBU_UPDATE=off turns updates off
+const source = process.env.EBU_UPDATE_SOURCE;
+const urls = source
+  ? { commit: `${source}/commit`, version: sha => `${source}/${sha}/package.json`, archive: sha => `${source}/${sha}.tar.gz` }
+  : {
+    commit: `https://api.github.com/repos/${REPO}/commits/main`,
+    version: sha => `https://raw.githubusercontent.com/${REPO}/${sha}/package.json`,
+    archive: sha => `https://github.com/${REPO}/archive/${sha}.tar.gz`,
+  };
 const enabled = installed && process.env.EBU_UPDATE !== 'off';
 const EVERY_MS = 4 * 3600000;
 const RETRY_MS = Number(process.env.EBU_UPDATE_RETRY_MS ?? 10 * 60000);
@@ -61,31 +68,40 @@ export function scheduleUpdates({ log, idle }) {
 let retry = () => {};
 
 async function check({ log, idle }) {
-  let latest;
+  let commit, latest;
   try {
-    const response = await fetch(versionUrl, { signal: AbortSignal.timeout(30000), cache: 'no-store' });
+    const response = await fetch(urls.commit, { signal: AbortSignal.timeout(30000), cache: 'no-store', headers: { accept: 'application/vnd.github.sha' } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    commit = (await response.text()).trim();
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('no commit id in the answer');
+  } catch (error) { throw new Error(`Could not look up the latest commit on GitHub (${error.message}).`); }
+  try {
+    const response = await fetch(urls.version(commit), { signal: AbortSignal.timeout(30000), cache: 'no-store' });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     latest = (await response.json())?.version;
   } catch (error) { throw new Error(`Could not read the latest version from GitHub (${error.message}).`); }
   if (!newer(latest, VERSION)) { recordUpdate({ latest }); return; }
-  log('a newer version is available', latest);
-  const source = await download(latest);
+  // A version whose install failed is tried again at the next regular check, not each time the server starts
+  const last = readJson(updateFile);
+  if (last?.failed === latest && Date.now() - Date.parse(last.checked) < EVERY_MS) { log('the install of', latest, 'failed recently, so it waits for the next check'); return; }
+  log('a newer version is available', latest, commit);
+  const source = await download(latest, commit);
   pending = source.version;
   while (!idle()) await sleep(5000);
   log('installing', source.version);
   install(source, log);
 }
 
-// Downloads and unpacks the archive, and returns the folder holding the new copy. A copy that is not easy-browser-use,
-// is incomplete, or is not newer than the running one is refused.
-async function download(latest) {
+// Downloads and unpacks the archive of the commit whose version was read, and returns the folder holding the new copy.
+// A copy that is not easy-browser-use, is incomplete, or is not the version read is refused.
+async function download(latest, commit) {
   rmSync(workDir, { recursive: true, force: true });
   const files = join(workDir, 'files');
   mkdirSync(files, { recursive: true });
-  const archive = join(workDir, 'main.tar.gz');
+  const archive = join(workDir, 'source.tar.gz');
   let bytes;
   try {
-    const response = await fetch(archiveUrl, { signal: AbortSignal.timeout(300000) });
+    const response = await fetch(urls.archive(commit), { signal: AbortSignal.timeout(300000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     bytes = Buffer.from(await response.arrayBuffer());
   } catch (error) { throw new Error(`Could not download ${latest} (${error.message}).`); }
@@ -99,7 +115,7 @@ async function download(latest) {
   const root = top.length === 1 ? join(files, top[0]) : files;
   const pkg = readJson(join(root, 'package.json'));
   if (pkg?.name !== 'easy-browser-use' || !existsSync(join(root, 'server', 'setup.mjs'))) throw new Error(`The archive for ${latest} does not hold a copy of easy-browser-use.`);
-  if (!newer(pkg.version, VERSION)) throw new Error(`The archive holds ${pkg.version}, which is not newer than ${VERSION}, so it was not installed.`);
+  if (pkg.version !== latest) throw new Error(`The archive holds ${pkg.version}, not ${latest}, so it was not installed.`);
   return { root, version: pkg.version };
 }
 

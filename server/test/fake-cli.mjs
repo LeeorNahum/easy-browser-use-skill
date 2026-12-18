@@ -1,6 +1,7 @@
 // Plays the claude and codex commands for the setup tests: mcp get, add and remove. Claude Code's registrations live in
 // a JSON file, and Codex's in CODEX_HOME's config.toml, written the way codex writes a server's table. Without both
 // test variables it refuses, so it can never touch a real configuration.
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -27,6 +28,8 @@ if (tool === 'claude') {
     done(0, `Added stdio MCP server ${name}`);
   }
   if (action === 'remove') {
+    // A test's agent session that starts the server while the uninstall runs
+    if (process.env.EBU_FAKE_CLI_ON_REMOVE) spawnSync(process.execPath, JSON.parse(process.env.EBU_FAKE_CLI_ON_REMOVE), { stdio: 'ignore', timeout: 20000 });
     if (!server) done(1, `No user-scoped MCP server found with name: ${name}`);
     delete store.claude[name];
     done(0, `Removed MCP server ${name}`);

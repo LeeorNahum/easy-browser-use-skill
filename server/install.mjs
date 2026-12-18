@@ -1,15 +1,18 @@
 // Installs, checks and removes easy-browser-use for the current Windows user. The runtime lives in one folder,
 // appDir, and Chrome, the native host and each harness are pointed there, so nothing points at a skill folder, a
 // checkout or a package cache. A new version is copied beside appDir and checked, and once the server has paused
-// and finished its running calls, it takes appDir's place, so appDir always holds one whole version. setup.mjs is
-// the command line for this, and an automatic update runs the same install from the downloaded copy.
+// and finished its running calls, it takes appDir's place, so appDir always holds one whole version. The previous
+// version waits beside it until the new server runs and the extension is back on the new files, and goes back in
+// place when they do not. setup.mjs is the command line for this, and an automatic update runs the same install from
+// the downloaded copy.
 import { execFile } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { VERSION, appDir, connectServer, ensureStateDir, onJsonLines, pipePath, readJson, repoDir, samePath, sendLine, serverJson, sleep, stateDir } from './common.mjs';
+import { VERSION, appDir, connectServer, ensureStateDir, extensionBuild, onJsonLines, pipePath, readJson, repoDir, samePath, sendLine, serverJson, sleep, startServer, stateDir } from './common.mjs';
+import { extensionElsewhere } from './messages.mjs';
 import { chromePath, profileInUse } from './chrome.mjs';
 import { compareVersions, recordUpdate, updateFile } from './update.mjs';
 
@@ -20,7 +23,6 @@ const manifestFile = join(stateDir, 'native-host.json');
 const launcherFile = join(stateDir, 'native-host.cmd');
 export const adapterPath = join(appDir, 'server', 'adapter.mjs');
 const hostScript = join(appDir, 'server', 'native-host.mjs');
-const serverScript = join(appDir, 'server', 'server.mjs');
 const extensionDir = join(appDir, 'extension');
 const codexConfig = () => join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml');
 const APPROVAL = 'default_tools_approval_mode = "approve"';
@@ -92,8 +94,9 @@ async function renameWithin(from, to, ms, rename) {
 }
 
 // Puts the checked copy in `staged` in place of `target` with two renames in one folder, so Chrome's path to the
-// extension stays the same and `target` never holds parts of two versions. When the second rename fails, the old
-// runtime goes back. Throws with what happened, and what was left where.
+// extension stays the same and `target` never holds parts of two versions. Returns where the previous runtime waits,
+// `target`.old, until the new one is known to run. When the second rename fails, the old runtime goes back. Throws
+// with what happened, and what was left where.
 export async function swapRuntime(staged, target, { rename = renameSync, retryMs = 5000 } = {}) {
   const old = `${target}.old`;
   const had = existsSync(target);
@@ -109,12 +112,24 @@ export async function swapRuntime(staged, target, { rename = renameSync, retryMs
     }
     throw new Error(`The new version could not be put in ${target} (${error.code ?? error.message}), so the previous version stays.`);
   }
-  if (had) { try { rmSync(old, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} }
+  return had ? old : undefined;
+}
+
+// Puts the previous runtime back in place of a new one that did not run. The new one is left beside it under a name
+// the next install removes.
+export async function putBack(previous, target, { rename = renameSync, retryMs = 5000 } = {}) {
+  const failed = `${target}.new-${randomBytes(4).toString('hex')}`;
+  await renameWithin(target, failed, retryMs, rename);
+  try { await renameWithin(previous, target, 30000, rename); } catch (error) {
+    await renameWithin(failed, target, 30000, rename);
+    throw error;
+  }
+  try { rmSync(failed, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
 }
 
 // What an install that stopped partway left in the state folder: a previous version between the two renames goes
 // back in place, and copies that were never put in place are removed
-const leftover = /^app\.(old|new-[0-9a-f]+)$/i;
+const leftover = /^app\.(old|removed|new-[0-9a-f]+)$/i;
 function recoverRuntime() {
   const old = `${appDir}.old`;
   if (existsSync(old) && !existsSync(appDir)) renameSync(old, appDir);
@@ -123,24 +138,18 @@ function recoverRuntime() {
   }
 }
 
-// One install or uninstall at a time for this Windows user, also when no server runs to hold the others off
-const lockFile = join(stateDir, 'setup.lock');
+// One install or uninstall at a time for this Windows user, also when no server runs to hold the others off. Only one
+// process can listen on a named pipe, and Windows closes it when that process ends, however it ends, so a setup that
+// dies never leaves the lock behind. Resolves with the lock to close, or undefined when another setup holds it.
+const lockPipe = `${pipePath}-setup`;
 function takeLock() {
-  ensureStateDir();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try { writeFileSync(lockFile, String(process.pid), { flag: 'wx' }); return true; } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      const pid = Number(readJson(lockFile));
-      if (pid && pid !== process.pid && alive(pid)) return false;
-      rmSync(lockFile, { force: true });
-    }
-  }
-  return false;
+  return new Promise((resolve, reject) => {
+    const lock = createServer(socket => socket.destroy());
+    lock.once('error', error => (error.code === 'EADDRINUSE' ? resolve(undefined) : reject(error)));
+    lock.listen(lockPipe, () => { lock.unref(); resolve(lock); });
+  });
 }
-function dropLock() {
-  try { if (Number(readJson(lockFile)) === process.pid) rmSync(lockFile, { force: true }); } catch {}
-}
-const locked = () => `Another install or uninstall is running (process ${readJson(lockFile)}). Run this again once it ends.`;
+const locked = 'Another install or uninstall is running. Run this again once it ends.';
 
 // ---------- the native host ----------
 
@@ -342,15 +351,16 @@ export async function commandLineOf(pid) {
   return r.ok ? r.out.trim() : '';
 }
 
-// The server.mjs a process runs, when Windows shows it runs one from a copy of easy-browser-use (a checkout, the
-// installed copy or any other), since a process id in server.json may by now belong to something else
+// The words of a Windows command line, as a program started by Node or a shell receives them
+export const commandWords = line => [...line.matchAll(/"([^"]*)"|(\S+)/g)].map(m => m[1] ?? m[2]);
+
+// The server.mjs a process runs, when Windows shows that Node runs it as its script from a copy of easy-browser-use (a
+// checkout, the installed copy or any other), since a process id in server.json may by now belong to something else.
+// A process that only takes such a path as an argument is never taken for the server.
 export async function serverScriptOf(pid) {
-  const line = await commandLineOf(pid);
-  for (const match of line.matchAll(/"([^"]*\\server\\server\.mjs)"|([^\s"]*\\server\\server\.mjs)/gi)) {
-    const script = match[1] ?? match[2];
-    if (readJson(join(dirname(dirname(script)), 'package.json'))?.name === NAME) return script;
-  }
-  return undefined;
+  const [exe, script] = commandWords(await commandLineOf(pid));
+  if (!exe || !script || !/^node(\.exe)?$/i.test(basename(exe)) || !/\\server\\server\.mjs$/i.test(script)) return undefined;
+  return readJson(join(dirname(dirname(script)), 'package.json'))?.name === NAME ? script : undefined;
 }
 
 // How long setup lets running browser calls finish. The longest call an agent can make ends well inside it.
@@ -359,29 +369,35 @@ const DRAIN_MS = Number(process.env.EBU_DRAIN_MS ?? 180000);
 // Takes the server that owns the pipe out of service for setup. A server that takes part stops admitting tool calls,
 // lets the running ones finish and holds there, so { link } comes back holding it. One that does not answer, or does
 // not know this step, is stopped once Windows shows it runs an easy-browser-use server.mjs, and { stopped } names
-// it. { busy } says why setup has to wait and changes nothing. {} means no server runs.
+// it. {} means no server runs. Nothing changes when setup cannot go on: { wait } names work that ends by itself, with
+// { until } saying when, and { blocked } something that does not, with { next } giving the step for a person.
 async function holdServer() {
   const link = await controlLink();
   if (link) {
     const r = await link.request('maintenance', DRAIN_MS + 15000, { waitMs: DRAIN_MS });
     if (r.ok) return { link };
     link.close();
-    if (r.busy) return { busy: r.error };
+    if (r.busy) return { wait: r.error, until: r.waitFor === 'calls' ? 'they finish' : 'it ends' };
   }
   const pid = link?.welcome?.pid ?? readJson(serverJson)?.pid;
   const script = pid && alive(pid) ? await serverScriptOf(pid) : undefined;
   let stopped;
   if (script) {
     try { process.kill(pid); } catch {}
-    if (!(await untilGone(pid, 5000))) return { busy: `The server (process ${pid}) did not stop.` };
+    if (!(await untilGone(pid, 5000))) return { blocked: `The server (process ${pid}) did not stop.`, next: verb => `End it in Task Manager, then run the ${verb} again.` };
     stopped = { pid, script };
   }
   // A process reads as ended a moment before Windows closes its handles, the pipe among them
   let held = await pipeHeld();
   for (const end = Date.now() + (stopped ? 5000 : 0); held && Date.now() < end;) { await sleep(100); held = await pipeHeld(); }
-  if (held) return { busy: `A program that is not an easy-browser-use server answers on ${pipePath}.` };
+  if (held) return { blocked: `A program that is not an easy-browser-use server answers on ${pipePath}.`, next: verb => `Close the program that holds it, then run the ${verb} again.` };
   return stopped ? { stopped } : {};
 }
+
+// Says why setup changed nothing, when holdServer could not take the server
+const refusal = (held, verb, changed) => (held.wait
+  ? `${changed}: ${held.wait} Run the ${verb} again once ${held.until}.`
+  : `${changed}: ${held.blocked} ${held.next(verb)}`);
 
 // Lets go of a server held for setup without changing anything, so it serves again
 async function release(held) {
@@ -392,19 +408,19 @@ async function release(held) {
 
 const stoppedLine = ({ pid, script }) => `Stopped the server (process ${pid}) running ${script}, which did not take part in setup.`;
 
-// The extension as the running server sees it: connected, not connected, or no server running
+// The extension as the running server sees it: connected and on which build, not connected, or no server running
 async function extensionState() {
   const link = await controlLink();
   if (!link) return { server: false };
   const r = await link.request('status');
   link.close();
-  return { server: true, app: link.welcome?.app, version: link.welcome?.server, connected: Boolean(r.extension?.connected) };
+  return { server: true, app: link.welcome?.app, version: link.welcome?.server, connected: Boolean(r.extension?.connected), build: r.extension?.build };
 }
 
-// The server that answers on the pipe within a few seconds, once whoever reconnects has started one
-async function serverBack() {
+// The server that answers on the pipe within a while, once whoever reconnects has started one
+async function serverBack(ms = 5000) {
   let state = await extensionState();
-  for (const end = Date.now() + 5000; !state.server && Date.now() < end;) { await sleep(500); state = await extensionState(); }
+  for (const end = Date.now() + ms; !state.server && Date.now() < end;) { await sleep(500); state = await extensionState(); }
   return state;
 }
 
@@ -425,11 +441,16 @@ async function restart(held) {
   return { line: 'The server did not answer the restart, so it may still run the previous version until it restarts.' };
 }
 
+// How long a reloaded extension gets to connect to the new server
+const RECONNECT_MS = Number(process.env.EBU_RECONNECT_MS ?? 20000);
+
 // Installs the copy in `from` into appDir and registers it. Returns the report, one line each, whether it worked,
-// and whether it waited for browser calls and changed nothing (deferred).
+// and whether it waited for work to end and changed nothing (deferred).
 export async function install({ from = repoDir, update = false } = {}) {
-  if (!takeLock()) return { ok: false, deferred: true, report: [locked()] };
-  try { return await installLocked(from, update); } finally { dropLock(); }
+  let lock;
+  try { lock = await takeLock(); } catch (error) { return { ok: false, report: [`Could not start the install: ${error.message}`] }; }
+  if (!lock) return { ok: false, deferred: true, report: [locked] };
+  try { return await installLocked(from, update); } finally { lock.close(); }
 }
 
 async function installLocked(from, update) {
@@ -437,18 +458,21 @@ async function installLocked(from, update) {
   const failed = [];
   const version = versionOf(from);
   let staged;
+  const dropStaged = () => { if (staged) { try { rmSync(staged, { recursive: true, force: true }); } catch {} } staged = undefined; };
   const fail = message => {
-    if (staged) { try { rmSync(staged, { recursive: true, force: true }); } catch {} }
+    dropStaged();
     if (update) recordUpdate({ error: message });
     return { ok: false, report: [message] };
   };
 
-  let installed; // the report line once the new files are in place
+  let installed; // the report line once the new files run
   let target;
+  let before;
   try {
+    ensureStateDir();
     recoverRuntime();
     if (readJson(join(from, 'package.json'))?.name !== NAME) throw new Error(`${from} is not a copy of ${NAME}.`);
-    const before = versionOf(appDir);
+    before = versionOf(appDir);
     target = version;
     if (samePath(from, appDir)) report.push(`${NAME} ${version} is installed in ${appDir}.`);
     else if (before && compareVersions(version, before) < 0) { target = before; report.push(`${appDir} already holds ${before}, newer than this copy's ${version}, so it was kept.`); }
@@ -470,36 +494,47 @@ async function installLocked(from, update) {
   let held = {};
   if (copy || stale) {
     held = await holdServer();
-    if (held.busy) {
-      if (staged) { try { rmSync(staged, { recursive: true, force: true }); } catch {} }
-      return { ok: false, deferred: true, report: [`Nothing was changed: ${held.busy} Run the install again once they finish.`] };
+    if (held.wait || held.blocked) {
+      dropStaged();
+      const message = refusal(held, 'install', 'Nothing was changed');
+      if (update && held.blocked) recordUpdate({ error: message });
+      return { ok: false, deferred: Boolean(held.wait), report: [message] };
     }
     if (held.stopped) report.push(stoppedLine(held.stopped));
   }
 
+  let previous; // the version that was installed, kept beside appDir until the new one runs
   if (copy) {
-    try { await swapRuntime(staged, appDir); } catch (error) {
+    try { previous = await swapRuntime(staged, appDir); } catch (error) {
       await release(held);
       return fail(`Could not install ${version}: ${error.message}`);
     }
     staged = undefined;
-    report.push(installed);
+    // A folder with no version in it is nothing to go back to
+    if (previous && !before) { try { rmSync(previous, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} previous = undefined; }
   }
 
   // Registered before the restart, so the native host Chrome starts after the reload is the installed one
   try { await registerHost(); report.push('Registered the native host with Chrome.'); } catch (error) { failed.push(error.message); }
 
+  const build = extensionBuild(appDir);
   let reloaded = false;
   if (held.link) {
     const r = await restart(held);
     reloaded = r.reloaded;
     report.push(r.line);
   }
-  if (held.link || held.stopped) {
-    // The native host or an agent session starts a server on the freed pipe. One from another copy is stopped once
-    // more, and so is the installed one when the extension still runs the previous files.
+  if (held.link || held.stopped || previous) {
+    // The native host or an agent session starts a server on the freed pipe. When nobody does after an update, setup
+    // starts the installed one, so the new version is seen running before the previous one goes.
     let next = await serverBack();
-    if (next.server && (!isCurrent(next) || (copy && !reloaded && next.connected))) {
+    if (!next.server && previous) {
+      startServer(() => {}, join(appDir, 'server', 'server.mjs'));
+      next = await serverBack(10000);
+    }
+    // One from another copy is stopped once more, and so is the installed one when the extension still runs other
+    // files than the new ones
+    if (next.server && (!isCurrent(next) || (copy && !reloaded && next.connected && next.build !== build))) {
       const again = await holdServer();
       if (again.link) {
         const r = await restart(again);
@@ -507,9 +542,39 @@ async function installLocked(from, update) {
         report.push(isCurrent(next) ? r.line : `Stopped a server from ${next.app ?? 'another copy'} that took the pipe. ${r.line}`);
       } else if (again.stopped) report.push(stoppedLine(again.stopped));
       next = await serverBack();
-      if (next.server && !isCurrent(next)) failed.push(`A server from ${next.app ?? 'another copy'} keeps taking the pipe. Something registered to that copy starts it: reload Easy Browser Use in chrome://extensions, and restart agent sessions registered to that copy.`);
+      if (next.server && !isCurrent(next) && !previous) failed.push(`A server from ${next.app ?? 'another copy'} keeps taking the pipe. Something registered to that copy starts it: reload Easy Browser Use in chrome://extensions, and restart agent sessions registered to that copy.`);
     }
   }
+
+  // After a reload, the extension starts the new server through the native host. It has to come back on the
+  // installed files when it was connected before.
+  const expectExtension = reloaded || running.connected;
+  let ext = await extensionState();
+  for (const end = Date.now() + RECONNECT_MS; expectExtension && !(ext.connected && ext.build === build) && Date.now() < end;) { await sleep(1000); ext = await extensionState(); }
+  // Files that still differ come from another folder, unless the extension may still run the previous files from
+  // appDir because Chrome did not reload it
+  const differs = ext.connected && ext.build !== build;
+  const elsewhere = differs && (reloaded || !copy || !before) ? extensionElsewhere({ running: ext.build, installed: build, folder: extensionDir }) : undefined;
+  const stillOld = differs && !elsewhere;
+
+  if (previous) {
+    // The new version counts as installed only once its server runs from appDir and the extension is back on its files
+    const why = !ext.server ? 'no server started from it'
+      : !isCurrent(ext) ? `the server that answers runs ${ext.version ?? 'another version'} from ${ext.app ?? 'another copy'}`
+      : elsewhere ? 'Chrome did not run its extension'
+      : stillOld ? 'Chrome did not reload the extension'
+      : expectExtension && !ext.connected ? `the extension did not connect within ${Math.round(RECONNECT_MS / 1000)} s`
+      : undefined;
+    if (why) {
+      const back = await rollBack(previous);
+      const lines = [`${version} was put in ${appDir}, but ${why}.`, ...(elsewhere ? [elsewhere] : []), back ?? `${before} is back in its place.`];
+      if (stillOld && !back) lines.push('Reload Easy Browser Use at chrome://extensions of the everyday Chrome profile, then run the install again.');
+      if (update) recordUpdate({ error: [...lines, ...failed].join(' '), failed: version });
+      return { ok: false, report: [...report, ...lines, ...failed] };
+    }
+    try { rmSync(previous, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+  }
+  if (copy) report.push(installed);
 
   for (const harness of harnesses) {
     const cli = findOnPath(harness.command);
@@ -521,10 +586,8 @@ async function installLocked(from, update) {
     } catch (error) { failed.push(`${harness.label}: ${error.message}`); }
   }
 
-  // After a reload, the extension starts the new server through the native host
-  let ext = await extensionState();
-  for (const end = Date.now() + 20000; reloaded && !ext.connected && Date.now() < end;) { await sleep(1000); ext = await extensionState(); }
-  if (ext.connected) report.push('The extension is connected.');
+  if (elsewhere) failed.push(elsewhere);
+  else if (ext.connected) report.push('The extension is connected.');
   else if (profileInUse()) report.push(`The extension is not connected. One step is left for the person at this computer, or an agent that can use the desktop: ${loadStep()}. When Easy Browser Use is already listed there, turn it on and reload it.`);
   else report.push(`Chrome is closed, so the extension could not be checked. If Easy Browser Use is not yet in Chrome, the person at this computer, or an agent that can use the desktop, does one step: ${loadStep()}.`);
 
@@ -532,12 +595,26 @@ async function installLocked(from, update) {
   return { ok: !failed.length, report: [...report, ...failed] };
 }
 
-// What is missing, one line each, changing nothing
-export async function check() {
-  const missing = [];
+// Puts the previous runtime back after the new one did not run: the server that now holds the pipe is paused, the
+// files go back, and the restart has the extension reload them. Returns what kept it from happening, if anything.
+async function rollBack(previous) {
+  const held = await holdServer();
+  if (held.wait || held.blocked) return `The previous version could not be put back: ${held.wait ?? held.blocked} It waits in ${previous}, and the next install removes it.`;
+  try { await putBack(previous, appDir); } catch (error) {
+    await release(held);
+    return `The previous version could not be put back (${error.code ?? error.message}). It waits in ${previous}, and the next install removes it.`;
+  }
+  try { await registerHost(); } catch {}
+  if (held.link) await restart(held);
+  return undefined;
+}
+
+// What is missing, one line each, changing nothing. installCommand is how the person runs the install.
+export async function check({ installCommand = 'the install' } = {}) {
   const version = versionOf(appDir);
-  if (!version) missing.push(`${NAME} is not installed in ${appDir}.`);
-  else if (versionOf(repoDir) && !samePath(repoDir, appDir) && compareVersions(versionOf(repoDir), version) > 0) missing.push(`The installed copy is ${version}, older than this copy's ${versionOf(repoDir)}.`);
+  if (!version) return { ok: false, report: [`${NAME} is not installed in ${appDir}. To install it, run ${installCommand}.`] };
+  const missing = [];
+  if (versionOf(repoDir) && !samePath(repoDir, appDir) && compareVersions(versionOf(repoDir), version) > 0) missing.push(`The installed copy is ${version}, older than this copy's ${versionOf(repoDir)}.`);
   missing.push(...await hostProblems());
   if (!(await chromePath())) missing.push('Chrome could not be found.');
   for (const harness of harnesses) {
@@ -546,7 +623,9 @@ export async function check() {
   }
   const ext = await extensionState();
   if (ext.server && ext.app && !samePath(ext.app, appDir)) missing.push(`The running server is from ${ext.app}, not the installed copy.`);
+  const build = extensionBuild(appDir);
   if (!ext.connected) missing.push(profileInUse() ? 'The extension is not connected to the server.' : 'Chrome is closed, so the extension is not connected.');
+  else if (ext.build !== build) missing.push(extensionElsewhere({ running: ext.build, installed: build, folder: extensionDir }));
   const error = readJson(updateFile)?.error;
   if (error) missing.push(`The last automatic update failed: ${error}`);
   return { ok: !missing.length, version, report: missing.length ? missing : [`${NAME} ${version} is installed, registered and connected.`] };
@@ -556,32 +635,35 @@ export async function check() {
 // only what it saw: whether the extension went away after the request, and whether the server process ended.
 async function stopForUninstall() {
   const held = await holdServer();
-  if (held.busy) return { busy: held.busy };
-  if (held.stopped) return { stopped: true, line: stoppedLine(held.stopped) };
+  if (held.wait || held.blocked) return held;
+  if (held.stopped) return { line: stoppedLine(held.stopped) };
   if (!held.link) return {};
   const pid = held.link.welcome?.pid;
   const r = await held.link.request('uninstall', 30000);
   held.link.close();
-  const gone = await untilGone(pid, 10000);
-  return { stopped: gone, pid, extension: r.extension, line: gone ? 'Stopped the server.' : undefined };
+  if (!(await untilGone(pid, 10000))) return { extension: r.extension, blocked: `The server (process ${pid}) did not stop.`, next: verb => `End it in Task Manager, then run the ${verb} again.` };
+  return { extension: r.extension, line: 'Stopped the server.' };
 }
 
-// Removes the extension (when it is connected), the server and helper, the registrations, and every file
+// Removes the extension (when it is connected), the server and helper, the registrations, and every file. Stops
+// before deleting anything while a server still runs.
 export async function uninstall() {
-  if (!takeLock()) return { ok: false, deferred: true, report: [locked()] };
-  // The lock goes with the state folder
-  try { return await uninstallLocked(); } finally { dropLock(); }
+  let lock;
+  try { lock = await takeLock(); } catch (error) { return { ok: false, report: [`Could not start the uninstall: ${error.message}`] }; }
+  if (!lock) return { ok: false, deferred: true, report: [locked] };
+  try { return await uninstallLocked(); } finally { lock.close(); }
 }
 
 async function uninstallLocked() {
   const report = [];
-  const left = [];
   const first = await stopForUninstall();
-  if (first.busy) return { ok: false, deferred: true, report: [`Nothing was removed: ${first.busy} Run the uninstall again once they finish.`] };
-  if (first.extension === 'gone') report.push('The extension was asked to remove itself from Chrome, and it disconnected and did not come back.');
+  const gone = first.extension === 'gone';
+  if (gone) report.push('The extension was asked to remove itself from Chrome, and it disconnected and did not come back.');
+  if (first.wait) return { ok: false, deferred: true, report: [refusal(first, 'uninstall', 'Nothing was removed')] };
+  if (first.blocked) return { ok: false, report: [...report, refusal(first, 'uninstall', first.extension ? 'Nothing else was removed' : 'Nothing was removed')] };
   if (first.line) report.push(first.line);
-  if (first.pid && !first.stopped) left.push(`The server (process ${first.pid}) is still running. End it in Task Manager before deleting ${stateDir}.`);
 
+  const left = [];
   if (await registeredManifest()) {
     const r = await run(system32('reg.exe'), ['delete', hostKey, '/f']);
     if (r.ok) report.push('Removed the native host registration.');
@@ -593,23 +675,40 @@ async function uninstallLocked() {
     try { if (await harness.remove(cli)) report.push(`Removed the tools from ${harness.label}.`); } catch (error) { left.push(`${harness.label}: ${error.message}`); }
   }
 
-  // An agent session still open restarts the server on its next call. With the installed copy gone first, no new one
-  // can start, and one that started in the meantime is stopped before the state folder goes.
+  // An agent session still open starts the server again on its next call. Once appDir is moved aside no server can
+  // start from it, and one that started before is stopped, the same checked way, before any file goes. The pipe is
+  // checked again after the delete for a server that started while it ran.
+  const filesLeft = await removeFiles(report);
+  if (filesLeft) left.push(filesLeft);
+  else report.push(`Deleted ${stateDir}.`);
+
+  const declined = ['stayed', 'reconnected', 'failed'].includes(first.extension) ? 'The extension did not remove itself from Chrome. ' : '';
+  const extensionLeft = !gone;
+  if (extensionLeft) left.push(`${declined}If Easy Browser Use is still in chrome://extensions of the everyday Chrome profile, the person at this computer removes it there.`);
+  return { ok: !left.length, extensionLeft: extensionLeft && left.length === 1, report: [...report, ...left] };
+}
+
+// Deletes the state folder with no server running from it. Returns what is left, if anything.
+async function removeFiles(report) {
+  const aside = join(stateDir, 'app.removed');
+  if (existsSync(appDir)) {
+    try { await renameWithin(appDir, aside, 5000, renameSync); } catch (error) {
+      return `${appDir} could not be deleted (${error.code ?? error.message}). A program has a file or folder in it open. Close it, then run the uninstall again.`;
+    }
+    await sleep(1000); // a server that was starting from appDir when it moved is listening by now
+  }
   let error;
-  for (let attempt = 0; attempt < 3 && existsSync(stateDir); attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const late = await stopForUninstall();
+    if (late.wait || late.blocked) return `A server started again during the uninstall. ${refusal(late, 'uninstall', `${stateDir} was not deleted`)}`;
+    if (late.line) report.push(`A server started again during the uninstall. ${late.line}`);
     try {
-      rmSync(appDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-      await stopForUninstall();
       // The helper stops a moment after the server that ran it, so its files may take a few tries
       rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
       error = undefined;
     } catch (failure) { error = failure; }
+    if (!(await pipeHeld())) break;
   }
-  if (error) left.push(`${stateDir} could not be deleted (${error.code ?? error.message}). Delete it once nothing runs from it.`);
-  else report.push(`Deleted ${stateDir}.`);
-
-  const ok = !left.length;
-  const declined = ['stayed', 'reconnected', 'failed'].includes(first.extension) ? 'The extension did not remove itself from Chrome. ' : '';
-  if (first.extension !== 'gone') left.push(`${declined}If Easy Browser Use is still in chrome://extensions of the everyday Chrome profile, the person at this computer removes it there.`);
-  return { ok, report: [...report, ...left] };
+  if (await pipeHeld()) return `A server keeps starting on ${pipePath}. Close the agent sessions that use Easy Browser Use, then run the uninstall again.`;
+  return error ? `${stateDir} could not be deleted (${error.code ?? error.message}). Delete it once nothing runs from it.` : undefined;
 }
