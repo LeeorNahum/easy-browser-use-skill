@@ -1,8 +1,8 @@
 // Runs the desktop helper as a child process, restarts it when it exits, and sends it one request at a time.
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { onJsonLines, repoDir, sendLine, sleep } from './common.mjs';
+import { join, resolve } from 'node:path';
+import { ensureStateDir, onJsonLines, repoDir, sendLine, sleep, stateDir } from './common.mjs';
 
 export class HelperClient {
   constructor({ log, logHelper, onEvent }) {
@@ -42,8 +42,12 @@ export class HelperClient {
       this.lastError = 'helper/launch.json is missing or has no command';
       return Promise.reject(new Error(this.lastError));
     }
+    ensureStateDir();
     const command = spec.command === 'node' ? process.execPath : spec.command;
-    const child = spawn(command, spec.args ?? [], { cwd: repoDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    // Paths in launch.json are relative to the package. The helper works in the state folder, so it never holds the
+    // installed copy's folder open while setup replaces or removes it.
+    const args = (spec.args ?? []).map((arg, i) => (i === 0 && spec.command === 'node' ? resolve(repoDir, arg) : arg));
+    const child = spawn(command, args, { cwd: stateDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.child = child;
     this.ready = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('the helper did not say ready within 15 s')), 15000);

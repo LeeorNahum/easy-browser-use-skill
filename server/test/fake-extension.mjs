@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { serverDir, started } from './fakes.mjs';
 
 export class FakeExtension {
-  constructor(env, { browserSession = 'b1', windows } = {}) {
+  // host is the native host Chrome would start: the checkout's, or the installed copy's for setup tests
+  constructor(env, { browserSession = 'b1', windows, host = join(serverDir, 'native-host.mjs') } = {}) {
     this.env = env;
+    this.host = host;
     this.browserSession = browserSession;
     this.windows = windows ?? [{ id: 1, focused: true, state: 'normal', left: 0, top: 0, width: 1000, height: 800, tabs: [
       { id: 101, index: 0, active: false, title: 'Mail', url: 'https://mail.example/' },
@@ -21,7 +23,7 @@ export class FakeExtension {
 
   start() {
     started.add(this);
-    this.child = spawn(process.execPath, [join(serverDir, 'native-host.mjs'), 'chrome-extension://fake/'], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    this.child = spawn(process.execPath, [this.host, 'chrome-extension://fake/'], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
     let buffer = Buffer.alloc(0);
     this.child.stdout.on('data', chunk => {
       buffer = Buffer.concat([buffer, chunk]);
@@ -116,6 +118,9 @@ export class FakeExtension {
         return;
       }
       case 'watch.stop': this.watches.delete(p.watch); return reply({});
+      // Chrome closes the port, and after a reload starts the native host again
+      case 'extension.reload': reply({ reloading: true }); setTimeout(() => { this.stop(); this.start(); }, 100); return;
+      case 'extension.uninstall': reply({ uninstalling: true }); setTimeout(() => { this.stop(); this.removed = true; }, 100); return;
       default: return error('UNSUPPORTED', `fake has no ${message.op}`);
     }
   }

@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.13';
+const BUILD = '3.0.0-2026-12-15.14';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -1122,6 +1122,11 @@ const OPS = {
   async 'extension.reload'() {
     setTimeout(() => chrome.runtime.reload(), 100);
     return { reloading: true };
+  },
+  // Setup's uninstall. A self uninstall needs no management permission and shows no dialog.
+  async 'extension.uninstall'() {
+    setTimeout(() => chrome.management.uninstallSelf(), 100);
+    return { uninstalling: true };
   },
   async 'download.cancel'({ downloadId }) {
     await chrome.downloads.cancel(Number(downloadId));

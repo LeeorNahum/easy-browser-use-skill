@@ -1,11 +1,11 @@
-// What the adapter, the native host and the server share: where state lives, the pipe's name, JSON-lines framing,
-// and connecting to the one server per Windows user, starting it when it is not running.
+// What the adapter, the native host, the server and setup share: where state and the installed copy live, the pipe's
+// name, JSON-lines framing, and connecting to the one server per Windows user, starting it when it is not running.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir, userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -14,12 +14,18 @@ export const repoDir = dirname(serverDir);
 
 // EBU_STATE_DIR and EBU_PIPE exist for tests, so a test server never meets the real one
 export const stateDir = process.env.EBU_STATE_DIR
-  ?? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'easy-browser-use', 'v3');
+  ?? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'easy-browser-use');
+// The one installed copy of the runtime. Chrome loads the extension from here and every registration points here, so
+// these paths stay the same across updates.
+export const appDir = join(stateDir, 'app');
+export const samePath = (a, b) => resolve(a).toLowerCase() === resolve(b).toLowerCase();
+// Whether this code runs from the installed copy. Only that copy updates itself.
+export const installed = samePath(repoDir, appDir);
 // The account name from Windows itself, so a harness that trims the environment still finds the same server
 const user = (() => { try { return userInfo().username; } catch { return process.env.USERNAME ?? 'user'; } })()
   .toLowerCase().replace(/[^a-z0-9._-]/g, '_');
 export const pipePath = process.env.EBU_PIPE
-  ?? (process.platform === 'win32' ? `\\\\.\\pipe\\easy-browser-use-v3-${user}` : join(stateDir, 'server.sock'));
+  ?? (process.platform === 'win32' ? `\\\\.\\pipe\\easy-browser-use-${user}` : join(stateDir, 'server.sock'));
 export const serverJson = join(stateDir, 'server.json');
 
 export function ensureStateDir() { mkdirSync(stateDir, { recursive: true }); }
@@ -77,8 +83,9 @@ export function sendLine(stream, message) {
 // Starts the server detached and hidden, so it outlives the process that started it. Its stdio goes nowhere: the
 // server keeps its own log. Two starts at once are harmless, since the one that cannot listen exits.
 // What the server keeps of the environment of whoever started it: what Windows, Node and Chrome need, and the
-// EBU_ settings tests use. An agent's own variables, tokens included, stay with that agent.
-const KEEP = /^(SystemRoot|SystemDrive|windir|ComSpec|PATH|PATHEXT|TEMP|TMP|USERPROFILE|USERNAME|USERDOMAIN|HOMEDRIVE|HOMEPATH|LOCALAPPDATA|APPDATA|ProgramData|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|CommonProgramFiles|CommonProgramFiles\(x86\)|PUBLIC|ALLUSERSPROFILE|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|EBU_.*)$/i;
+// EBU_ settings tests use, and where Claude Code and Codex keep their settings, which an automatic update registers
+// in. An agent's own variables, tokens included, stay with that agent.
+const KEEP = /^(SystemRoot|SystemDrive|windir|ComSpec|PATH|PATHEXT|TEMP|TMP|USERPROFILE|USERNAME|USERDOMAIN|HOMEDRIVE|HOMEPATH|LOCALAPPDATA|APPDATA|ProgramData|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|CommonProgramFiles|CommonProgramFiles\(x86\)|PUBLIC|ALLUSERSPROFILE|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|CODEX_HOME|CLAUDE_CONFIG_DIR|EBU_.*)$/i;
 export const serverEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => KEEP.test(key)));
 
 export function startServer(log = () => {}) {
@@ -100,9 +107,9 @@ function tryConnect() {
   });
 }
 
-// Connects to the server, starting it if no one is listening, and says hello. Resolves with the socket and the
-// server's welcome, after which the caller owns the socket. Gives up after deadlineMs.
-export async function connectServer(hello, { deadlineMs = 15000, log = () => {} } = {}) {
+// Connects to the server, starting it if no one is listening (unless start is false), and says hello. Resolves with
+// the socket and the server's welcome, after which the caller owns the socket. Gives up after deadlineMs.
+export async function connectServer(hello, { deadlineMs = 15000, log = () => {}, start: startIfNeeded = true } = {}) {
   const start = Date.now();
   let started = false;
   let lastError;
@@ -112,6 +119,7 @@ export async function connectServer(hello, { deadlineMs = 15000, log = () => {} 
       socket = await tryConnect();
     } catch (error) {
       lastError = error;
+      if (!startIfNeeded) break;
       if (!started) { startServer(log); started = true; }
       await sleep(Math.min(100 * 2 ** attempt, 1000));
       continue;

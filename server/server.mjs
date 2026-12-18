@@ -7,12 +7,13 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { VERSION, repoDir, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
+import { VERSION, installed, repoDir, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
 import { launchChrome, profileInUse } from './chrome.mjs';
 import { FileError, confirmFile, downloadsDir, moveFile, resolveFolder, safeName, uniquePath } from './files.mjs';
 import { HelperClient } from './helper-client.mjs';
 import * as messages from './messages.mjs';
 import { schemaOf, toolNames } from './tools.mjs';
+import { scheduleUpdates, updateStatus } from './update.mjs';
 
 const log = logTo('server.log');
 // Which code this server runs: the commit of the checkout it runs from when there is one, else the version
@@ -134,12 +135,17 @@ async function ensureExtension() {
 
 async function extensionDiagnosis() {
   const manifest = join(stateDir, 'native-host.json');
-  if (!existsSync(manifest)) return 'Chrome is running but the native host is not set up on this computer. Run: node "<skill folder>\\server\\setup.mjs".';
+  if (!existsSync(manifest)) return 'Chrome is running but the native host is not set up on this computer. Run the install in Setup.';
   return 'Chrome is running but the Easy Browser Use extension has not connected. It may be missing, turned off, or blocked in this Chrome profile.';
 }
 
 async function extRequest(op, params = {}, timeoutMs = OP_MS) {
   await ensureExtension();
+  return extSend(op, params, timeoutMs);
+}
+
+// A request to the extension as it is connected now, never launching Chrome or waiting for it
+async function extSend(op, params = {}, timeoutMs = OP_MS) {
   const id = `r${generation}-${nextExtId++}`;
   const answer = await new Promise(resolve => {
     const timer = setTimeout(() => {
@@ -838,7 +844,7 @@ const handlers2 = {
     const chromeRunning = profileInUse();
     const hostManifest = join(stateDir, 'native-host.json');
     const missing = [];
-    if (!ext && !existsSync(hostManifest)) missing.push('The native host is not set up. Run: node "<skill folder>\\server\\setup.mjs".');
+    if (!ext && !existsSync(hostManifest)) missing.push('The native host is not set up. Run the install in Setup.');
     if (!chromeRunning) missing.push('Chrome is closed. The next browser call opens it.');
     else if (!ext) missing.push('The Easy Browser Use extension is not connected in Chrome.');
     for (const d of dialogs.filter(d => d.kind === 'credential')) {
@@ -852,7 +858,8 @@ const handlers2 = {
     const helperState = helper.state();
     if (!helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
     return {
-      server: { version: VERSION, build: serverBuild, pid: process.pid, startedAt },
+      server: { version: VERSION, build: serverBuild, pid: process.pid, startedAt, installed },
+      update: updateStatus(),
       chrome: { running: chromeRunning },
       extension: ext ? { connected: true, version: ext.hello.extension, ...(extBuild ? { build: extBuild } : {}), ...(ext.hello.contentBuild ? { contentBuild: ext.hello.contentBuild } : {}), browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
       helper: helperState,
@@ -1102,6 +1109,35 @@ async function runTool(session, tool, args) {
 
 let adapters = 0;
 let lastActivity = Date.now();
+let callsInFlight = 0;
+
+// Nothing is under way: no tool call, no file arriving from the extension, no Save As being answered
+const idle = () => callsInFlight === 0 && actionsInFlight === 0 && incoming.size === 0 && !dialogs.some(d => d.handled?.pending);
+async function untilIdle(ms) {
+  for (const end = Date.now() + ms; !idle() && Date.now() < end;) await sleep(250);
+}
+
+// Setup's requests: the extension's state, and a restart or an uninstall once nothing is under way. Either stops
+// listening first, so the server the reloaded extension starts can take the pipe, then asks the extension to reload or
+// remove itself, answers, and exits.
+async function onControl(socket, { id, op }) {
+  const answer = fields => sendLine(socket, { type: 'control-result', id, ok: true, ...fields });
+  if (op === 'status') { answer({ extension: { connected: Boolean(ext), ...(ext?.hello?.build ? { build: ext.hello.build } : {}) } }); return; }
+  if (op !== 'restart' && op !== 'uninstall') { sendLine(socket, { type: 'control-result', id, ok: false, error: `unknown op ${op}` }); return; }
+  log(op === 'restart' ? 'restarting for setup' : 'stopping for an uninstall');
+  await untilIdle(60000);
+  server.close();
+  let extension = 'not_connected';
+  if (ext) {
+    try {
+      await extSend(op === 'restart' ? 'extension.reload' : 'extension.uninstall', {}, 5000);
+      extension = op === 'restart' ? 'reloaded' : 'removed';
+    } catch (error) { extension = 'failed'; log(`the extension did not ${op === 'restart' ? 'reload' : 'remove itself'}`, error.message); }
+  }
+  answer({ extension });
+  await sleep(200);
+  shutdown();
+}
 
 function onClient(socket) {
   let role;
@@ -1125,13 +1161,17 @@ function onClient(socket) {
       } else if (role === 'host') {
         sendLine(socket, { type: 'welcome', server: VERSION });
         log('native host connected');
+      } else if (role === 'control') {
+        sendLine(socket, { type: 'welcome', server: VERSION, app: repoDir, pid: process.pid });
       } else socket.destroy();
       return;
     }
     if (role === 'host') { handleExtensionMessage(socket, message); return; }
+    if (role === 'control' && message.type === 'control') { onControl(socket, message).catch(error => log('control failed', error.stack)); return; }
     if (role === 'adapter' && message.type === 'call') {
       const started = Date.now();
       let reply;
+      callsInFlight++;
       try {
         const { content, data } = await runTool(session, message.tool, message.args ?? {});
         reply = { type: 'result', id: message.id, ok: true, content, data };
@@ -1139,7 +1179,7 @@ function onClient(socket) {
         const code = error.code ?? 'INTERNAL';
         if (code === 'INTERNAL' || !error.code) log('tool failed', message.tool, error.stack);
         reply = { type: 'result', id: message.id, ok: false, error: { code, detail: error.detail ?? error.message }, ...(error.data ? { data: error.data } : {}) };
-      }
+      } finally { callsInFlight--; }
       log('call', session, message.tool, reply.ok ? 'ok' : reply.error.code, `${Date.now() - started} ms`,
         ...(reply.ok && reply.data?.how ? [`how ${reply.data.how}`] : []),
         ...(!reply.ok && reply.error.detail ? [String(reply.error.detail).slice(0, 600)] : []));
@@ -1170,6 +1210,7 @@ server.listen(pipePath, () => {
   writeJsonAtomic(serverJson, { pid: process.pid, pipe: pipePath, token, version: VERSION, startedAt });
   log('listening', pipePath, `pid ${process.pid}`, `version ${VERSION}`);
   helper.start().catch(error => log('helper did not start', error.message));
+  scheduleUpdates({ log, idle });
 });
 
 // With no agent and no Chrome connected for a while, nothing needs the server, so it leaves
@@ -1181,8 +1222,8 @@ setInterval(() => {
 }, fast ? 200 : 60000).unref();
 
 async function shutdown() {
+  if (server.listening) server.close();
   await helper.stop();
-  server.close();
   const current = readJson(serverJson);
   if (current?.pid === process.pid) { try { unlinkSync(serverJson); } catch {} }
   process.exit(0);
