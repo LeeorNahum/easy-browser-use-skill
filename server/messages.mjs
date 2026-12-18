@@ -351,15 +351,21 @@ function promptLines(prompts) {
   })
 }
 
+// Chrome runs the extension from a folder other than the installed copy's, which status and setup both report
+export const extensionElsewhere = ({ running, installed, folder }) =>
+  `Chrome runs build ${running ?? '(none reported)'} of Easy Browser Use, not build ${installed} from "${folder}", so Chrome loads it from another folder. In the everyday Chrome profile, open chrome://extensions, remove Easy Browser Use, then choose Load unpacked and select "${folder}".`
+
+const notConnected = 'If Easy Browser Use is not listed at chrome://extensions, run the install (see references/setup.md). If it is listed, turn it on and reload it.'
+
 function status({ server, update = {}, chrome, extension, helper, agents, missing = [], dialogs = [] }) {
   const parts = [`Easy Browser Use ${server.version}`]
   if (chrome.running) parts.push('Chrome running')
   if (extension.connected) parts.push('extension connected')
-  if (helper.running) parts.push('desktop helper running')
+  if (extension.connected && helper.running) parts.push('desktop helper running')
   parts.push(`${agents} ${agents === 1 ? 'session' : 'sessions'}`)
   const advice = missing.map(line).filter(item => !(item.startsWith('A Windows sign-in prompt is open') && dialogs.some(d => d.kind === 'credential')))
-  if (chrome.running && !extension.connected && !advice.some(item => item.includes('to set it up'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
-  if (!helper.running) {
+  if (chrome.running && !extension.connected && !advice.some(item => item.includes('to set it up'))) advice.push(notConnected)
+  if (extension.connected && !helper.running) {
     if (!helper.lastError) advice.push('The desktop helper is unavailable.')
     advice.push('Page tools do not need the helper. server.log and helper.log in %LOCALAPPDATA%\\easy-browser-use give the reason.')
   }
@@ -367,7 +373,7 @@ function status({ server, update = {}, chrome, extension, helper, agents, missin
     update.pending && `Version ${line(update.pending)} is downloaded and installs once no browser call is running.`,
     update.error && `The last automatic update failed: ${line(update.error)}`,
   ].filter(Boolean)
-  return [[...advice, parts.join(', ') + '.'].join(' '), ...updates, ...promptLines(dialogs)].join('\n')
+  return [parts.join(', ') + '.', advice.join(' '), ...updates, ...promptLines(dialogs)].filter(Boolean).join('\n')
 }
 
 // The address opened was a file, so Chrome downloaded it instead of showing a page. A download Chrome could not tie to

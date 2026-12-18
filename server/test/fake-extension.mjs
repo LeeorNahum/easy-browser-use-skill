@@ -2,14 +2,17 @@
 // and answers the server's ops from an in-memory set of windows and tabs.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { extensionBuild } from '../common.mjs';
 import { serverDir, started } from './fakes.mjs';
 
 export class FakeExtension {
-  // host is the native host Chrome would start: the checkout's, or the installed copy's for setup tests
-  constructor(env, { browserSession = 'b1', windows, host = join(serverDir, 'native-host.mjs') } = {}) {
+  // host is the native host Chrome would start: the checkout's, or the installed copy's for setup tests. Chrome loads
+  // the extension from the copy beside that host unless build names the build of one loaded from somewhere else.
+  constructor(env, { browserSession = 'b1', windows, host = join(serverDir, 'native-host.mjs'), build } = {}) {
     this.env = env;
     this.host = host;
+    this.fixedBuild = build;
     this.browserSession = browserSession;
     this.windows = windows ?? [{ id: 1, focused: true, state: 'normal', left: 0, top: 0, width: 1000, height: 800, tabs: [
       { id: 101, index: 0, active: false, title: 'Mail', url: 'https://mail.example/' },
@@ -36,7 +39,9 @@ export class FakeExtension {
         this.onMessage(message).catch(error => console.error(error));
       }
     });
-    this.send({ type: 'hello', extension: this.version ?? '3.0.0', browser: 'FakeChrome/1', browserSession: this.browserSession });
+    // Chrome reads the extension's files again each time it starts it
+    this.build = this.fixedBuild ?? extensionBuild(dirname(dirname(this.host)));
+    this.send({ type: 'hello', extension: this.version ?? '3.0.0', build: this.build, browser: 'FakeChrome/1', browserSession: this.browserSession });
     return this;
   }
 

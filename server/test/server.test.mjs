@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
-import { Client, started as running, testEnv, text } from './fakes.mjs';
+import { extensionBuild } from '../common.mjs';
+import { Client, serverDir, started as running, testEnv, text } from './fakes.mjs';
 import { FakeExtension } from './fake-extension.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -379,29 +380,37 @@ test('agents get the result text, with no structuredContent, unless the test swi
   client.kill(); extension.stop();
 });
 
-test('status names builds and versions only when the server, the extension and its page scripts disagree', async () => {
+test('status names the build only when Chrome runs other extension files than the server\'s', async () => {
   const { env } = setup();
   const client = new Client(env);
   await client.init();
   const extension = new FakeExtension(env).start();
+  const ours = extensionBuild(dirname(serverDir));
   const hello = fields => extension.send({ type: 'hello', extension: '3.0.0', browser: 'FakeChrome/1', browserSession: 'b1', ...fields });
   const statusOnce = async build => {
     for (let i = 0; i < 25; i++) { const s = await client.call('status'); if (s.structuredContent.extension.build === build) return s; await sleep(200); }
     assert.fail(`the extension never reported build ${build}`);
   };
-  hello({ build: 'abc1234', contentBuild: 'abc1234' });
-  const same = await statusOnce('abc1234');
-  assert.match(text(same), /^Easy Browser Use \d+\.\d+\.\d+, Chrome running, extension connected/m, text(same));
-  assert.doesNotMatch(text(same), /build|abc1234/);
+  const same = await statusOnce(ours);
+  assert.match(text(same), /^Easy Browser Use \d+\.\d+\.\d+, Chrome running, extension connected/, text(same));
+  assert.doesNotMatch(text(same), /build/);
 
-  hello({ build: 'abc1235', contentBuild: 'def5678' });
-  const split = await statusOnce('abc1235');
-  assert.match(text(split), /background \(build abc1235\) and its page scripts \(build def5678\) differ\. Reload Easy Browser Use/, text(split));
-
-  hello({ extension: '0.0.1', build: 'abc1236', contentBuild: 'abc1236' });
-  const older = await statusOnce('abc1236');
-  assert.match(text(older), /The extension runs 0\.0\.1 and the server \d+\.\d+\.\d+\. Reload Easy Browser Use/, text(older));
+  hello({ build: '3.0.0-2000-01-01.1' });
+  const other = await statusOnce('3.0.0-2000-01-01.1');
+  const folder = join(dirname(serverDir), 'extension').replace(/\\/g, '\\\\');
+  assert.match(text(other), new RegExp(`^Chrome runs build 3\\.0\\.0-2000-01-01\\.1 of Easy Browser Use, not build ${ours.replace(/\./g, '\\.')} from "${folder}", so Chrome loads it from another folder\\. In the everyday Chrome profile, open chrome://extensions, remove Easy Browser Use, then choose Load unpacked and select "${folder}"\\.$`, 'm'), text(other));
   client.kill(); extension.stop();
+});
+
+test('status on a first run gives the state, then one next step', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  mkdirSync(env.EBU_STATE_DIR, { recursive: true });
+  writeFileSync(join(env.EBU_STATE_DIR, 'native-host.json'), '{}'); // installed, with no extension loaded in Chrome
+  const s = await client.call('status');
+  assert.equal(text(s), 'Easy Browser Use 3.0.0, Chrome running, 1 session.\nThe Easy Browser Use extension is not connected in Chrome. If Easy Browser Use is not listed at chrome://extensions, run the install (see references/setup.md). If it is listed, turn it on and reload it.');
+  client.kill();
 });
 
 test('a page-built file that arrives under the extension\'s own transfer id still reaches the named folder', async () => {

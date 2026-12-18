@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { VERSION, installed, repoDir, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
+import { VERSION, extensionBuild, installed, repoDir, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
 import { launchChrome, profileInUse } from './chrome.mjs';
 import { FileError, confirmFile, downloadsDir, moveFile, resolveFolder, safeName, uniquePath } from './files.mjs';
 import { RESERVE_MS, deadlineAt, msLeft, outsideCall, withDeadline } from './deadline.mjs';
@@ -1050,21 +1050,20 @@ const handlers2 = {
     for (const d of dialogs.filter(d => d.kind === 'credential')) {
       missing.push(`A Windows sign-in prompt is open${d.title ? ` ("${d.title}")` : ''}, and only the user can answer it.`);
     }
-    // The server, the extension's worker and its page scripts must run the same code. After an update in place they
-    // can differ until the extension reloads, and only then are versions or builds worth naming.
+    // Chrome must run the extension files beside this server. Its page scripts come from the same folder and replace
+    // older copies in pages by themselves.
     const extBuild = ext?.hello?.build;
-    if (ext && ext.hello.extension && ext.hello.extension !== VERSION) {
-      missing.push(`The extension runs ${ext.hello.extension} and the server ${VERSION}. Reload Easy Browser Use in chrome://extensions.`);
-    } else if (ext && ext.hello.contentBuild && extBuild && ext.hello.contentBuild !== extBuild) {
-      missing.push(`The extension's background (build ${extBuild}) and its page scripts (build ${ext.hello.contentBuild}) differ. Reload Easy Browser Use in chrome://extensions.`);
+    const filesBuild = extensionBuild(repoDir);
+    if (ext && filesBuild && extBuild !== filesBuild) {
+      missing.push(messages.extensionElsewhere({ running: extBuild, installed: filesBuild, folder: join(repoDir, 'extension') }));
     }
     const helperState = helper.state();
-    if (!helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
+    if (ext && !helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
     return {
       server: { version: VERSION, build: serverBuild, pid: process.pid, startedAt, installed },
       update: updateStatus(),
       chrome: { running: chromeRunning },
-      extension: ext ? { connected: true, version: ext.hello.extension, ...(extBuild ? { build: extBuild } : {}), ...(ext.hello.contentBuild ? { contentBuild: ext.hello.contentBuild } : {}), browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
+      extension: ext ? { connected: true, version: ext.hello.extension, ...(extBuild ? { build: extBuild } : {}), browser: ext.hello.browser, since: new Date(ext.since).toISOString() } : { connected: false },
       helper: helperState,
       agents: [...sessions.values()].filter(s => s.connected).length,
       dialogs: dialogs.filter(d => !d.handled && (d.kind !== 'prompt' || isPrompt(d))).map(promptShape),
@@ -1368,7 +1367,7 @@ async function onControl(socket, { id, op, waitMs }) {
   const refuse = (error, fields) => sendLine(socket, { type: 'control-result', id, ok: false, error, ...fields });
   if (op === 'status') { answer({ extension: { connected: Boolean(ext), ...(ext?.hello?.build ? { build: ext.hello.build } : {}) } }); return; }
   if (op === 'maintenance') {
-    if (maintenance) { refuse('Another install or uninstall is under way.', { busy: true }); return; }
+    if (maintenance) { refuse('Another install or uninstall is under way.', { busy: true, waitFor: 'setup' }); return; }
     const mine = { socket };
     maintenance = mine;
     log('pausing new calls for setup');
@@ -1377,7 +1376,7 @@ async function onControl(socket, { id, op, waitMs }) {
     if (!idle()) {
       maintenance = undefined;
       log('browser work did not finish in time, so the server serves again');
-      refuse('Browser calls were still running.', { busy: true });
+      refuse('Browser calls were still running.', { busy: true, waitFor: 'calls' });
       return;
     }
     mine.ready = true;

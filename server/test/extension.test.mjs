@@ -81,3 +81,9 @@ test('the page check passes when its tab shows throughout, and never asks a hidd
   assert.deepEqual(await hitOf(hidden.ops, { id: 7, ref: 'e1', x: 10, y: 10 }), { tabActive: false });
   assert.equal(hidden.calls(), 0);
 });
+
+test('the worker and the page script carry the same BUILD, which setup and status read', () => {
+  const build = file => /\bconst BUILD = '([^']+)'/.exec(readFileSync(join(serverDir, '..', 'extension', file), 'utf8'))?.[1];
+  assert.ok(build('background.js'), 'background.js sets BUILD');
+  assert.equal(build('content.js'), build('background.js'));
+});

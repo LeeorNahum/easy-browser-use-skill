@@ -28,6 +28,12 @@ export const pipePath = process.env.EBU_PIPE
   ?? (process.platform === 'win32' ? `\\\\.\\pipe\\easy-browser-use-${user}` : join(stateDir, 'server.sock'));
 export const serverJson = join(stateDir, 'server.json');
 
+// The extension build a copy holds, from the BUILD constant in its worker. Chrome's running extension reports its own
+// in its hello, so the two show whether Chrome runs the files in that copy.
+export function extensionBuild(root) {
+  try { return /\bconst BUILD = '([^']+)'/.exec(readFileSync(join(root, 'extension', 'background.js'), 'utf8'))?.[1]; } catch { return undefined; }
+}
+
 export function ensureStateDir() { mkdirSync(stateDir, { recursive: true }); }
 
 export function logTo(name) {
@@ -88,10 +94,10 @@ export function sendLine(stream, message) {
 const KEEP = /^(SystemRoot|SystemDrive|windir|ComSpec|PATH|PATHEXT|TEMP|TMP|USERPROFILE|USERNAME|USERDOMAIN|HOMEDRIVE|HOMEPATH|LOCALAPPDATA|APPDATA|ProgramData|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|CommonProgramFiles|CommonProgramFiles\(x86\)|PUBLIC|ALLUSERSPROFILE|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|CODEX_HOME|CLAUDE_CONFIG_DIR|EBU_.*)$/i;
 export const serverEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => KEEP.test(key)));
 
-export function startServer(log = () => {}) {
+export function startServer(log = () => {}, script = join(serverDir, 'server.mjs')) {
   ensureStateDir();
   // Its own working folder, so a server that runs all day never holds an agent's folder open
-  const child = spawn(process.execPath, [join(serverDir, 'server.mjs')], {
+  const child = spawn(process.execPath, [script], {
     detached: true, stdio: 'ignore', windowsHide: true, env: serverEnv(), cwd: stateDir,
   });
   child.on('error', error => log('could not start the server', error.message));
