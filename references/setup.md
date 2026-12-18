@@ -1,6 +1,6 @@
 # Setup
 
-Easy Browser Use needs Windows, Chrome 120 or later and Node.js 20 or later. It installs once per Windows user, into `%LOCALAPPDATA%\easy-browser-use\app`. Its logs and other state sit beside that folder.
+Easy Browser Use needs Windows, Chrome 120 or later and Node.js 20 or later, and Git for the `npx` commands below. It installs once per Windows user, into `%LOCALAPPDATA%\easy-browser-use\app`. Its logs and other state sit beside that folder.
 
 Each command below has two routes. The first runs from GitHub, needs Git and works with only these instructions. The second runs from a copy of the skill on disk, where `<skill-root>` is the folder holding `SKILL.md`.
 
@@ -11,7 +11,7 @@ npx --yes github:LeeorNahum/easy-browser-use-skill install
 node <skill-root>\server\setup.mjs install
 ```
 
-This copies the extension, server and desktop helper into the installed folder and connects Chrome to the server. It also registers the tools in Claude Code and in Codex when their commands are on PATH. Codex runs them without asking for approval. Running it again is safe. It replaces registrations that point elsewhere and restarts what still runs the old files.
+This copies the extension, server and desktop helper into the installed folder and connects Chrome to the server. It also registers the tools in Claude Code and in Codex when their commands are on PATH. Codex runs them without asking for approval. Running it again is safe. It replaces registrations that point elsewhere and restarts what still runs the old files. The previous version stays beside the new one until the new server runs and the extension is back on the new files, and goes back in place when they do not.
 
 Before it changes anything, it lets running browser calls finish, and tells new ones to try again shortly. When calls are still running after a few minutes, it changes nothing and says to run it again.
 
@@ -23,9 +23,9 @@ Another MCP client runs `node` with the full path to `%LOCALAPPDATA%\easy-browse
 
 ## Updates
 
-The installed server checks GitHub for a newer version when it starts and every few hours. It installs one once no browser call is running, reloads the extension and restarts. Agents reconnect on their own. `status` gives the installed version, and when an update failed, the reason. A failed update leaves the installed version in place, and `update.log` in `%LOCALAPPDATA%\easy-browser-use` has the details.
+The installed server checks the `main` branch of the GitHub repository for a newer version when it starts and every few hours. It installs one once no browser call is running, reloads the extension and restarts. Agents reconnect on their own. `status` gives the installed version, and when an update failed, the reason. A failed update leaves the installed version in place and is tried again at the next check, and `update.log` in `%LOCALAPPDATA%\easy-browser-use` has the details.
 
-To update now, run the install again. From GitHub it installs the latest version, and from a copy on disk, that copy's version.
+To update now, run the install again. From GitHub it installs the latest version, and from a copy on disk, that copy when it is newer.
 
 ```powershell
 npx --yes github:LeeorNahum/easy-browser-use-skill install
