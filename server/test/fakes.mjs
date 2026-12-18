@@ -1,7 +1,7 @@
 // A fake extension, a fake helper and an MCP client over an adapter, so the server can be tested without Chrome
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { constants, mkdirSync, mkdtempSync, openSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,10 +9,15 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 export const serverDir = dirname(here);
 
+// Every folder and lockfile testEnv made in this test file, so removeTestDirs can take them away
+const made = [];
+
 export function testEnv(extra = {}) {
   const base = process.env.EBU_TEST_ROOT ?? tmpdir();
   mkdirSync(base, { recursive: true });
   const dir = mkdtempSync(join(base, 'ebu-test-'));
+  const entry = { dir, fds: [] };
+  made.push(entry);
   const env = {
     ...process.env,
     EBU_STATE_DIR: join(dir, 'state'),
@@ -34,9 +39,18 @@ export function testEnv(extra = {}) {
   // Chrome holds its profile's lockfile open with no sharing while it runs. This test process does the same, so the
   // server sees "Chrome" running on the fake profile.
   mkdirSync(env.EBU_CHROME_USER_DATA, { recursive: true });
-  openSync(join(env.EBU_CHROME_USER_DATA, 'lockfile'), constants.O_RDWR | constants.O_CREAT | (constants.UV_FS_O_EXLOCK ?? 0x10000000));
+  entry.fds.push(openSync(join(env.EBU_CHROME_USER_DATA, 'lockfile'), constants.O_RDWR | constants.O_CREAT | (constants.UV_FS_O_EXLOCK ?? 0x10000000)));
   writeFileSync(env.EBU_HELPER_LAUNCH, JSON.stringify({ command: 'node', args: [join(here, 'fake-helper.mjs')] }));
   return { dir, env };
+}
+
+// Removes every folder testEnv made, once the processes using them are stopped. A process still letting go of a file
+// gets a few retries.
+export function removeTestDirs() {
+  for (const { dir, fds } of made.splice(0)) {
+    for (const fd of fds) { try { closeSync(fd); } catch {} }
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+  }
 }
 
 // Everything a test starts, so teardown stops it even when an assertion fails first

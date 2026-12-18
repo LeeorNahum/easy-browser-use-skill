@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { extensionBuild } from '../common.mjs';
-import { Client, serverDir, started as running, testEnv, text } from './fakes.mjs';
+import { Client, removeTestDirs, serverDir, started as running, testEnv, text } from './fakes.mjs';
 import { FakeExtension } from './fake-extension.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -17,11 +18,13 @@ function setup(extra) {
   return t;
 }
 
-after(() => {
+after(async () => {
   for (const thing of running) { try { thing.kill(); } catch {} }
   for (const { env } of started) {
     try { process.kill(serverPid(env)); } catch {}
   }
+  await sleep(500); // the processes let go of their logs and state
+  removeTestDirs();
 });
 
 test('initialize and tools/list answer at once, with no server running', async () => {
@@ -168,6 +171,7 @@ test('wait_for returns a watch id, and the next call catches the change', async 
   const client = new Client(env);
   await client.init();
   const extension = new FakeExtension(env).start();
+  await client.call('list_tabs'); // the server is up before the timed part, so its start cannot eat the watch's lead
   extension.fireWatchAfterMs = 2500;
   const first = await client.call('wait_for', { tab: 't102', text: 'Signed in', timeout_s: 1 });
   assert.ok(!first.isError, text(first));
@@ -593,19 +597,33 @@ test('a real click is refused before the mouse goes down when the page no longer
   await helperUp(client);
   extension.handlers['page.hit'] = (p, reply) => reply({ tabActive: true, hit: false, coveredBy: 'dialog "Cookie settings"' });
   const covered = await client.call('click', { tab: 't102', ref: 'e1', real: true });
-  assert.ok(covered.isError && text(covered).startsWith('COVERED: Something else is where the mouse would press.'), text(covered));
-  assert.match(text(covered), /The page has dialog "Cookie settings" there\. No click was sent\./);
+  assert.ok(covered.isError && text(covered).startsWith('COVERED: The mouse could not press that element.'), text(covered));
+  assert.match(text(covered), /The page has dialog "Cookie settings" over it\. No click was sent\./);
   assert.doesNotMatch(text(covered), /enabled/);
   extension.handlers['page.hit'] = (p, reply) => reply({ tabActive: true, hit: false, outside: true });
   const away = await client.call('click', { tab: 't102', ref: 'e1', real: true });
-  assert.match(text(away), /^COVERED: .*\[e1\] is no longer in the visible page\. No click was sent\./);
+  assert.match(text(away), /^COVERED: .*\[e1\] is outside the visible page\. No click was sent\./);
   const hit = extension.log.find(m => m.op === 'page.hit');
-  assert.deepEqual([hit.params.id, hit.params.ref, hit.params.x, hit.params.y], [102, 'e1', 58, 50]);
+  assert.deepEqual([hit.params.id, hit.params.ref, hit.params.x, hit.params.y, hit.params.windowId], [102, 'e1', 58, 50, 1]);
   extension.handlers['page.hit'] = (p, reply) => reply({ tabActive: false });
   const switched = await client.call('click', { tab: 't102', ref: 'e1', real: true });
   assert.ok(switched.isError && text(switched).startsWith('NOT_VISIBLE'), text(switched));
   assert.match(text(switched), /no longer the tab showing.*No click was sent/);
+  // The tab moves to another window after its place was measured, while the helper presses in the window it was in
+  extension.handlers['page.hit'] = undefined;
+  extension.handlers['page.rect'] = (p, reply, error, fake) => {
+    reply({ rect: { x: 8, y: 40, width: 100, height: 20 }, devicePixelRatio: 1, viewport: { width: 1000, height: 700 }, window: { id: 1, left: 0, top: 0, width: 1000, height: 800 }, title: 'Docs', tabActive: true });
+    const { w, t } = fake.tab(102);
+    w.tabs = w.tabs.filter(x => x !== t);
+    fake.windows.push({ id: 2, focused: false, state: 'normal', left: 0, top: 0, width: 1000, height: 800, tabs: [{ ...t, index: 0, active: true }] });
+  };
+  const moved = await client.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.ok(moved.isError && text(moved).startsWith('NOT_VISIBLE'), text(moved));
+  assert.match(text(moved), /t102 moved to another Chrome window\. No click was sent/);
   assert.ok(!helperLog(env).some(e => e.pressed), 'no press went out');
+  extension.handlers['page.rect'] = undefined;
+  const back = extension.windows.pop().tabs[0];
+  extension.windows[0].tabs.push({ ...back, index: 1 });
   // Agreed by the page, the click goes out, and Chrome that was already in front is not said to have come forward
   extension.handlers['page.hit'] = undefined;
   const ok = await client.call('click', { tab: 't102', ref: 'e1', real: true });
@@ -630,7 +648,7 @@ test('a saved login checks its field the same way and reports focus left with th
   assert.match(text(r), /Focus did not return to the previous window\. 'Notepad' came to the front meanwhile, so it was left there\. Leave the windows as they are and continue\./);
   const wrong = await client.call('sign_in_with_saved_login', { tab: 't102', ref: 'e3', account: 'ada' });
   assert.ok(wrong.isError, text(wrong));
-  assert.match(text(wrong), /^SAVED_LOGIN_NOT_FOUND: .*Chrome offered ada@example\.com\./);
+  assert.match(text(wrong), /^SAVED_LOGIN_NOT_FOUND: .*Chrome offered ada@example\.com\. Pass one of them if it is the right account\./);
   const pressed = await client.call('browser_prompts', { action: 'press', id: 5, button: 'Allow' });
   assert.ok(!pressed.isError, text(pressed));
   assert.equal(helperLog(env).find(e => e.op === 'prompts.press').params.id, 5);
@@ -742,62 +760,83 @@ test('a tab stays open while a call that runs past the limit works on it', async
   a.kill(); extension.stop();
 });
 
-test('opening an address that is a file says where Chrome saved it, and only when Chrome tied the download to the tab', async () => {
+test('a download of the address a tab opened is told as what Chrome did, and its Save As is never answered', async () => {
   const { env } = setup();
   const a = new Client(env);
   await a.init();
   const extension = new FakeExtension(env).start();
-  extension.handlers['tabs.open'] = (p, reply) => reply({ id: 140, windowId: 1, index: 3, url: p.url, title: '', status: 'complete', chromeDownloads: [{ attributed: true, state: 'complete', filename: 'C:\\Downloads\\board.ino', bytes: 82 }] });
-  const opened = await a.call('open_tab', { url: 'https://example.com/board.ino' });
-  assert.ok(!opened.isError, text(opened));
-  assert.match(text(opened), /The address was a file\. Chrome saved it to C:\\Downloads\\board\.ino \(82 bytes\)/);
-  extension.handlers['tabs.navigate'] = (p, reply) => reply({ url: p.url, title: '', status: 'complete', chromeDownloads: [{ attributed: true, state: 'in_progress', filename: 'C:\\Downloads\\big.zip.crdownload' }] });
-  assert.match(text(await a.call('navigate', { tab: 't101', url: 'https://example.com/big.zip' })), /still downloading it to C:\\Downloads\\big\.zip\.crdownload\. Check the file/);
-  // A download Chrome could not tie to this tab is named as seen, never as this tab's file
-  extension.handlers['tabs.navigate'] = (p, reply) => reply({ url: p.url, title: '', status: 'complete', chromeDownloads: [{ attributed: false, state: 'complete', filename: 'C:\\Downloads\\theirs.ino', bytes: 82 }] });
-  const seen = text(await a.call('navigate', { tab: 't101', url: 'https://example.com/board.ino' }));
-  assert.match(seen, /not confirmed as this tab's\. To save the address to a folder, use download with its url\./);
-  assert.doesNotMatch(seen, /saved it|theirs\.ino/);
-  a.kill(); extension.stop();
-});
-
-test('a Save As raised by an address the tab opened is answered into Downloads, and one Chrome did not tie to the tab is left open', async () => {
-  const { env } = setup();
-  const a = new Client(env);
-  await a.init();
-  const extension = new FakeExtension(env).start();
-  for (let i = 0; i < 25; i++) { const st = await a.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
-  const asking = (attributed, dialog) => async (p, reply) => {
-    writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 77, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800], dialog }));
-    await sleep(600); // Chrome asks where to save while the navigation ends
-    reply({ url: 'https://docs.example/', title: 'Docs', status: 'complete', chromeDownloads: [{ attributed, saveAsShown: true, state: 'in_progress', filename: '' }] });
+  await helperUp(a);
+  extension.handlers['tabs.open'] = (p, reply) => reply({ id: 140, windowId: 1, index: 3, url: p.url, title: '', status: 'complete', chromeDownloads: [{ state: 'complete', filename: 'C:\\Downloads\\board.ino', bytes: 82 }] });
+  const opened = text(await a.call('open_tab', { url: 'https://example.com/board.ino' }));
+  assert.match(opened, /Chrome started a download from this address, saved as C:\\Downloads\\board\.ino \(82 bytes\)\. To save it to a chosen folder and confirm it, use download with this url\./);
+  assert.doesNotMatch(opened, /The address was a file|your|this tab's/i);
+  extension.handlers['tabs.navigate'] = (p, reply) => reply({ url: p.url, title: '', status: 'complete', chromeDownloads: [{ state: 'in_progress', filename: 'C:\\Downloads\\big.zip' }] });
+  assert.match(text(await a.call('navigate', { tab: 't101', url: 'https://example.com/big.zip' })), /Chrome started a download from this address, still saving it to C:\\Downloads\\big\.zip\./);
+  // Someone else's download of the same address asks where to save it in this tab's window while the tab navigates there
+  extension.handlers['tabs.navigate'] = async (p, reply) => {
+    writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 77, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800], dialog: 9001 }));
+    await sleep(600);
+    reply({ url: 'https://docs.example/', title: 'Docs', status: 'complete', chromeDownloads: [{ state: 'in_progress', filename: '' }] });
   };
-  extension.handlers['tabs.navigate'] = asking(false, 9001);
-  const left = await a.call('navigate', { tab: 't101', url: 'https://example.com/report.pdf' });
-  assert.ok(!left.isError, text(left));
-  assert.ok(!helperLog(env).some(e => e.op === 'file_dialog.save'), 'a Save As not tied to this tab is never answered');
-  assert.match(text(left), /not confirmed as this tab's/);
-  // The first Save As stays listed from before this call, so only the one this navigation raised is answered
-  extension.handlers['tabs.navigate'] = asking(true, 9002);
-  const answered = await a.call('navigate', { tab: 't101', url: 'https://example.com/report.pdf' });
-  assert.ok(!answered.isError, text(answered));
-  const saves = helperLog(env).filter(e => e.op === 'file_dialog.save');
-  assert.equal(saves.length, 1, JSON.stringify(saves));
-  assert.equal(saves[0].params.folder, env.EBU_DOWNLOADS);
-  assert.equal(saves[0].params.dialog, 9002);
-  const path = join(env.EBU_DOWNLOADS, 'suggested.bin');
-  assert.ok(existsSync(path));
-  assert.ok(text(answered).includes(`The address was a file. Chrome saved it to ${path} (24 bytes).`), text(answered));
+  const seen = await a.call('navigate', { tab: 't101', url: 'https://example.com/report.pdf' });
+  assert.ok(!seen.isError, text(seen));
+  assert.match(text(seen), /Chrome started a download from this address, with no file name yet\. To save it to a chosen folder and confirm it, use download with this url\./);
+  await sleep(1500);
+  assert.ok(!helperLog(env).some(e => e.op === 'file_dialog.save'), 'no Save As was answered');
+  // Every request tells the extension when the server stops waiting for it
+  assert.ok(extension.log.length && extension.log.every(m => Number.isFinite(m.deadline) && m.deadline > Date.now() - 120000), 'a request went without its deadline');
   a.kill(); extension.stop();
 });
 
-test('a watch the extension lost in a reload stops keeping its tab, its id is never reused, and continuing it says what to do', async () => {
+// Setup's link to the running server, as install.mjs opens it
+async function controlLink(env) {
+  const { pipe, token } = JSON.parse(readFileSync(join(env.EBU_STATE_DIR, 'server.json'), 'utf8'));
+  const socket = connect(pipe);
+  await new Promise((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject); });
+  let buffer = '';
+  const waiting = new Map();
+  socket.on('data', chunk => {
+    buffer += chunk;
+    for (let i; (i = buffer.indexOf('\n')) >= 0;) {
+      const message = JSON.parse(buffer.slice(0, i));
+      buffer = buffer.slice(i + 1);
+      if (message.type === 'control-result') waiting.get(message.id)?.(message);
+    }
+  });
+  socket.write(`${JSON.stringify({ type: 'hello', role: 'control', token })}\n`);
+  let next = 1;
+  return {
+    request: (op, fields = {}) => new Promise(resolve => { const id = next++; waiting.set(id, resolve); socket.write(`${JSON.stringify({ type: 'control', id, op, ...fields })}\n`); }),
+    close: () => socket.destroy(),
+  };
+}
+
+test('tab housekeeping waits while setup holds the server, and runs again once setup lets go', async () => {
+  const { env } = setup({ EBU_TAB_IDLE_MS: '1500' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const tab = Number((await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab.slice(1));
+  const link = await controlLink(env);
+  assert.equal((await link.request('maintenance', { waitMs: 5000 })).ok, true);
+  await sleep(2500);
+  assert.ok(extension.tab(tab), 'the unused tab stayed open while setup held the server');
+  assert.ok(!extension.log.some(m => m.op === 'tabs.close'), 'nothing was closed meanwhile');
+  await link.request('resume');
+  for (let i = 0; i < 30 && extension.tab(tab); i++) await sleep(100);
+  assert.ok(!extension.tab(tab), 'the unused tab closed once setup let go');
+  link.close(); a.kill(); extension.stop();
+});
+
+test('a watch the extension lost in a reload stops keeping its tab, even when the first comparison fails, its id is never reused, and continuing it says what to do', async () => {
   const { env } = setup({ EBU_TAB_IDLE_MS: '2000' });
   const a = new Client(env);
   await a.init();
   const extension = new FakeExtension(env).start();
   const tab = (await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab;
   const { watch } = (await a.call('wait_for', { tab, text: 'Signed in', timeout_s: 1 })).structuredContent;
+  // The first question about live watches after the reload fails, and a later sweep asks again
+  extension.handlers['watch.list'] = (p, reply, error, fake) => { delete fake.handlers['watch.list']; error('TIMEOUT', 'busy'); };
   extension.reload(); // as Chrome reloads an extension: its watches are gone, its browser session is the same
   let ids = [];
   for (let i = 0; i < 30; i++) { await sleep(200); ids = (await tabsOf(a)).map(t => t.tab); if (!ids.includes(tab)) break; }
@@ -810,6 +849,7 @@ test('a watch the extension lost in a reload stops keeping its tab, its id is ne
   const lost = await a.call('wait_for', { watch });
   assert.ok(lost.isError && text(lost).startsWith('WATCH_NOT_FOUND: That watch is no longer running.'), text(lost));
   assert.match(text(lost), /read_page, then start a new wait_for with the tab/);
+  assert.doesNotMatch(text(lost), /ended, or/);
   a.kill(); extension.stop();
 });
 

@@ -12,7 +12,7 @@ import { after, test } from 'node:test';
 import { extensionBuild } from '../common.mjs';
 import { codexApproved, commandLineOf, commandWords, copyRuntime, putBack, setCodexApproval, swapRuntime } from '../install.mjs';
 import { FakeExtension } from './fake-extension.mjs';
-import { Client, serverDir, started as running, testEnv, text } from './fakes.mjs';
+import { Client, removeTestDirs, serverDir, started as running, testEnv, text } from './fakes.mjs';
 
 const checkout = dirname(serverDir);
 const system = process.env.SystemRoot ?? 'C:\\Windows';
@@ -24,7 +24,7 @@ const envs = [];
 const httpServers = [];
 const hostKeys = [];
 
-after(() => {
+after(async () => {
   for (const thing of running) { try { thing.kill(); } catch {} }
   for (const env of envs) {
     try { process.kill(JSON.parse(readFileSync(join(env.EBU_STATE_DIR, 'server.json'), 'utf8')).pid); } catch {}
@@ -32,6 +32,8 @@ after(() => {
   for (const server of httpServers) server.close();
   // Only this run's own keys, since other runs may be using theirs under the same parent
   for (const key of hostKeys) spawnSync(reg, ['delete', key, '/f'], { windowsHide: true });
+  await sleep(500); // the processes let go of their logs and state
+  removeTestDirs();
 });
 
 const CODEX_CONFIG = [
