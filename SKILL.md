@@ -17,12 +17,12 @@ Search the harness's tools for `easy-browser-use` if they aren't visible. To ins
 
 ## Working in a tab
 
-- For an existing tab, call `list_tabs`. Count within the intended window, check the title and URL, and say which tab you chose. Otherwise use `open_tab`. By default, agents' tabs open without taking focus from the user.
+- For an existing tab, call `list_tabs`. Count tab positions within the intended window, check the title and URL, and say which tab you chose. Otherwise use `open_tab`. By default, agents' tabs open without taking focus from the user.
 - When you are done with a tab you opened, close it. Leave other tabs open. To leave one of yours open for the user, use `keep_tab`, or pass `keep: true` to `open_tab`. Pass `user_tab: true` to `close_tab` only when the user asked you to close that specific tab. Another active agent's tab returns `TAB_NOT_OWNED` even with the flag.
 - Use `read_page` or `find` for references. Read again for a stale reference, or list tabs again if one disappeared.
 - Even a timed-out click can take effect. If nothing visible happens, check with `read_page` or `wait_for` and leave the result unconfirmed if still unclear. Use `click` with `real: true` only when the page says it refused the scripted click or needs a mouse click. This brings Chrome forward and briefly uses the mouse.
 - For a change that takes time, call `wait_for` with the expected result. If it returns a watch id, continue with that id so you catch changes between calls.
-- To save an attachment or export, call `download` instead of clicking. Check the returned path and size. If a click already saved the file in Downloads, move it instead of downloading again. Downloads is temporary. Save files the user keeps in their project or Desktop folder.
+- To save an attachment or export, call `download` instead of clicking. Check the returned path and size. If a click already saved the file in Downloads, move it instead of downloading again. Save files to the folder the task or user names, or the project folder, and use Downloads only for throwaway files.
 - On supported drives, files fetched or captured from a page carry the Mark of the Web (`Zone.Identifier`, `ZoneId=3`) with page and file URLs when available.
 - To attach local files, use `upload` instead of clicking. For a drop zone, set `drop: true`. Check the attachment list and wait for the site to finish uploading before sending.
 - Omit the reference and URL only when `browser_prompts` or a tool result names a dialog still open for your tab. Use `download` with a folder for Save As or `upload` with paths for Open. A click alone doesn't mean a dialog opened.

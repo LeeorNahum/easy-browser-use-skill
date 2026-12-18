@@ -96,7 +96,7 @@ export const tools = {
   download: {
     title: 'Download a file',
     description: 'Download a link, attachment or export in one call. Omit ref and url only if browser_prompts or a result identifies an open Save As for this tab. Give the destination folder and check the returned path and size. On supported drives, files fetched or captured from a page carry the Mark of the Web (Zone.Identifier, ZoneId=3) with page and file URLs when available.',
-    args: { tab, ref: 'Reference to the link or control that starts the download.', url: 'Direct file URL in place of a reference.', folder: 'Full destination folder. Downloads is temporary. Use the project or a Desktop folder for files the user keeps.', filename: 'File name including extension, without folders.' },
+    args: { tab, ref: 'Reference to the link or control that starts the download.', url: 'Direct file URL in place of a reference.', folder: 'Full destination folder: the one the task or user names, or the project folder. Use Downloads only for throwaway files.', filename: 'File name including extension, without folders.' },
   },
   upload: {
     title: 'Attach files',
@@ -126,8 +126,8 @@ const checkStatus = 'Check status and the outcome of the action before retrying.
 const issue = (message, hint) => ({ message, hint })
 
 export const errors = {
-  CHROME_NOT_RUNNING: issue('Chrome did not start.', 'Open the usual Chrome profile and run status.'),
-  EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Enable Easy Browser Use in the usual Chrome profile and check the connection in Setup.'),
+  CHROME_NOT_RUNNING: issue('Chrome did not start.', 'Open the everyday Chrome profile and run status.'),
+  EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Enable Easy Browser Use in the everyday Chrome profile and check the connection in Setup.'),
   HELPER_UNAVAILABLE: issue('The desktop helper is unavailable. Page tools still work.', 'For real clicks, Save As, Open, saved logins or Chrome prompts, check status and report the blocker to the user.'),
   DOWNLOAD_AMBIGUOUS: issue('Several downloads matched the same action. Nothing was moved.', 'Check the files in Downloads and move only the one you can identify. Do not click again.'),
   NEED_HOOKS: issue('The page is not ready for this action.', 'Read the page again and check the outcome before retrying with a fresh reference.'),
