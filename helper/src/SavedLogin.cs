@@ -51,7 +51,10 @@ namespace EasyBrowserUse.Helper
         public static object Pick(Dictionary<string, object> req, Watcher watcher)
         {
             IntPtr browser = Target.Browser(req, true);
+            // Always named: a row picked without an account could be Chrome's offer to make up a new
+            // password, which would then be saved to the user's synced account
             string account = Program.Str(req, "account", null);
+            if (string.IsNullOrWhiteSpace(account)) throw new HelperError("INVALID_ARGUMENT", "saved_login.pick needs the account to pick");
             int openWait = (int)Program.Long(req, "openWaitMs", 2500);
             bool restore = Program.Bool(req, "restoreFocus", true);
             var result = new Dictionary<string, object>();
@@ -106,25 +109,13 @@ namespace EasyBrowserUse.Helper
                 // Only a row above the list's first separator is a saved login. Chrome's commands, such
                 // as managing passwords, sit below it, or alone in a list with no separator at all.
                 var logins = rows.Where(r => r.Login).ToList();
-                List<Row> hits;
-                if (string.IsNullOrEmpty(account))
-                {
-                    hits = logins;
-                    if (hits.Count != 1)
-                        throw new HelperError(hits.Count == 0 ? "SAVED_LOGIN_NOT_FOUND" : "SAVED_LOGIN_AMBIGUOUS",
-                            hits.Count == 0 ? "Chrome's list offers no saved login" : "Chrome's list offers " + hits.Count + " saved logins. Name the account.")
-                            .With("shown", names);
-                }
-                else
-                {
-                    hits = logins.Where(r => AccountMatches(r, account)).ToList();
-                    if (hits.Count == 0)
-                        throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome's list has no saved login for '" + account + "'").With("shown", names);
-                    if (hits.Count > 1)
-                        throw new HelperError("SAVED_LOGIN_AMBIGUOUS", "More than one saved login matches '" + account + "'").With("shown", names);
-                }
+                var hits = logins.Where(r => AccountMatches(r, account)).ToList();
+                if (hits.Count == 0)
+                    throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome's list has no saved login for '" + account + "'").With("shown", names);
+                if (hits.Count > 1)
+                    throw new HelperError("SAVED_LOGIN_AMBIGUOUS", "More than one saved login matches '" + account + "'").With("shown", names);
                 var target = hits[0];
-                result["picked"] = string.IsNullOrEmpty(account) ? FirstLine(target.Name) : account;
+                result["picked"] = account;
                 result["row"] = target.Name;
 
                 // Chrome ignores a choice made in the first moments after its list opens, a guard

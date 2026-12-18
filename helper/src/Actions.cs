@@ -330,7 +330,7 @@ namespace EasyBrowserUse.Helper
             if (folderOnly != null && paths.Count == 0) paths.Add(folderOnly.TrimEnd('\\') + "\\");
             bool cancel = Program.Bool(req, "cancel", false);
             long since = Program.Long(req, "since", 0);
-            // Without since, a dialog already open counts too, as INTERFACES says. With since, only
+            // Without since, a dialog already open counts too. With since, only
             // one first seen after it.
             bool existing = Program.Bool(req, "existing", since == 0);
             string kind = Program.Str(req, "kind", "any");

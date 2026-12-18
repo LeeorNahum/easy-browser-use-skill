@@ -1,11 +1,11 @@
 // The extension's service worker. It keeps one native messaging port to the
 // easy-browser-use server (through the native host Chrome starts), answers the server's
 // requests, and sends it tab, window, download and watcher events. The open port is
-// also what keeps this worker alive. Protocol: INTERFACES.md in the build folder.
+// also what keeps this worker alive.
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.14';
+const BUILD = '3.0.0-2026-12-15.16';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -218,6 +218,22 @@ async function waitForLoad(tabId, timeoutMs = 30000, sinceUrl) {
   return t;
 }
 
+// Downloads a navigation to this address started instead of loading a page. A small file
+// gets a few seconds to finish so the result can name it and its size.
+async function downloadsFromAddress(t0, url) {
+  if (!url) return [];
+  await sleep(300);
+  const mine = [...recentDownloads.values()].filter(d => d.createdAt >= t0 - 50 && !d.byExtensionId && (d.url === url || d.finalUrl === url));
+  if (!mine.length) return [];
+  const look = () => Promise.all(mine.map(d => chrome.downloads.search({ id: d.id }).then(r => r[0] || d, () => d)));
+  let fresh = await look();
+  for (const until = Date.now() + 5000; fresh.some(d => d.state === 'in_progress' && d.filename) && Date.now() < until;) {
+    await sleep(300);
+    fresh = await look();
+  }
+  return fresh.map(describeDownload);
+}
+
 const tabOps = {
   async 'tabs.list'() {
     const wins = await chrome.windows.getAll({ populate: true, windowTypes: ['normal', 'popup', 'app'] });
@@ -237,6 +253,7 @@ const tabOps = {
 
   async 'tabs.open'({ url, windowId, newWindow, active = false, wait = 'load', where }) {
     const target = url || 'about:blank';
+    const t0 = Date.now();
     let tab;
     if (newWindow) {
       const w = await chrome.windows.create({ url: target, focused: !!active, type: 'normal' });
@@ -258,7 +275,8 @@ const tabOps = {
     if (wait !== 'none' && url) tab = await waitForLoad(tab.id, 10000).catch(() => tab);
     // Put the content script in now, so the agent's first read does not wait for it.
     if (tab.status === 'complete') ensureInjected(tab.id).catch(() => {});
-    return { id: tab.id, windowId: tab.windowId, index: tab.index, url: tab.url || tab.pendingUrl || target, title: tab.title || '', status: tab.status, agentWindow: tab.windowId === agentWindowId };
+    const chromeDownloads = await downloadsFromAddress(t0, url);
+    return { id: tab.id, windowId: tab.windowId, index: tab.index, url: tab.url || tab.pendingUrl || target, title: tab.title || '', status: tab.status, agentWindow: tab.windowId === agentWindowId, ...(chromeDownloads.length ? { chromeDownloads } : {}) };
   },
 
   async 'tabs.close'({ id }) {
@@ -270,6 +288,7 @@ const tabOps = {
   async 'tabs.navigate'({ id, url, action, wait = 'load' }) {
     const tabId = Number(id);
     const before = await getTab(tabId);
+    const t0 = Date.now();
     if (url) await chrome.tabs.update(tabId, { url });
     else if (action === 'back') await chrome.tabs.goBack(tabId).catch(() => { throw new Fail('NAVIGATION_FAILED', 'There is no page to go back to.'); });
     else if (action === 'forward') await chrome.tabs.goForward(tabId).catch(() => { throw new Fail('NAVIGATION_FAILED', 'There is no page to go forward to.'); });
@@ -278,6 +297,8 @@ const tabOps = {
     const t = wait === 'none' ? await getTab(tabId) : await waitForLoad(tabId, 30000, action === 'reload' ? null : before.url);
     const result = { url: t.url || t.pendingUrl, title: t.title || '', status: t.status };
     if (t.status !== 'complete') result.note = 'Still loading after 30 s.';
+    const chromeDownloads = await downloadsFromAddress(t0, url);
+    if (chromeDownloads.length) return { ...result, chromeDownloads };
     const err = await frameError(tabId);
     if (err) throw new Fail('NAVIGATION_FAILED', err);
     return result;

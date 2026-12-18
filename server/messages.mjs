@@ -106,7 +106,7 @@ export const tools = {
   sign_in_with_saved_login: {
     title: 'Use a saved login',
     description: "Bring this tab forward and pick a login from Chrome's autofill menu. Never read or type a password or open Chrome's password manager. Submit if needed and verify the account on the site. Use the phone-link skill for text codes.",
-    args: { tab, ref: 'Field that opens the saved login menu.', account: 'Name or email shown for the intended account.' },
+    args: { tab, ref: 'Field that opens the saved login menu.', account: 'Name or email of the account to sign in with, as Chrome lists it.' },
   },
   browser_prompts: {
     title: 'Check Chrome prompts',
@@ -370,6 +370,13 @@ function status({ server, update = {}, chrome, extension, helper, agents, missin
   return [[...advice, parts.join(', ') + '.'].join(' '), ...updates, ...promptLines(dialogs)].join('\n')
 }
 
+// The address opened was a file, so Chrome downloaded it instead of showing a page
+function addressDownloads({ chromeDownloads = [] }) {
+  return chromeDownloads.map(d => d.state === 'complete' && d.filename
+    ? `The address was a file. Chrome ${saved({ path: d.filename, bytes: d.bytes }).replace(/^Saved/, 'saved it to')} Move it if it belongs elsewhere.`
+    : `The address was a file${d.state === 'interrupted' ? ', and Chrome could not download it' : `, and Chrome is still downloading it${d.filename ? ' to ' + line(d.filename) : ''}`}. Check browser_prompts for a Save As. To save a file link to a chosen folder, use download with its url.`)
+}
+
 export const results = {
   list_tabs: ({ windows }) => windows.map(w => [
     [w.window, w.agentWindow && 'used by agents', w.focused && 'focused', w.state].filter(Boolean).join(' '),
@@ -378,11 +385,11 @@ export const results = {
       ownerLabels[t.owner], line(t.title), line(t.url),
     ].filter(Boolean).join(' | ')),
   ].join('\n')).join('\n') || 'No Chrome windows. Use open_tab to start.',
-  open_tab: data => `Opened ${data.tab} in ${data.window} at position ${data.position}${data.kept ? ', kept open for the user' : ''}. ${line(data.url)}`,
+  open_tab: data => [`Opened ${data.tab} in ${data.window} at position ${data.position}${data.kept ? ', kept open for the user' : ''}. ${line(data.url)}`, ...addressDownloads(data)].join(' '),
   close_tab: ({ closed }) => `Closed ${closed}.`,
   keep_tab: ({ tab }) => `${tab} will stay open for the user.`,
   focus_tab: ({ tab }) => `Brought ${tab} forward.`,
-  navigate: heading,
+  navigate: data => [heading(data), ...addressDownloads(data)].join(' '),
   read_page: data => [
     heading(data), data.text || 'No page text returned.',
     data.framesSkipped === true && 'Some frames were skipped. Read again if the content you need is missing.',

@@ -715,3 +715,18 @@ test('a tab stays open while a call that runs past the limit works on it', async
   assert.ok((await tabsOf(a)).some(t => t.tab === tab), 'the tab was not closed under the call');
   a.kill(); extension.stop();
 });
+
+test('opening an address that is a file says where Chrome saved it', async () => {
+  const { env } = setup();
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  extension.handlers['tabs.open'] = (p, reply) => reply({ id: 140, windowId: 1, index: 3, url: p.url, title: '', status: 'complete', chromeDownloads: [{ state: 'complete', filename: 'C:\\Downloads\\board.ino', bytes: 82 }] });
+  const opened = await a.call('open_tab', { url: 'https://example.com/board.ino' });
+  assert.ok(!opened.isError, text(opened));
+  assert.match(text(opened), /The address was a file\. Chrome saved it to C:\\Downloads\\board\.ino \(82 bytes\)/);
+  extension.handlers['tabs.navigate'] = (p, reply) => reply({ url: p.url, title: '', status: 'complete', chromeDownloads: [{ state: 'in_progress', filename: '' }] });
+  const moved = await a.call('navigate', { tab: 't140', url: 'https://example.com/big.zip' });
+  assert.match(text(moved), /still downloading it\. Check browser_prompts for a Save As\. .*use download with its url/);
+  a.kill(); extension.stop();
+});

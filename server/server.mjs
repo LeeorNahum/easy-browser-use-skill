@@ -554,14 +554,14 @@ const watched = tabId => [...watches.values()].some(w => w.tab === tabId && !w.f
 // A tab an agent opened, or a page its action opened, that nothing has used for TAB_IDLE_MS closes by itself, so an
 // agent that forgets its tabs in a session that lasts for days does not leave them open. A kept tab and the tab in
 // front of its window (the user may be looking at it) stay. An agent that names the tab later gets TAB_NOT_FOUND.
-const idle = tabId => {
+const tabIdle = tabId => {
   const owner = owners.get(tabId);
   return Boolean(owner && !owner.kept && !callsOn.get(tabId) && !watched(tabId)
     && Date.now() - (owner.used ?? owner.opened ?? 0) >= TAB_IDLE_MS);
 };
 let sweeping = false;
 async function closeIdleTabs() {
-  if (sweeping || !ext || ![...owners.keys()].some(idle)) return;
+  if (sweeping || !ext || ![...owners.keys()].some(tabIdle)) return;
   sweeping = true;
   try {
     const run = browserSession;
@@ -570,7 +570,7 @@ async function closeIdleTabs() {
     const closed = [];
     for (const id of [...owners.keys()]) {
       if (!ext || browserSession !== run) break;
-      if (inFront.has(id) || !idle(id)) continue; // checked again right before each close, since calls go on meanwhile
+      if (inFront.has(id) || !tabIdle(id)) continue; // checked again right before each close, since calls go on meanwhile
       try { await extRequest('tabs.close', { id }, 10000); } catch (error) {
         if (error.code !== 'TAB_NOT_FOUND') { log('could not close an unused tab', id, error.message); continue; }
       }
@@ -615,7 +615,7 @@ const handlers1 = {
     owners.set(r.id, { session, opened: Date.now(), ...(kept ? { kept: true } : {}) });
     saveState();
     if (a.focus) await extRequest('tabs.activate', { id: r.id, focusWindow: true }).catch(() => {});
-    return { tab: tabRef(r.id), window: `w${r.windowId}`, position: (r.index ?? 0) + 1, url: r.url ?? a.url, title: r.title ?? '', ...(kept ? { kept: true } : {}) };
+    return { tab: tabRef(r.id), window: `w${r.windowId}`, position: (r.index ?? 0) + 1, url: r.url ?? a.url, title: r.title ?? '', ...(kept ? { kept: true } : {}), ...(r.chromeDownloads ? { chromeDownloads: r.chromeDownloads } : {}) };
   },
 
   async close_tab(session, a) {
@@ -659,7 +659,7 @@ const handlers1 = {
     touch(session, id);
     if (!a.url && !a.action) throw new ToolError('INVALID_ARGUMENT', 'Give a url, or an action of back, forward or reload.');
     const r = await extRequest('tabs.navigate', { id, url: a.url, action: a.action, wait: 'load' }, 45000);
-    return { tab: tabRef(id), url: r.url, title: r.title, status: r.status };
+    return { tab: tabRef(id), url: r.url, title: r.title, status: r.status, ...(r.chromeDownloads ? { chromeDownloads: r.chromeDownloads } : {}) };
   },
 
   async read_page(session, a) {
@@ -912,7 +912,7 @@ const handlers2 = {
     const r = await helperCall('saved_login.pick', {
       window: helperWindow({ ...place.window, activeTabTitle: place.title, tabs: (await windowOf(id).catch(() => undefined))?.tabs }),
       field: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
-      ...(a.account ? { account: a.account } : {}),
+      account: a.account,
     }, { limitMs: 30000, onConfirm: pageAgrees(id, a.ref) });
     return { tab: tabRef(id), picked: r.picked, ...focusOutcome(r) };
   },
