@@ -35,6 +35,10 @@ async function handle({ id, op, params }) {
     writeFileSync(path, 'saved by the fake helper');
     return send({ type: 'response', id, ok: true, result: { saved: path } });
   }
+  // Chrome's list offers one saved login, ada@example.com
+  if (op === 'saved_login.pick' && params.account !== 'ada@example.com') {
+    return send({ type: 'response', id, ok: false, error: { code: 'SAVED_LOGIN_NOT_FOUND', message: `Chrome's list has no saved login for '${params.account}'`, data: { shown: ['ada@example.com'] } } });
+  }
   if (op === 'input.click' || op === 'saved_login.pick') {
     if (process.env.EBU_FAKE_CLICK_MS) await sleep(Number(process.env.EBU_FAKE_CLICK_MS));
     const answer = await confirm(id, { x: 58, y: 50 });

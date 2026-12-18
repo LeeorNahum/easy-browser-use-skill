@@ -574,8 +574,12 @@ test('a real click is refused before the mouse goes down when the page no longer
   await helperUp(client);
   extension.handlers['page.hit'] = (p, reply) => reply({ tabActive: true, hit: false, coveredBy: 'dialog "Cookie settings"' });
   const covered = await client.call('click', { tab: 't102', ref: 'e1', real: true });
-  assert.ok(covered.isError && text(covered).startsWith('NOT_INTERACTABLE'), text(covered));
-  assert.match(text(covered), /Cookie settings.*No click was sent/);
+  assert.ok(covered.isError && text(covered).startsWith('COVERED: Something else is where the mouse would press.'), text(covered));
+  assert.match(text(covered), /The page has dialog "Cookie settings" there\. No click was sent\./);
+  assert.doesNotMatch(text(covered), /enabled/);
+  extension.handlers['page.hit'] = (p, reply) => reply({ tabActive: true, hit: false, outside: true });
+  const away = await client.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.match(text(away), /^COVERED: .*\[e1\] is no longer in the visible page\. No click was sent\./);
   const hit = extension.log.find(m => m.op === 'page.hit');
   assert.deepEqual([hit.params.id, hit.params.ref, hit.params.x, hit.params.y], [102, 'e1', 58, 50]);
   extension.handlers['page.hit'] = (p, reply) => reply({ tabActive: false });
@@ -604,7 +608,10 @@ test('a saved login checks its field the same way and reports focus left with th
   assert.ok(!r.isError, text(r));
   assert.equal(extension.log.find(m => m.op === 'page.hit').params.ref, 'e3');
   assert.equal(r.structuredContent.focusRestored, false);
-  assert.match(text(r), /Focus did not return to the previous window\. 'Notepad' came to the front meanwhile/);
+  assert.match(text(r), /Focus did not return to the previous window\. 'Notepad' came to the front meanwhile, so it was left there\. Leave the windows as they are and continue\./);
+  const wrong = await client.call('sign_in_with_saved_login', { tab: 't102', ref: 'e3', account: 'ada' });
+  assert.ok(wrong.isError, text(wrong));
+  assert.match(text(wrong), /^SAVED_LOGIN_NOT_FOUND: .*Chrome offered ada@example\.com\./);
   const pressed = await client.call('browser_prompts', { action: 'press', id: 5, button: 'Allow' });
   assert.ok(!pressed.isError, text(pressed));
   assert.equal(helperLog(env).find(e => e.op === 'prompts.press').params.id, 5);
@@ -729,4 +736,80 @@ test('opening an address that is a file says where Chrome saved it', async () =>
   const moved = await a.call('navigate', { tab: 't140', url: 'https://example.com/big.zip' });
   assert.match(text(moved), /still downloading it\. Check browser_prompts for a Save As\. .*use download with its url/);
   a.kill(); extension.stop();
+});
+
+test('a saved login holds its window from bringing the tab forward until the login is chosen', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  await helperUp(client);
+  const at = {};
+  // Another action in the same window holds it for 1.5 s
+  extension.handlers['page.act'] = (p, reply) => setTimeout(() => { at.actDone = Date.now(); reply({ effect: { did: 'clicked' } }); }, 1500);
+  extension.handlers['tabs.activate'] = (p, reply) => { if (p.id === 102) at.activated ??= Date.now(); reply({}); };
+  const slow = client.call('click', { tab: 't101', ref: 'e1' });
+  await sleep(300);
+  const r = await client.call('sign_in_with_saved_login', { tab: 't102', ref: 'e3', account: 'ada@example.com' });
+  assert.ok(!r.isError, text(r));
+  assert.ok(at.actDone, 'the login finished while another action still held its window');
+  assert.ok(!(await slow).isError);
+  assert.ok(at.activated >= at.actDone, `the login's tab came forward ${at.actDone - at.activated} ms before the other action in its window finished`);
+  client.kill(); extension.stop();
+});
+
+// Window 1 holds the agents' tabs, window 2 another tab whose real click keeps the helper busy for 6 s
+const twoWindows = () => [
+  { id: 1, focused: true, state: 'normal', left: 0, top: 0, width: 1000, height: 800, tabs: [
+    { id: 101, index: 0, active: false, title: 'Mail', url: 'https://mail.example/' },
+    { id: 102, index: 1, active: true, title: 'Docs', url: 'https://docs.example/' },
+  ] },
+  { id: 2, focused: false, state: 'normal', left: 1000, top: 0, width: 900, height: 700, tabs: [
+    { id: 201, index: 0, active: true, title: 'Other', url: 'https://other.example/' },
+  ] },
+];
+
+test('a Save As a click raised is never answered after its call: waiting for the busy helper ends with the call\'s time', async () => {
+  const { env } = setup({ EBU_FAKE_CLICK_MS: '6000' });
+  const busy = new Client(env);
+  await busy.init();
+  const extension = new FakeExtension(env, { windows: twoWindows() }).start();
+  await helperUp(busy);
+  const held = busy.call('click', { tab: 't201', ref: 'e1', real: true });
+  await sleep(300);
+  const a = new Client({ ...env, EBU_CALL_LIMIT_MS: '9000' });
+  await a.init();
+  const t0 = Date.now();
+  const r = await a.call('click', { tab: 't102', ref: 'e9' });
+  const took = Date.now() - t0;
+  assert.ok(took < 5000, `the click answered after ${took} ms, so it waited for the busy helper past its own time`);
+  const save = r.structuredContent?.dialogs?.find(d => d.kind === 'save');
+  assert.ok(save, text(r));
+  assert.match(save.error ?? '', /time ran out before it was answered/, JSON.stringify(save));
+  assert.match(text(r), /Save As dialog/);
+  assert.ok(!(await held).isError, 'the busy helper finished its own click');
+  await sleep(1000);
+  assert.ok(!helperLog(env).some(e => e.op === 'file_dialog.save'), 'the Save As was answered after the click returned');
+  busy.kill(); a.kill(); extension.stop();
+});
+
+test('a Save As that appears after its click has answered is named in the next result, never answered on its own', async () => {
+  const { env } = setup();
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  await helperUp(client);
+  extension.handlers['page.act'] = (p, reply) => {
+    if (p.ref === 'e9') setTimeout(() => writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 77, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800] })), 2300);
+    reply({ effect: { did: 'clicked', ...(p.ref === 'e9' ? { chromeDownloads: [{ state: 'in_progress', filename: '' }] } : {}) } });
+  };
+  const t0 = Date.now();
+  const r = await client.call('click', { tab: 't102', ref: 'e9' });
+  assert.ok(!r.isError, text(r));
+  assert.ok(Date.now() - t0 < 2300, 'the click answered before its Save As appeared');
+  await sleep(2000);
+  assert.ok(!helperLog(env).some(e => e.op === 'file_dialog.save'), 'the late Save As was answered after its click returned');
+  const next = await client.call('click', { tab: 't102', ref: 'e1' });
+  assert.match(text(next), /Save As dialog/);
+  client.kill(); extension.stop();
 });

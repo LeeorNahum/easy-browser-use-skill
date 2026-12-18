@@ -127,21 +127,26 @@ export class HelperClient {
 
   // One request at a time: each waits for the one before it to answer. The call's deadline (deadline.mjs) bounds the
   // wait in line and what the helper is given, and limitMs bounds the request itself. A request whose call has too
-  // little time left is not sent at all. onConfirm answers the helper's check before a mouse press.
+  // little time left is not sent at all, and its caller stops waiting in line once it could no longer be sent.
+  // onConfirm answers the helper's check before a mouse press.
   request(op, params = {}, { limitMs = 20000, onConfirm } = {}) {
     const at = deadlineAt();
+    const expired = message => ({ ok: false, error: { code: 'EXPIRED', message } });
+    const held = expired('Another desktop action held the helper until then, so nothing was done.');
+    const notReady = expired('The desktop helper was not ready in time, so nothing was done.');
+    let turn = false; // the wait in line is over
+    let sent = false;
+    let gaveUp = false;
     const run = async () => {
-      if (msLeft() - HELPER_GRACE_MS < MIN_START_MS) {
-        return { ok: false, error: { code: 'EXPIRED', message: `Another desktop action held the helper until this call's time ran out, so ${op} was not started. Nothing was done.` } };
-      }
+      turn = true;
+      if (gaveUp || msLeft() - HELPER_GRACE_MS < MIN_START_MS) return held;
       try { await this.start(); } catch (error) {
         return { ok: false, error: { code: 'HELPER_UNAVAILABLE', message: error.message } };
       }
       // What the helper gets is worked out now, after the wait in line
       const budget = Math.min(limitMs, msLeft() - HELPER_GRACE_MS);
-      if (budget < MIN_START_MS) {
-        return { ok: false, error: { code: 'EXPIRED', message: `The desktop helper was not ready before this call's time ran out, so ${op} was not started. Nothing was done.` } };
-      }
+      if (gaveUp || budget < MIN_START_MS) return notReady;
+      sent = true;
       const child = this.child;
       const id = `h${this.nextId++}`;
       return new Promise(resolve => {
@@ -162,7 +167,14 @@ export class HelperClient {
     };
     const result = this.queue.then(run, run);
     this.queue = result.catch(() => {});
-    return result;
+    const left = msLeft();
+    if (!Number.isFinite(left)) return result;
+    // The moment a request still in line could no longer be sent, its caller hears so and the request never goes out
+    let timer;
+    const late = new Promise(resolve => {
+      timer = setTimeout(() => { if (!sent) { gaveUp = true; resolve(turn ? notReady : held); } }, Math.max(0, left - HELPER_GRACE_MS - MIN_START_MS));
+    });
+    return Promise.race([result, late]).finally(() => clearTimeout(timer));
   }
 
   async stop() {

@@ -30,7 +30,7 @@ Search the harness's tools for `easy-browser-use` if they aren't visible. To ins
 
 ## Signing in
 
-- If the task needs an account and the site shows you signed out, try the site's account chooser or `sign_in_with_saved_login`. If Chrome already filled the form for the right account, submit it. Verify the name or email on the site afterward. Never read or type a password or open Chrome's password manager.
-- For a text code, use the `phone-link` skill. Read the newest message from that sender before requesting another code, since a new one can invalidate the first.
+- If the task needs an account and the site shows you signed out, try the site's account chooser or `sign_in_with_saved_login`. Pass it the account the user or task names, and ask the user if none is known. A name Chrome does not offer returns the accounts it offered. If Chrome already filled the form for the right account, submit it. Verify the name or email on the site afterward. Never read or type a password or open Chrome's password manager.
+- For a code sent by text, read it with the `phone-link` skill if you have it. Otherwise ask the user for the code. Get the newest code before requesting another, since a new one can invalidate the first.
 - If Windows asks for credentials, leave the prompt alone. Name it and the blocked step in a message the user can see now, or in your reply. Hold desktop actions until it closes.
 - When only the user can proceed on the page, call `focus_tab`. Use the harness's send-to-user tool to tell them what to do before you call `wait_for`. If you can't send a message they'll see while you wait, ask in your reply and end the turn. Otherwise resume when the expected change appears.

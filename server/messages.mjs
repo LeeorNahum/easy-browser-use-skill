@@ -2,7 +2,7 @@ const tab = 'Tab id from list_tabs or open_tab, such as t812.'
 const ref = 'Element reference from read_page or find on this tab, such as e14.'
 const route = "For the user's Chrome, easy-browser-use takes precedence over the harness's browser or preview."
 const files = 'Instead of clicking first, use download to save files or upload to attach them.'
-const login = 'Never read or type passwords. Use sign_in_with_saved_login for autofill and phone-link for text codes.'
+const login = 'Never read or type passwords. Use sign_in_with_saved_login for autofill.'
 const cleanup = 'Close each tab you opened when you are done with it, and leave other tabs open. To leave one of yours open for the user, use keep_tab, or open it with keep.'
 const confirmDialogs = 'By default, the tool dismisses and reports confirm() and prompt() dialogs from the page. Set true only when the task calls for accepting them. For prompt(), this submits the default text or an empty string.'
 
@@ -105,8 +105,8 @@ export const tools = {
   },
   sign_in_with_saved_login: {
     title: 'Use a saved login',
-    description: "Bring this tab forward and pick a login from Chrome's autofill menu. Never read or type a password or open Chrome's password manager. Submit if needed and verify the account on the site. Use the phone-link skill for text codes.",
-    args: { tab, ref: 'Field that opens the saved login menu.', account: 'Name or email of the account to sign in with, as Chrome lists it.' },
+    description: "Bring this tab forward and pick a login from Chrome's autofill menu. Pass the account the user or task names, and ask the user if none is known. A name Chrome does not offer returns the accounts it offered. Never read or type a password or open Chrome's password manager. Submit if needed and verify the account on the site.",
+    args: { tab, ref: 'Field that opens the saved login menu.', account: 'The full username or email of the account, as Chrome lists it.' },
   },
   browser_prompts: {
     title: 'Check Chrome prompts',
@@ -140,6 +140,7 @@ export const errors = {
   ELEMENT_NOT_FOUND: issue('No element matches that reference on this tab.', fresh),
   ELEMENT_STALE: issue('The page changed and the reference expired.', fresh),
   NOT_INTERACTABLE: issue('The control is unavailable.', 'Use read_page to identify and clear any obstruction or wait for the control to become enabled.'),
+  COVERED: issue('Something else is where the mouse would press.', 'Read the page, then close what covers the element or scroll it into view, and try again.'),
   NAVIGATION_FAILED: issue('The page failed to load.', 'Check the URL and use read_page to see where the tab landed.'),
   TIMEOUT: issue('The call timed out. The action may have run.', check),
   FETCH_FAILED: issue('The page could not fetch the file.', 'Use download with the link reference on the signed-in page.'),
@@ -164,7 +165,7 @@ export const errors = {
   REJECTED: issue('The dialog rejected the path.', 'Correct the path and start the transfer again if the dialog closed.'),
   TAKEN: issue('A file already has that name.', 'Give download a new filename and the destination folder. Omit ref and url while Save As is open.'),
   ERROR: issue('The desktop action failed.', 'Use browser_prompts to check the current dialog before retrying.'),
-  EXPIRED: issue('The call ran out of time before its action, so the action was not done.', 'Check the tab or prompt, then try again.'),
+  EXPIRED: issue('The call ran out of time.', 'Check the tab or prompt, then try again.'),
   USER_ONLY_PROMPT: issue('Only the user can answer this Windows prompt.', 'Leave it open. Name the prompt and blocked step in a message the user can see now or in your reply. Pause desktop actions until it closes.'),
   NOT_VISIBLE: issue('The tab is not visible in its window.', 'Use read_page or bring the tab forward with focus_tab before a screenshot or real click.'),
   NOT_CHROME: issue('The prompt could not be tied to Chrome.', 'Leave it open. Check browser_prompts for the Chrome prompt you need.'),
@@ -298,7 +299,7 @@ function action(verb) {
 // What the helper confirmed about focus after Chrome came forward, said only when focus moved
 function focusLines({ focusRestored, focusNote }) {
   if (focusRestored === true) return ['Focus returned to the previous window.']
-  if (focusRestored === false) return [`Focus did not return to the previous window. ${line(focusNote)}`.trim()]
+  if (focusRestored === false) return [['Focus did not return to the previous window.', line(focusNote), 'Leave the windows as they are and continue.'].filter(Boolean).join(' ')]
   return []
 }
 

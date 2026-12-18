@@ -10,7 +10,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { VERSION, installed, repoDir, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
 import { launchChrome, profileInUse } from './chrome.mjs';
 import { FileError, confirmFile, downloadsDir, moveFile, resolveFolder, safeName, uniquePath } from './files.mjs';
-import { RESERVE_MS, msLeft, outsideCall, withDeadline } from './deadline.mjs';
+import { RESERVE_MS, deadlineAt, msLeft, outsideCall, withDeadline } from './deadline.mjs';
 import { HelperClient } from './helper-client.mjs';
 import * as messages from './messages.mjs';
 import { schemaOf, toolNames } from './tools.mjs';
@@ -149,7 +149,7 @@ async function extensionDiagnosis() {
 async function extRequest(op, params = {}, limitMs = OP_MS) {
   await ensureExtension();
   const timeoutMs = Math.min(limitMs, msLeft());
-  if (timeoutMs <= 0) throw new ToolError('EXPIRED', 'The call\'s time ran out before its next step in Chrome, so that step was not started.');
+  if (timeoutMs <= 0) throw new ToolError('EXPIRED', 'Its next step in Chrome was not started.');
   return extSend(op, params, timeoutMs);
 }
 
@@ -344,7 +344,7 @@ async function withWindowLock(windowId, run) {
   clearTimeout(timer);
   if (!turn) {
     before.then(done);
-    throw new ToolError('EXPIRED', 'Another action in the same Chrome window ran until this call\'s time was up, so this one was not started.');
+    throw new ToolError('EXPIRED', 'Another action in the same Chrome window ran until then, so this one was not started.');
   }
   try { return await run(); } finally { done(); }
 }
@@ -387,7 +387,9 @@ async function onHelperEvent({ event: kind, data }) {
   // That preference is for prompts only: a Save As still needs exactly one action that could have raised it.
   const running = live.filter(e => !e.settled);
   const owners = dialog.kind === 'prompt' && running.length ? running : live;
-  if (waiters.length + owners.length !== 1) {
+  // An action that has gathered its result can no longer take a dialog, since its call is answering. It still counts
+  // above, so a later action cannot take what may be its dialog either.
+  if (waiters.length + owners.length !== 1 || (!waiters.length && owners[0].closed)) {
     // A prompt or a late Save As or Open nobody can be sure of is named in the next result from this window, so the
     // agent hears about it there, marked as possibly another agent's. A file dialog is never answered on a guess.
     if (['prompt', 'save', 'open'].includes(dialog.kind) && !waiters.length) {
@@ -408,24 +410,34 @@ async function onHelperEvent({ event: kind, data }) {
 }
 
 // The action said a download started (Chrome created a download item while it ran), so a Save As in its window is
-// its own, and it is answered into Downloads at once rather than left sitting unseen.
+// its own, and it is answered into Downloads at once rather than left sitting unseen. An action takes a dialog only
+// while its call runs (onHelperEvent).
 function maybeAutoSave(dialog) {
-  const effect = dialog.action?.effect;
-  const started = Boolean(effect?.chromeDownloads?.length);
+  const started = Boolean(dialog.action?.effect?.chromeDownloads?.length);
   if (!started || dialog.handled || !dialogs.includes(dialog)) return;
   autoSave(dialog);
 }
 
-// The server answers it for the action that raised it, on its own time, whichever call is running
-function autoSave(dialog) { return outsideCall(() => autoSaveNow(dialog)); }
+// How long a call waits for its automatic Save As answer
+const AUTO_SAVE_MS = 12000;
+
+// The server answers it for the action that raised it, within the time of that action's call, whichever call is
+// running now. The call waits for the helper's answer (dialogNews), so the dialog is never answered after it.
+function autoSave(dialog) {
+  return withDeadline(Math.min(dialog.action.at ?? Infinity, Date.now() + AUTO_SAVE_MS), () => autoSaveNow(dialog));
+}
 
 async function autoSaveNow(dialog) {
   dialog.handled = { pending: true };
-  const folder = await downloadsDir();
-  const answer = await helper.request('file_dialog.save', { folder, existing: true, window: dialog.window.id, dialog: dialog.id }, { limitMs: 10000 });
+  const answering = downloadsDir()
+    .then(folder => helper.request('file_dialog.save', { folder, existing: true, window: dialog.window.id, dialog: dialog.id }, { limitMs: 10000 }))
+    .catch(error => ({ ok: false, error: { message: error.message } }));
+  dialog.answering = answering;
+  const answer = await answering;
   if (answer.ok) {
     try { const file = await confirmSaved(answer.result); dialog.handled = { saved: file.path, bytes: file.bytes }; } catch (error) { dialog.handled = { error: { message: error.message } }; }
-  } else dialog.handled = { error: answer.error };
+  } else if (answer.error?.code === 'EXPIRED') dialog.handled = { error: { message: 'The call\'s time ran out before it was answered.' } };
+  else dialog.handled = { error: answer.error };
   log('answered a Save As an agent action raised', dialog.handled);
 }
 
@@ -906,15 +918,21 @@ const handlers2 = {
   async sign_in_with_saved_login(session, a) {
     const id = parseTab(a.tab);
     touch(session, id);
-    // The tab in front of its window. The helper brings the window forward itself and puts it back afterwards
-    await extRequest('tabs.activate', { id, focusWindow: false });
-    const place = await extRequest('login.prepare', { id, ref: a.ref });
-    const r = await helperCall('saved_login.pick', {
-      window: helperWindow({ ...place.window, activeTabTitle: place.title, tabs: (await windowOf(id).catch(() => undefined))?.tabs }),
-      field: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
-      account: a.account,
-    }, { limitMs: 30000, onConfirm: pageAgrees(id, a.ref) });
-    return { tab: tabRef(id), picked: r.picked, ...focusOutcome(r) };
+    const { windows = [] } = await extRequest('tabs.list', {}, 15000);
+    const w = windows.find(x => (x.tabs ?? []).some(t => t.id === id));
+    if (!w) throw new ToolError('TAB_NOT_FOUND', `${a.tab} is closed.`);
+    // The window's actions run one at a time, from bringing the tab to the front until the login is chosen
+    return withWindowLock(w.id, async () => {
+      // The tab in front of its window. The helper brings the window forward itself and puts it back afterwards
+      await extRequest('tabs.activate', { id, focusWindow: false });
+      const place = await extRequest('login.prepare', { id, ref: a.ref });
+      const r = await helperCall('saved_login.pick', {
+        window: helperWindow({ ...place.window, activeTabTitle: place.title, tabs: (await windowOf(id).catch(() => undefined))?.tabs }),
+        field: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
+        account: a.account,
+      }, { limitMs: 30000, onConfirm: pageAgrees(id, a.ref) });
+      return { tab: tabRef(id), picked: r.picked, ...focusOutcome(r) };
+    });
   },
 
   async browser_prompts(session, a) {
@@ -1029,8 +1047,10 @@ async function dialogNews(action) {
   // A prompt Chrome raised counts only when it asks something (it has buttons); its download list does not
   const shown = action.dialogs.filter(d => d.kind !== 'prompt' || isPrompt(d));
   if (!shown.length) return {};
-  // Give an automatic Save As answer a moment to finish
-  for (let i = 0; i < 48 && action.dialogs.some(d => d.handled?.pending); i++) await sleep(250);
+  // An automatic Save As answer ends within this call's time, so the call waits for it, then a moment more for the
+  // file on disk
+  await Promise.all(action.dialogs.map(d => d.answering).filter(Boolean));
+  for (let i = 0; i < 48 && msLeft() > 250 && action.dialogs.some(d => d.handled?.pending); i++) await sleep(250);
   return {
     dialogs: shown.map(d => ({
       ...promptShape(d),
@@ -1048,7 +1068,7 @@ async function dialogNews(action) {
 async function expectDialogs(session, id, run) {
   const win = await windowOf(id).catch(() => undefined);
   const go = async () => {
-    const action = { session, tabId: id, windowId: win?.windowId, started: Date.now(), until: Date.now() + 60000, dialogs: [], settled: false };
+    const action = { session, tabId: id, windowId: win?.windowId, at: deadlineAt(), started: Date.now(), until: Date.now() + 60000, dialogs: [], settled: false, closed: false };
     if (win) expecting.add(action);
     let r;
     actionsInFlight++;
@@ -1064,6 +1084,8 @@ async function expectDialogs(session, id, run) {
     action.until = Date.now() + 3000;
     if (action.effect?.chromeDownloads?.length || action.effect?.filePicker) await sleep(1500);
     for (const dialog of action.dialogs) if (dialog.kind === 'save') maybeAutoSave(dialog);
+    // From here the call gathers its result, so a dialog that appears now is named in the next result from this window
+    action.closed = true;
     // Prompts in this window that no single earlier action could claim, and still open, are named here
     const left = (unclaimedPrompts.get(action.windowId) ?? []).filter(d => dialogs.includes(d) && !action.dialogs.includes(d));
     unclaimedPrompts.delete(action.windowId);
@@ -1147,7 +1169,7 @@ function pageAgrees(id, ref) {
   return async point => {
     const r = await extRequest('page.hit', { id, ref, x: point?.x, y: point?.y }, 5000);
     if (r.tabActive === false) return { go: false, code: 'NOT_VISIBLE', message: `${tabRef(id)} was no longer the tab showing in its window.` };
-    if (!r.hit) return { go: false, code: 'NOT_INTERACTABLE', message: `${r.coveredBy ? `${r.coveredBy} was` : 'Something else was'} over [${ref}] at the point the mouse would press.` };
+    if (!r.hit) return { go: false, code: 'COVERED', message: r.outside ? `[${ref}] is no longer in the visible page.` : r.coveredBy ? `The page has ${r.coveredBy} there.` : '' };
     return { go: true };
   };
 }
