@@ -126,14 +126,15 @@ const checkStatus = 'Check status and the outcome of the action before retrying.
 const issue = (message, hint) => ({ message, hint })
 
 export const errors = {
-  CHROME_NOT_RUNNING: issue('Chrome did not start.', 'Open the usual Chrome profile and run status.'),
-  EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Enable Easy Browser Use in the usual Chrome profile and check the connection in Setup.'),
+  CHROME_NOT_RUNNING: issue('Chrome did not start.', 'Open the everyday Chrome profile and run status.'),
+  EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Turn on Easy Browser Use in chrome://extensions of the everyday Chrome profile, then run status. server.log and host.log in %LOCALAPPDATA%\\easy-browser-use give the details.'),
   HELPER_UNAVAILABLE: issue('The desktop helper is unavailable. Page tools still work.', 'For real clicks, Save As, Open, saved logins or Chrome prompts, check status and report the blocker to the user.'),
   DOWNLOAD_AMBIGUOUS: issue('Several downloads matched the same action. Nothing was moved.', 'Check the files in Downloads and move only the one you can identify. Do not click again.'),
   NEED_HOOKS: issue('The page is not ready for this action.', 'Read the page again and check the outcome before retrying with a fresh reference.'),
   PASSWORD_FIELD: issue('This field is for a password.', 'Use sign_in_with_saved_login so Chrome fills it. Never read or type a password.'),
-  SERVER_UNAVAILABLE: issue('The shared server did not start or respond.', 'Check server.log and the registered adapter path in Setup.'),
+  SERVER_UNAVAILABLE: issue('The shared server did not start or respond.', 'server.log in %LOCALAPPDATA%\\easy-browser-use gives the reason. Report it to the user.'),
   SERVER_RESTARTED: issue('The server restarted during the call. The action may have run.', check),
+  SERVER_PAUSED: issue('The server paused new calls while Easy Browser Use is installed, updated or removed, so this call did not run.', 'Try it again in a minute.'),
   TAB_NOT_FOUND: issue('That tab is gone.', 'Use list_tabs to locate the page again, or open_tab to open it again.'),
   TAB_NOT_OWNED: issue('This session does not own that tab.', 'Check list_tabs. Use user_tab only for a specific tab the user asked to close. Leave other agents\' tabs open.'),
   PAGE_NOT_SCRIPTABLE: issue('Chrome blocks page access here.', 'Open the regular website or use the original file.'),
@@ -349,19 +350,16 @@ function promptLines(prompts) {
 }
 
 function status({ server, update = {}, chrome, extension, helper, agents, missing = [], dialogs = [] }) {
-  const parts = [`Easy Browser Use ${server.version}${server.installed ? ' installed' : ''}`]
-  if (server.build && server.build !== server.version) parts.push(`server build ${line(server.build)}`)
+  const parts = [`Easy Browser Use ${server.version}`]
   if (chrome.running) parts.push('Chrome running')
-  if (extension.connected) parts.push(`extension ${extension.version} connected`)
-  if (extension.build) parts.push(`extension build ${line(extension.build)}`)
-  if (extension.contentBuild) parts.push(`page script build ${line(extension.contentBuild)}`)
+  if (extension.connected) parts.push('extension connected')
   if (helper.running) parts.push('desktop helper running')
   parts.push(`${agents} ${agents === 1 ? 'session' : 'sessions'}`)
   const advice = missing.map(line).filter(item => !(item.startsWith('A Windows sign-in prompt is open') && dialogs.some(d => d.kind === 'credential')))
-  if (chrome.running && !extension.connected && !advice.some(item => item.includes('Run the install'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
+  if (chrome.running && !extension.connected && !advice.some(item => item.includes('to set it up'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
   if (!helper.running) {
     if (!helper.lastError) advice.push('The desktop helper is unavailable.')
-    advice.push('Page tools do not need the helper. Check server.log for the startup error. See Setup for the log folder.')
+    advice.push('Page tools do not need the helper. server.log and helper.log in %LOCALAPPDATA%\\easy-browser-use give the reason.')
   }
   const updates = [
     update.pending && `Version ${line(update.pending)} is downloaded and installs once no browser call is running.`,

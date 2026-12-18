@@ -34,6 +34,8 @@ const serverBuild = (() => {
   } catch { return VERSION; }
 })();
 const logHelper = logTo('helper.log');
+// What an agent with only the tool text runs to set the computer up
+const INSTALL_COMMAND = 'npx --yes github:LeeorNahum/easy-browser-use-skill install';
 const token = newToken();
 const startedAt = new Date().toISOString();
 
@@ -141,7 +143,7 @@ async function ensureExtension() {
 
 async function extensionDiagnosis() {
   const manifest = join(stateDir, 'native-host.json');
-  if (!existsSync(manifest)) return 'Chrome is running but the native host is not set up on this computer. Run the install in Setup.';
+  if (!existsSync(manifest)) return `Chrome is running but the native host is not set up on this computer. Run ${INSTALL_COMMAND} to set it up.`;
   return 'Chrome is running but the Easy Browser Use extension has not connected. It may be missing, turned off, or blocked in this Chrome profile.';
 }
 
@@ -934,16 +936,19 @@ const handlers2 = {
     const chromeRunning = profileInUse();
     const hostManifest = join(stateDir, 'native-host.json');
     const missing = [];
-    if (!ext && !existsSync(hostManifest)) missing.push('The native host is not set up. Run the install in Setup.');
+    if (!ext && !existsSync(hostManifest)) missing.push(`The native host is not set up. Run ${INSTALL_COMMAND} to set it up.`);
     if (!chromeRunning) missing.push('Chrome is closed. The next browser call opens it.');
     else if (!ext) missing.push('The Easy Browser Use extension is not connected in Chrome.');
     for (const d of dialogs.filter(d => d.kind === 'credential')) {
       missing.push(`A Windows sign-in prompt is open${d.title ? ` ("${d.title}")` : ''}, and only the user can answer it.`);
     }
-    // The extension's worker and its page scripts must be one build: after an update in place they can differ
+    // The server, the extension's worker and its page scripts must run the same code. After an update in place they
+    // can differ until the extension reloads, and only then are versions or builds worth naming.
     const extBuild = ext?.hello?.build;
-    if (ext && ext.hello.contentBuild && extBuild && ext.hello.contentBuild !== extBuild) {
-      missing.push('The extension\'s background and its page scripts are different builds. Reload the extension in chrome://extensions.');
+    if (ext && ext.hello.extension && ext.hello.extension !== VERSION) {
+      missing.push(`The extension runs ${ext.hello.extension} and the server ${VERSION}. Reload Easy Browser Use in chrome://extensions.`);
+    } else if (ext && ext.hello.contentBuild && extBuild && ext.hello.contentBuild !== extBuild) {
+      missing.push(`The extension's background (build ${extBuild}) and its page scripts (build ${ext.hello.contentBuild}) differ. Reload Easy Browser Use in chrome://extensions.`);
     }
     const helperState = helper.state();
     if (!helperState.running && helperState.lastError) missing.push(`The desktop helper is not running: ${helperState.lastError}.`);
@@ -1236,26 +1241,64 @@ let callsInFlight = 0;
 
 // Nothing is under way: no tool call, no file arriving from the extension, no Save As being answered
 const idle = () => callsInFlight === 0 && actionsInFlight === 0 && incoming.size === 0 && !dialogs.some(d => d.handled?.pending);
-async function untilIdle(ms) {
-  for (const end = Date.now() + ms; !idle() && Date.now() < end;) await sleep(250);
-}
+const until = async (check, ms) => { for (const end = Date.now() + ms; !check() && Date.now() < end;) await sleep(100); return check(); };
 
-// Setup's requests: the extension's state, and a restart or an uninstall once nothing is under way. Either stops
-// listening first, so the server the reloaded extension starts can take the pipe, then asks the extension to reload or
-// remove itself, answers, and exits.
-async function onControl(socket, { id, op }) {
+// Setup holds the server in maintenance while it swaps the installed files or removes them: new tool calls are
+// refused at once with SERVER_PAUSED, and what already runs finishes. Only one setup holds it at a time. When the
+// running work does not finish within the time setup gives, the server serves again and setup changes nothing.
+// A setup whose link closes lets go too, so one that dies never leaves the server refusing calls.
+let maintenance; // { socket, ready, finishing }
+
+// Setup's requests: the extension's state, maintenance, letting go of it, and then a restart or an uninstall. Both of
+// those ask the extension to reload or remove itself, stop listening, answer, and exit.
+async function onControl(socket, { id, op, waitMs }) {
   const answer = fields => sendLine(socket, { type: 'control-result', id, ok: true, ...fields });
+  const refuse = (error, fields) => sendLine(socket, { type: 'control-result', id, ok: false, error, ...fields });
   if (op === 'status') { answer({ extension: { connected: Boolean(ext), ...(ext?.hello?.build ? { build: ext.hello.build } : {}) } }); return; }
-  if (op !== 'restart' && op !== 'uninstall') { sendLine(socket, { type: 'control-result', id, ok: false, error: `unknown op ${op}` }); return; }
+  if (op === 'maintenance') {
+    if (maintenance) { refuse('Another install or uninstall is under way.', { busy: true }); return; }
+    const mine = { socket };
+    maintenance = mine;
+    log('pausing new calls for setup');
+    await until(() => idle() || maintenance !== mine, Math.min(Math.max(Number(waitMs) || 0, 0), 10 * 60000));
+    if (maintenance !== mine) return; // setup let go while the work ran
+    if (!idle()) {
+      maintenance = undefined;
+      log('browser work did not finish in time, so the server serves again');
+      refuse('Browser calls were still running.', { busy: true });
+      return;
+    }
+    mine.ready = true;
+    answer({});
+    return;
+  }
+  if (op === 'resume') {
+    if (maintenance?.socket === socket && !maintenance.finishing) { maintenance = undefined; log('setup let go, serving again'); }
+    answer({});
+    return;
+  }
+  if (op !== 'restart' && op !== 'uninstall') { refuse(`unknown op ${op}`); return; }
+  if (maintenance?.socket !== socket || !maintenance.ready) { refuse(`${op} needs maintenance first`); return; }
+  maintenance.finishing = true;
   log(op === 'restart' ? 'restarting for setup' : 'stopping for an uninstall');
-  await untilIdle(60000);
-  server.close();
   let extension = 'not_connected';
-  if (ext) {
-    try {
-      await extSend(op === 'restart' ? 'extension.reload' : 'extension.uninstall', {}, 5000);
-      extension = op === 'restart' ? 'reloaded' : 'removed';
-    } catch (error) { extension = 'failed'; log(`the extension did not ${op === 'restart' ? 'reload' : 'remove itself'}`, error.message); }
+  if (op === 'restart') {
+    // The server the reloaded extension starts takes the pipe once this one stops listening
+    server.close();
+    if (ext) {
+      try { await extSend('extension.reload', {}, 5000); extension = 'reloaded'; } catch (error) { extension = 'failed'; log('the extension did not reload', error.message); }
+    }
+  } else {
+    if (ext) {
+      // The extension answers before it removes itself, so removal shows only as its connection closing and not
+      // coming back. The server keeps listening meanwhile, so an extension that is still there reconnects here.
+      try {
+        await extSend('extension.uninstall', {}, 5000);
+        if (!(await until(() => !ext, 5000))) extension = 'stayed';
+        else extension = (await until(() => Boolean(ext), 3000)) ? 'reconnected' : 'gone';
+      } catch (error) { extension = 'failed'; log('the extension did not remove itself', error.message); }
+    }
+    server.close();
   }
   answer({ extension });
   await sleep(200);
@@ -1292,6 +1335,11 @@ function onClient(socket) {
     if (role === 'host') { handleExtensionMessage(socket, message); return; }
     if (role === 'control' && message.type === 'control') { onControl(socket, message).catch(error => log('control failed', error.stack)); return; }
     if (role === 'adapter' && message.type === 'call') {
+      if (maintenance) {
+        sendLine(socket, { type: 'result', id: message.id, ok: false, error: { code: 'SERVER_PAUSED' } });
+        log('call', session, message.tool, 'refused during maintenance');
+        return;
+      }
       const started = Date.now();
       let reply;
       callsInFlight++;
@@ -1320,6 +1368,10 @@ function onClient(socket) {
       log('adapter disconnected', session);
     }
     if (role === 'host') extDisconnected(socket);
+    if (role === 'control' && maintenance?.socket === socket && !maintenance.finishing) {
+      maintenance = undefined;
+      log('setup closed its link, serving again');
+    }
   });
 }
 
@@ -1339,7 +1391,7 @@ server.listen(pipePath, () => {
 
 // With no agent and no Chrome connected for a while, nothing needs the server, so it leaves
 setInterval(() => {
-  if (adapters === 0 && !ext && Date.now() - lastActivity > IDLE_EXIT_MS) {
+  if (adapters === 0 && !ext && !maintenance && Date.now() - lastActivity > IDLE_EXIT_MS) {
     log('idle, exiting');
     shutdown();
   }
