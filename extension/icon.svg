@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="128" height="128">
+  <title>Easy Browser Use</title>
+  <!-- Drawn on a 16-unit grid, so the 16, 32, 48 and 128 px renders land on whole pixels -->
+  <rect width="16" height="16" rx="3.5" fill="#0D9488"/>
+  <!-- A browser window: title bar above a page -->
+  <rect x="2" y="3" width="12" height="10" rx="1.5" fill="#FFFFFF"/>
+  <rect x="2" y="5" width="12" height="1" fill="#0D9488"/>
+  <!-- A pointer at work in the page, with a white edge where it crosses onto the tile -->
+  <path fill="#14213D" stroke="#FFFFFF" stroke-width="1" stroke-linejoin="round" paint-order="stroke" d="M5 6.5v7.5l2-1.9 1.35 2.9 1.5-0.7-1.35-2.85h2.75z"/>
+  <!-- A spark beside it: the agent -->
+  <path fill="#F59E0B" d="M11.5 6.6l0.55 1.35 1.35 0.55-1.35 0.55-0.55 1.35-0.55-1.35-1.35-0.55 1.35-0.55z"/>
+</svg>
