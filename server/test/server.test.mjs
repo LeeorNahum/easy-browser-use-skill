@@ -716,17 +716,123 @@ test('a tab stays open while a call that runs past the limit works on it', async
   a.kill(); extension.stop();
 });
 
-test('opening an address that is a file says where Chrome saved it', async () => {
+test('opening an address that is a file says where Chrome saved it, and only when Chrome tied the download to the tab', async () => {
   const { env } = setup();
   const a = new Client(env);
   await a.init();
   const extension = new FakeExtension(env).start();
-  extension.handlers['tabs.open'] = (p, reply) => reply({ id: 140, windowId: 1, index: 3, url: p.url, title: '', status: 'complete', chromeDownloads: [{ state: 'complete', filename: 'C:\\Downloads\\board.ino', bytes: 82 }] });
+  extension.handlers['tabs.open'] = (p, reply) => reply({ id: 140, windowId: 1, index: 3, url: p.url, title: '', status: 'complete', chromeDownloads: [{ attributed: true, state: 'complete', filename: 'C:\\Downloads\\board.ino', bytes: 82 }] });
   const opened = await a.call('open_tab', { url: 'https://example.com/board.ino' });
   assert.ok(!opened.isError, text(opened));
   assert.match(text(opened), /The address was a file\. Chrome saved it to C:\\Downloads\\board\.ino \(82 bytes\)/);
-  extension.handlers['tabs.navigate'] = (p, reply) => reply({ url: p.url, title: '', status: 'complete', chromeDownloads: [{ state: 'in_progress', filename: '' }] });
-  const moved = await a.call('navigate', { tab: 't140', url: 'https://example.com/big.zip' });
-  assert.match(text(moved), /still downloading it\. Check browser_prompts for a Save As\. .*use download with its url/);
+  extension.handlers['tabs.navigate'] = (p, reply) => reply({ url: p.url, title: '', status: 'complete', chromeDownloads: [{ attributed: true, state: 'in_progress', filename: 'C:\\Downloads\\big.zip.crdownload' }] });
+  assert.match(text(await a.call('navigate', { tab: 't101', url: 'https://example.com/big.zip' })), /still downloading it to C:\\Downloads\\big\.zip\.crdownload\. Check the file/);
+  // A download Chrome could not tie to this tab is named as seen, never as this tab's file
+  extension.handlers['tabs.navigate'] = (p, reply) => reply({ url: p.url, title: '', status: 'complete', chromeDownloads: [{ attributed: false, state: 'complete', filename: 'C:\\Downloads\\theirs.ino', bytes: 82 }] });
+  const seen = text(await a.call('navigate', { tab: 't101', url: 'https://example.com/board.ino' }));
+  assert.match(seen, /not confirmed as this tab's\. To save the address to a folder, use download with its url\./);
+  assert.doesNotMatch(seen, /saved it|theirs\.ino/);
+  a.kill(); extension.stop();
+});
+
+test('a Save As raised by an address the tab opened is answered into Downloads, and one Chrome did not tie to the tab is left open', async () => {
+  const { env } = setup();
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  for (let i = 0; i < 25; i++) { const st = await a.call('status'); if (st.structuredContent.helper.running) break; await sleep(200); }
+  const asking = (attributed, dialog) => async (p, reply) => {
+    writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 77, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800], dialog }));
+    await sleep(600); // Chrome asks where to save while the navigation ends
+    reply({ url: 'https://docs.example/', title: 'Docs', status: 'complete', chromeDownloads: [{ attributed, saveAsShown: true, state: 'in_progress', filename: '' }] });
+  };
+  extension.handlers['tabs.navigate'] = asking(false, 9001);
+  const left = await a.call('navigate', { tab: 't101', url: 'https://example.com/report.pdf' });
+  assert.ok(!left.isError, text(left));
+  assert.ok(!helperLog(env).some(e => e.op === 'file_dialog.save'), 'a Save As not tied to this tab is never answered');
+  assert.match(text(left), /not confirmed as this tab's/);
+  // The first Save As stays listed from before this call, so only the one this navigation raised is answered
+  extension.handlers['tabs.navigate'] = asking(true, 9002);
+  const answered = await a.call('navigate', { tab: 't101', url: 'https://example.com/report.pdf' });
+  assert.ok(!answered.isError, text(answered));
+  const saves = helperLog(env).filter(e => e.op === 'file_dialog.save');
+  assert.equal(saves.length, 1, JSON.stringify(saves));
+  assert.equal(saves[0].params.folder, env.EBU_DOWNLOADS);
+  assert.equal(saves[0].params.dialog, 9002);
+  const path = join(env.EBU_DOWNLOADS, 'suggested.bin');
+  assert.ok(existsSync(path));
+  assert.ok(text(answered).includes(`The address was a file. Chrome saved it to ${path} (24 bytes).`), text(answered));
+  a.kill(); extension.stop();
+});
+
+test('a watch the extension lost in a reload stops keeping its tab, its id is never reused, and continuing it says what to do', async () => {
+  const { env } = setup({ EBU_TAB_IDLE_MS: '2000' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const tab = (await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab;
+  const { watch } = (await a.call('wait_for', { tab, text: 'Signed in', timeout_s: 1 })).structuredContent;
+  extension.reload(); // as Chrome reloads an extension: its watches are gone, its browser session is the same
+  let ids = [];
+  for (let i = 0; i < 30; i++) { await sleep(200); ids = (await tabsOf(a)).map(t => t.tab); if (!ids.includes(tab)) break; }
+  assert.ok(!ids.includes(tab), 'the tab closes once the limit passes, since its watch no longer runs');
+  const state = JSON.parse(readFileSync(join(env.EBU_STATE_DIR, 'state.json'), 'utf8'));
+  assert.deepEqual(state.watches, {});
+  const other = (await a.call('open_tab', { url: 'https://b/' })).structuredContent.tab;
+  const next = (await a.call('wait_for', { tab: other, text: 'Signed in', timeout_s: 1 })).structuredContent.watch;
+  assert.notEqual(next, watch);
+  const lost = await a.call('wait_for', { watch });
+  assert.ok(lost.isError && text(lost).startsWith('WATCH_NOT_FOUND: That watch is no longer running.'), text(lost));
+  assert.match(text(lost), /read_page, then start a new wait_for with the tab/);
+  a.kill(); extension.stop();
+});
+
+test('a watch the extension lost before the server heard is dropped when an agent continues it', async () => {
+  const { env } = setup();
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const { watch } = (await a.call('wait_for', { tab: 't102', text: 'Signed in', timeout_s: 1 })).structuredContent;
+  extension.watches.clear();
+  const lost = await a.call('wait_for', { watch, timeout_s: 1 });
+  assert.ok(lost.isError && text(lost).startsWith('WATCH_NOT_FOUND'), text(lost));
+  assert.deepEqual(JSON.parse(readFileSync(join(env.EBU_STATE_DIR, 'state.json'), 'utf8')).watches, {});
+  a.kill(); extension.stop();
+});
+
+test('a watch that fired while the extension was disconnected stops keeping its tab once it reconnects', async () => {
+  const { env } = setup({ EBU_TAB_IDLE_MS: '2000' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const tab = (await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab;
+  const { watch } = (await a.call('wait_for', { tab, text: 'Signed in', timeout_s: 1 })).structuredContent;
+  extension.stop(); // the port closes, the worker keeps its watches
+  extension.watches.get(watch).fired = true; // and the watch fires with nobody to tell
+  extension.start();
+  let ids = [];
+  for (let i = 0; i < 30; i++) { await sleep(200); ids = (await tabsOf(a)).map(t => t.tab); if (!ids.includes(tab)) break; }
+  assert.ok(!ids.includes(tab), 'the fired watch no longer keeps its tab');
+  a.kill(); extension.stop();
+});
+
+test('the idle cleanup leaves a tab the user selects while earlier tabs close, and closes it once it is in the background', async () => {
+  const { env } = setup({ EBU_TAB_IDLE_MS: '1500' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const first = (await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab;
+  const second = (await a.call('open_tab', { url: 'https://b/' })).structuredContent.tab;
+  // The user selects the second tab just as the cleanup closes the first
+  extension.beforeClose = id => { if (`t${id}` === first) extension.tab(Number(second.slice(1))).t.active = true; };
+  let tabs = [];
+  for (let i = 0; i < 30; i++) { await sleep(200); tabs = await tabsOf(a); if (!tabs.some(t => t.tab === first)) break; }
+  assert.ok(!tabs.some(t => t.tab === first), 'the first tab closed');
+  await sleep(800); // more sweeps pass while the user looks at the second
+  tabs = await tabsOf(a);
+  assert.equal(tabs.find(t => t.tab === second)?.owner, 'yours', 'the tab the user selected stays, still the agent\'s');
+  extension.tab(Number(second.slice(1))).t.active = false;
+  for (let i = 0; i < 30; i++) { await sleep(200); tabs = await tabsOf(a); if (!tabs.some(t => t.tab === second)) break; }
+  assert.ok(!tabs.some(t => t.tab === second), 'it closes once it is no longer in front');
   a.kill(); extension.stop();
 });

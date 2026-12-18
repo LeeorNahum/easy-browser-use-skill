@@ -97,6 +97,7 @@ function extConnected(socket, hello) {
     browserSession = hello.browserSession;
     saveState();
   }
+  reconcileWatches(socket).catch(error => log('could not compare watches with the extension', error.message));
   for (const resolve of extWaiters) resolve(true);
   extWaiters = [];
 }
@@ -274,6 +275,30 @@ function onExtensionEvent({ event, data }) {
     const watch = watches.get(String(data?.watch));
     if (watch && !watch.fired) { watch.fired = true; markUsed(watch.tab); }
   }
+}
+
+// On every connection the server compares its watch records with the watches the extension still runs. Chrome empties
+// them when the extension reloads or updates, and a watch that fired while the connection was down told nobody. A lost
+// watch stops keeping its tab, and the agent that continues it hears it is gone. Records made after the question was
+// asked are left alone, since the answer cannot know them.
+async function reconcileWatches(socket) {
+  const asked = [...watches.keys()];
+  if (!asked.length) return;
+  const { watches: live = [] } = await extSend('watch.list', {}, 10000);
+  if (ext?.socket !== socket) return; // another connection took over and asks again
+  const running = new Map(live.map(w => [String(w.watch), w]));
+  let changed = false;
+  for (const id of asked) {
+    const record = watches.get(id);
+    if (!record) continue;
+    const there = running.get(id);
+    if (there && (record.fired || !there.fired)) continue;
+    // Gone, or fired with nobody told: either way the watch no longer runs, and the hour counts from now
+    if (there) record.fired = true; else watches.delete(id);
+    markUsed(record.tab);
+    changed = true;
+  }
+  if (changed) { saveState(); log('watch records brought in line with the extension'); }
 }
 
 // ---------- the desktop helper ----------
@@ -475,6 +500,57 @@ async function helperCall(op, params, options) {
   return answer.result ?? {};
 }
 
+// An address that turned out to be a file, with Chrome asking where to save it. When the extension tied the download to
+// this tab's own navigation, the one Save As that appeared in the tab's window since then, and that no action claimed, is
+// answered into Downloads within the call's time, as an action's Save As is. Otherwise it is left open, and the result
+// says how to answer it.
+async function answerAddressSaveAs(id, started, chromeDownloads) {
+  const i = (chromeDownloads ?? []).findIndex(d => d.attributed && d.saveAsShown);
+  if (i < 0) return chromeDownloads;
+  try {
+    const win = await windowOf(id);
+    const file = await withWindowLock(win.windowId, async () => {
+      let open = [];
+      for (const end = Date.now() + 5000; ; await sleep(200)) {
+        open = dialogs.filter(d => d.kind === 'save' && d.windowId === win.windowId && d.at >= started - 250 && !d.handled && !d.action);
+        if (open.length || Date.now() >= end || msLeft() < 2 * RESERVE_MS) break;
+      }
+      if (open.length !== 1) return undefined;
+      const [dialog] = open;
+      dialog.handled = { pending: true };
+      for (const [w, list] of unclaimedPrompts) {
+        const kept = list.filter(d => d !== dialog);
+        if (kept.length) unclaimedPrompts.set(w, kept); else unclaimedPrompts.delete(w);
+      }
+      try {
+        const answer = await helperCall('file_dialog.save', { folder: await downloadsDir(), existing: true, window: dialog.window.id, dialog: dialog.id }, { limitMs: 10000 });
+        // Chrome may still be writing a large file: wait for it only while the call has time
+        for (;;) {
+          try {
+            const saved = confirmFile(answer.saved);
+            dialog.handled = { saved: saved.path, bytes: saved.bytes };
+            return saved;
+          } catch (error) {
+            if (!answer.downloading) throw error;
+            if (msLeft() < 1500) { dialog.handled = { saved: answer.saved }; return { path: answer.saved, writing: true }; }
+          }
+          await sleep(500);
+        }
+      } catch (error) { dialog.handled = { error: { message: error.message } }; throw error; }
+    });
+    if (!file) return chromeDownloads;
+    const answered = [...chromeDownloads];
+    answered[i] = { ...answered[i], saveAsShown: false, filename: file.path, ...(file.writing ? { state: 'in_progress' } : { state: 'complete', bytes: file.bytes }) };
+    return answered;
+  } catch (error) {
+    log('a Save As for an address that was a file was not answered', error.code ?? '', error.message);
+    return chromeDownloads;
+  }
+}
+
+// What an extension step may take of a call's time, leaving the server room to finish the call after it
+const stepBudget = (limitMs, afterMs) => Math.max(1000, Math.min(limitMs, msLeft()) - afterMs);
+
 // ---------- sessions and tabs ----------
 
 function parseTab(tab) {
@@ -553,7 +629,8 @@ const watched = tabId => [...watches.values()].some(w => w.tab === tabId && !w.f
 
 // A tab an agent opened, or a page its action opened, that nothing has used for TAB_IDLE_MS closes by itself, so an
 // agent that forgets its tabs in a session that lasts for days does not leave them open. A kept tab and the tab in
-// front of its window (the user may be looking at it) stay. An agent that names the tab later gets TAB_NOT_FOUND.
+// front of its window (the user may be looking at it) stay. The extension checks that as it closes the tab, since the
+// user can select it at any moment. An agent that names the tab later gets TAB_NOT_FOUND.
 const tabIdle = tabId => {
   const owner = owners.get(tabId);
   return Boolean(owner && !owner.kept && !callsOn.get(tabId) && !watched(tabId)
@@ -565,13 +642,13 @@ async function closeIdleTabs() {
   sweeping = true;
   try {
     const run = browserSession;
-    const { windows = [] } = await extRequest('tabs.list', {}, 15000);
-    const inFront = new Set(windows.flatMap(w => (w.tabs ?? []).filter(t => t.active).map(t => t.id)));
     const closed = [];
     for (const id of [...owners.keys()]) {
       if (!ext || browserSession !== run) break;
-      if (inFront.has(id) || !tabIdle(id)) continue; // checked again right before each close, since calls go on meanwhile
-      try { await extRequest('tabs.close', { id }, 10000); } catch (error) {
+      if (!tabIdle(id)) continue; // checked again right before each close, since calls go on meanwhile
+      try {
+        if ((await extRequest('tabs.close', { id, unlessActive: true }, 10000)).active) continue;
+      } catch (error) {
         if (error.code !== 'TAB_NOT_FOUND') { log('could not close an unused tab', id, error.message); continue; }
       }
       owners.delete(id);
@@ -609,13 +686,16 @@ const handlers1 = {
   async open_tab(session, a) {
     // By default a background tab in the window he used last. where: "agents" asks for the shared agents' window,
     // and new_window wins over both.
-    const r = await extRequest('tabs.open', { url: a.url, newWindow: Boolean(a.new_window), active: Boolean(a.focus), ...(a.where === 'agents' && !a.new_window ? { where: 'agents' } : {}) });
+    await ensureExtension(); // the time Chrome takes to start does not count against the extension's step
+    const started = Date.now();
+    const r = await extRequest('tabs.open', { url: a.url, newWindow: Boolean(a.new_window), active: Boolean(a.focus), ...(a.where === 'agents' && !a.new_window ? { where: 'agents' } : {}), budgetMs: stepBudget(OP_MS, 2000) });
     // keep hands the tab to the user at once, as keep_tab does
     const kept = a.keep === true;
     owners.set(r.id, { session, opened: Date.now(), ...(kept ? { kept: true } : {}) });
     saveState();
+    const chromeDownloads = await answerAddressSaveAs(r.id, started, r.chromeDownloads);
     if (a.focus) await extRequest('tabs.activate', { id: r.id, focusWindow: true }).catch(() => {});
-    return { tab: tabRef(r.id), window: `w${r.windowId}`, position: (r.index ?? 0) + 1, url: r.url ?? a.url, title: r.title ?? '', ...(kept ? { kept: true } : {}), ...(r.chromeDownloads ? { chromeDownloads: r.chromeDownloads } : {}) };
+    return { tab: tabRef(r.id), window: `w${r.windowId}`, position: (r.index ?? 0) + 1, url: r.url ?? a.url, title: r.title ?? '', ...(kept ? { kept: true } : {}), ...(chromeDownloads?.length ? { chromeDownloads } : {}) };
   },
 
   async close_tab(session, a) {
@@ -658,8 +738,11 @@ const handlers1 = {
     const id = parseTab(a.tab);
     touch(session, id);
     if (!a.url && !a.action) throw new ToolError('INVALID_ARGUMENT', 'Give a url, or an action of back, forward or reload.');
-    const r = await extRequest('tabs.navigate', { id, url: a.url, action: a.action, wait: 'load' }, 45000);
-    return { tab: tabRef(id), url: r.url, title: r.title, status: r.status, ...(r.chromeDownloads ? { chromeDownloads: r.chromeDownloads } : {}) };
+    await ensureExtension();
+    const started = Date.now();
+    const r = await extRequest('tabs.navigate', { id, url: a.url, action: a.action, wait: 'load', budgetMs: stepBudget(45000, 2000) }, 45000);
+    const chromeDownloads = await answerAddressSaveAs(id, started, r.chromeDownloads);
+    return { tab: tabRef(id), url: r.url, title: r.title, status: r.status, ...(chromeDownloads?.length ? { chromeDownloads } : {}) };
   },
 
   async read_page(session, a) {
@@ -743,7 +826,14 @@ const handlers1 = {
       watches.set(watch, { session, tab: id });
       saveState();
     }
-    const r = await extRequest('watch.wait', { watch, timeoutMs }, timeoutMs + 5000);
+    let r;
+    try {
+      r = await extRequest('watch.wait', { watch, timeoutMs }, timeoutMs + 5000);
+    } catch (error) {
+      // A watch the extension no longer runs (it reloaded, or Chrome restarted) keeps nothing in use
+      if (error.code === 'WATCH_NOT_FOUND' && watches.delete(watch)) saveState();
+      throw error;
+    }
     if (r.fired) {
       if (watches.delete(watch)) saveState();
       extRequest('watch.stop', { watch }, 5000).catch(() => {});

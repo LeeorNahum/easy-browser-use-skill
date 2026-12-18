@@ -1,5 +1,6 @@
 // Plays the desktop helper. When the file EBU_FAKE_DIALOG_TRIGGER appears, it reports a Save As in the Chrome window
-// that file describes as JSON ({ id, title, rect }), the way a click that downloads would raise one.
+// that file describes as JSON ({ id, title, rect }), the way a click that downloads would raise one. An optional dialog
+// field gives the dialog's own id.
 // Every request and every mouse press it would make goes to EBU_FAKE_HELPER_LOG, one JSON line each. Before a press it
 // asks the server to confirm, as the real helper does. EBU_FAKE_CLICK_MS holds a click that long before it answers.
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -12,10 +13,10 @@ send({ type: 'ready', version: '3.0.0', pid: process.pid });
 const trigger = process.env.EBU_FAKE_DIALOG_TRIGGER;
 if (trigger) setInterval(() => {
   if (!existsSync(trigger)) return;
-  const { kind = 'save', ...window } = JSON.parse(readFileSync(trigger, 'utf8'));
+  const { kind = 'save', dialog = 9001, ...window } = JSON.parse(readFileSync(trigger, 'utf8'));
   unlinkSync(trigger);
   const prompt = kind === 'prompt' ? { title: 'http://127.0.0.1:47391 wants to', text: ['http://127.0.0.1:47391 wants to', 'Download multiple files', 'Download multiple files'], buttons: ['Block', 'Allow'] } : { title: 'Save As' };
-  send({ type: 'event', event: 'dialog.appeared', data: { id: 9001, kind, ...prompt, firstSeen: Date.now(), window, answering: false } });
+  send({ type: 'event', event: 'dialog.appeared', data: { id: dialog, kind, ...prompt, firstSeen: Date.now(), window, answering: false } });
 }, 100).unref();
 
 // Answers to this helper's confirmations, by request id
