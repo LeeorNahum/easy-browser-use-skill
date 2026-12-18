@@ -379,18 +379,28 @@ test('agents get the result text, with no structuredContent, unless the test swi
   client.kill(); extension.stop();
 });
 
-test('status names the build the server runs and warns when the extension runs two builds at once', async () => {
+test('status names builds and versions only when the server, the extension and its page scripts disagree', async () => {
   const { env } = setup();
   const client = new Client(env);
   await client.init();
   const extension = new FakeExtension(env).start();
-  extension.helloExtra = { build: 'abc1234', contentBuild: 'def5678' };
-  extension.send({ type: 'hello', extension: '3.0.0', browser: 'FakeChrome/1', browserSession: 'b1', build: 'abc1234', contentBuild: 'def5678' });
-  let s;
-  for (let i = 0; i < 25; i++) { s = await client.call('status'); if (s.structuredContent.extension.build) break; await sleep(200); }
-  assert.match(s.structuredContent.server.build, /^([0-9a-f]{7}|3\.\d+\.\d+)$/);
-  assert.equal(s.structuredContent.extension.build, 'abc1234');
-  assert.ok(s.structuredContent.missing.some(m => m.includes('different builds')), JSON.stringify(s.structuredContent.missing));
+  const hello = fields => extension.send({ type: 'hello', extension: '3.0.0', browser: 'FakeChrome/1', browserSession: 'b1', ...fields });
+  const statusOnce = async build => {
+    for (let i = 0; i < 25; i++) { const s = await client.call('status'); if (s.structuredContent.extension.build === build) return s; await sleep(200); }
+    assert.fail(`the extension never reported build ${build}`);
+  };
+  hello({ build: 'abc1234', contentBuild: 'abc1234' });
+  const same = await statusOnce('abc1234');
+  assert.match(text(same), /^Easy Browser Use \d+\.\d+\.\d+, Chrome running, extension connected/m, text(same));
+  assert.doesNotMatch(text(same), /build|abc1234/);
+
+  hello({ build: 'abc1235', contentBuild: 'def5678' });
+  const split = await statusOnce('abc1235');
+  assert.match(text(split), /background \(build abc1235\) and its page scripts \(build def5678\) differ\. Reload Easy Browser Use/, text(split));
+
+  hello({ extension: '0.0.1', build: 'abc1236', contentBuild: 'abc1236' });
+  const older = await statusOnce('abc1236');
+  assert.match(text(older), /The extension runs 0\.0\.1 and the server \d+\.\d+\.\d+\. Reload Easy Browser Use/, text(older));
   client.kill(); extension.stop();
 });
 

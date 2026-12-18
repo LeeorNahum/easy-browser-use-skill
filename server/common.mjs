@@ -125,6 +125,9 @@ export async function connectServer(hello, { deadlineMs = 15000, log = () => {},
       continue;
     }
     const token = readJson(serverJson)?.token;
+    // A server that drops the connection shows up as its close below, never as an error that ends this process
+    const ignore = () => {};
+    socket.on('error', ignore);
     const welcome = await new Promise(resolve => {
       const timer = setTimeout(() => resolve(undefined), 3000);
       const onData = chunk => {
@@ -140,6 +143,7 @@ export async function connectServer(hello, { deadlineMs = 15000, log = () => {},
       socket.once('close', () => { clearTimeout(timer); resolve(undefined); });
       sendLine(socket, { ...hello, token });
     });
+    socket.off('error', ignore);
     if (welcome?.type === 'welcome') return { socket, welcome };
     lastError = new Error('the server refused the hello');
     socket.destroy();

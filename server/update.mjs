@@ -1,8 +1,10 @@
 // Keeps the installed copy as current as the skill's instructions, which come from the main branch on GitHub. The
 // server running from the installed copy reads the version in main's package.json at start and every few hours. When
 // it is newer, it downloads and unpacks that branch's archive into the state folder, checks it, and once no browser
-// call or transfer is running, runs the install from the new copy, which replaces the files in place, has the
-// extension reload and restarts the server. A server running from anywhere else, a checkout or a test, never updates.
+// call or transfer is running, runs the install from the new copy. That install pauses this server, swaps in the new
+// files, has the extension reload and restarts the server. When browser calls start again before it can pause, it
+// changes nothing and the update is tried again a little later. A server running from anywhere else, a checkout or a
+// test, never updates.
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,6 +16,9 @@ const versionUrl = process.env.EBU_UPDATE_VERSION_URL ?? `https://raw.githubuser
 const archiveUrl = process.env.EBU_UPDATE_ARCHIVE_URL ?? `https://github.com/${REPO}/archive/refs/heads/main.tar.gz`;
 const enabled = installed && process.env.EBU_UPDATE !== 'off';
 const EVERY_MS = 4 * 3600000;
+const RETRY_MS = Number(process.env.EBU_UPDATE_RETRY_MS ?? 10 * 60000);
+// The exit code of an install that waited for browser calls and changed nothing
+const DEFERRED = 75;
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 export const updateFile = join(stateDir, 'update.json');
 const workDir = join(stateDir, 'update');
@@ -50,7 +55,10 @@ export function scheduleUpdates({ log, idle }) {
   };
   setTimeout(tick, 3000).unref();
   setInterval(tick, EVERY_MS).unref();
+  retry = () => setTimeout(tick, RETRY_MS).unref();
 }
+
+let retry = () => {};
 
 async function check({ log, idle }) {
   let latest;
@@ -107,6 +115,7 @@ function install({ root, version }, log) {
   child.on('exit', code => {
     pending = undefined;
     log('the install of', version, 'exited with', code);
+    if (code === DEFERRED) { log('the install of', version, 'waited for browser calls, so it is tried again later'); retry(); return; }
     if (code !== 0 && !readJson(updateFile)?.error) recordUpdate({ error: `The install of ${version} stopped with exit code ${code}. See update.log in ${stateDir}.` });
   });
   child.unref();

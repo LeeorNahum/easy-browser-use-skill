@@ -35,7 +35,7 @@ export class FakeExtension {
         this.onMessage(message).catch(error => console.error(error));
       }
     });
-    this.send({ type: 'hello', extension: '3.0.0', browser: 'FakeChrome/1', browserSession: this.browserSession });
+    this.send({ type: 'hello', extension: this.version ?? '3.0.0', browser: 'FakeChrome/1', browserSession: this.browserSession });
     return this;
   }
 
@@ -121,8 +121,9 @@ export class FakeExtension {
         return;
       }
       case 'watch.stop': this.watches.delete(p.watch); return reply({});
-      // Chrome closes the port, and after a reload starts the native host again
-      case 'extension.reload': reply({ reloading: true }); setTimeout(() => { this.stop(); this.start(); }, 100); return;
+      // Chrome closes the port, and after a reload starts the native host again. onReload lets a test play Chrome
+      // reading the host's registration again.
+      case 'extension.reload': reply({ reloading: true }); setTimeout(() => { this.stop(); this.onReload?.(this); this.start(); }, 100); return;
       case 'extension.uninstall': reply({ uninstalling: true }); setTimeout(() => { this.stop(); this.removed = true; }, 100); return;
       default: return error('UNSUPPORTED', `fake has no ${message.op}`);
     }
