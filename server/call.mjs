@@ -53,7 +53,7 @@ export async function callTool(tool, args) {
     const content = Array.isArray(answer.result?.content) ? answer.result.content : [];
     const text = content.filter(c => c && c.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n');
     if (!text) return { ok: false, text: `The easy-browser-use adapter answered ${tool} with nothing readable. Run check.` };
-    return { ok: answer.result.isError !== true, text };
+    return { ok: !answer.result.isError, text };
   } finally {
     child.stdin.end();
     setTimeout(() => child.kill(), 2000).unref();
@@ -89,6 +89,7 @@ function misfit(name, value, declared) {
         const field = Object.hasOwn(item.properties ?? {}, key) ? item.properties[key] : undefined;
         if (!field) return `An item of ${name} has ${key}, which it does not take.`;
         const types = [].concat(field.type ?? 'string');
+        if (typeof v === 'number' && !Number.isFinite(v)) return `${key} in ${name} takes a finite number.`;
         const kind = typeof v === 'number' ? (Number.isInteger(v) ? 'integer' : 'number') : typeof v;
         if (!types.includes(kind) && !(kind === 'integer' && types.includes('number'))) return `${key} in ${name} takes ${types.join(' or ')}.`;
       }

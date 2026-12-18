@@ -564,8 +564,8 @@ const tabRef = id => `t${id}`;
 function fullAddress(url) {
   const text = String(url ?? '').trim();
   // A scheme is a word and a colon, except where what follows the colon is a port: localhost:3000 is a host
-  if (/^[a-z][a-z0-9+.-]*:/i.test(text) && !/^[^:/?#]+:\d+([/?#]|$)/.test(text)) return text;
-  return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])([:/?#]|$)/i.test(text) ? `http://${text}` : `https://${text}`;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(text) && !/^[^:/\\?#]+:\d+([/\\?#]|$)/.test(text)) return text;
+  return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])([:/\\?#]|$)/i.test(text) ? `http://${text}` : `https://${text}`;
 }
 
 // Acting on a tab (not just reading it) that another agent opened and then left takes it over, so an agent whose
