@@ -27,7 +27,12 @@ function chromeStub(apis) {
 }
 
 function worker(apis) {
-  const source = readFileSync(join(serverDir, '..', 'extension', 'background.js'), 'utf8');
+  // A script context has no module loader, so the worker's one import is put in front of it as plain functions
+  const extensionDir = join(serverDir, '..', 'extension');
+  const imported = readFileSync(join(extensionDir, 'address-download.js'), 'utf8').replace(/^export /gm, '');
+  const body = readFileSync(join(extensionDir, 'background.js'), 'utf8').replace(/^import \{[^}]*\} from '\.\/address-download\.js';$/m, '');
+  assert.ok(!/^import /m.test(body), 'background.js imports only address-download.js');
+  const source = `${imported}\n${body}`;
   const context = vm.createContext({
     chrome: chromeStub({
       'runtime.getManifest': () => ({ version: '3.0.0' }), 'runtime.id': 'test', 'runtime.lastError': undefined,
