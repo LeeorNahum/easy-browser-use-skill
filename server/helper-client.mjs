@@ -132,7 +132,7 @@ export class HelperClient {
   request(op, params = {}, { limitMs = 20000, onConfirm } = {}) {
     const at = deadlineAt();
     const expired = message => ({ ok: false, error: { code: 'EXPIRED', message } });
-    const held = expired('Another desktop action held the helper until then, so nothing was done.');
+    const held = expired('Another desktop action held the helper the whole time, so nothing was done.');
     const notReady = expired('The desktop helper was not ready in time, so nothing was done.');
     let turn = false; // the wait in line is over
     let sent = false;

@@ -91,9 +91,10 @@ export class FakeExtension {
         return reply({});
       }
       case 'tabs.activate': return this.tab(p.id) ? reply({}) : error('TAB_NOT_FOUND', 'no tab');
-      case 'page.hit': return reply({ tabActive: true, hit: true });
+      // The page agrees only while the tab is in the window the helper presses in
+      case 'page.hit': return reply(this.tab(p.id)?.w.id === p.windowId ? { tabActive: true, hit: true } : { tabActive: false, otherWindow: true });
       case 'login.prepare':
-      case 'page.rect': return reply({ rect: { x: 8, y: 40, width: 100, height: 20 }, devicePixelRatio: 1, viewport: { width: 1000, height: 700 }, window: { left: 0, top: 0, width: 1000, height: 800 }, title: this.tab(p.id).t.title, tabActive: true });
+      case 'page.rect': return reply({ rect: { x: 8, y: 40, width: 100, height: 20 }, devicePixelRatio: 1, viewport: { width: 1000, height: 700 }, window: { id: this.tab(p.id).w.id, left: 0, top: 0, width: 1000, height: 800 }, title: this.tab(p.id).t.title, tabActive: true });
       case 'page.read': return this.tab(p.id) ? reply({ url: this.tab(p.id).t.url, title: this.tab(p.id).t.title, text: '[e1] button "Save"', refs: 1 }) : error('TAB_NOT_FOUND', 'no tab');
       case 'page.act': {
         if (!this.tab(p.id)) return error('TAB_NOT_FOUND', 'no tab');

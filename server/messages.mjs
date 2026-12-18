@@ -13,12 +13,12 @@ export const server = {
 export const tools = {
   list_tabs: {
     title: 'List Chrome tabs',
-    description: `List tabs from left to right in each window of the user's signed-in profile. Match the window, position, title and URL before acting. ${route} ${cleanup}`,
+    description: "List tabs from left to right in each window of the user's signed-in profile. Match the window, position, title and URL before acting.",
     args: {},
   },
   open_tab: {
     title: 'Open a tab',
-    description: `Open a background tab in the user's last active Chrome window. By default it goes at the end of the tab bar without taking focus. Pages in minimized or fully covered windows can load slowly or stop responding. For a screenshot, use focus_tab first if the tab isn't visible. For an existing tab, use list_tabs. ${route} ${cleanup}`,
+    description: `Open a background tab in the user's last active Chrome window. By default it goes at the end of the tab bar without taking focus. Pages in minimized or fully covered windows can load slowly or stop responding. For a screenshot, use focus_tab first if the tab isn't visible. For an existing tab, use list_tabs. ${cleanup}`,
     args: {
       url: 'Full address to open.',
       where: 'Set to "agents" to use the window shared by agents. Omit for the default.',
@@ -115,7 +115,7 @@ export const tools = {
   },
   status: {
     title: 'Check the Chrome connection',
-    description: `Check the server, Chrome extension and desktop helper when a connection fails.`,
+    description: 'Check the server, Chrome extension and desktop helper when a connection fails.',
     args: {},
   },
 }
@@ -141,7 +141,7 @@ export const errors = {
   ELEMENT_NOT_FOUND: issue('No element matches that reference on this tab.', fresh),
   ELEMENT_STALE: issue('The page changed and the reference expired.', fresh),
   NOT_INTERACTABLE: issue('The control is unavailable.', 'Use read_page to identify and clear any obstruction or wait for the control to become enabled.'),
-  COVERED: issue('Something else is where the mouse would press.', 'Read the page, then close what covers the element or scroll it into view, and try again.'),
+  COVERED: issue('The mouse could not press that element.', 'Read the page, then close what covers the element or scroll it into view, and try again.'),
   NAVIGATION_FAILED: issue('The page failed to load.', 'Check the URL and use read_page to see where the tab landed.'),
   TIMEOUT: issue('The call timed out. The action may have run.', check),
   WATCH_NOT_FOUND: issue('That watch is no longer running.', 'The change may already have happened. Check the tab with read_page, then start a new wait_for with the tab and what to wait for.'),
@@ -215,8 +215,9 @@ function formatError(code, detail, data, hasPrompts) {
   const names = (code === 'SAVED_LOGIN_AMBIGUOUS' || code === 'SAVED_LOGIN_NOT_FOUND') && Array.isArray(data?.shown)
     ? data.shown.filter(name => typeof name === 'string').map(name => line(name.split(/[\r\n]/)[0])).filter(Boolean)
     : []
-  const offered = names.length ? `Chrome offered ${names.join(', ')}.` : ''
-  const extra = reason && reason !== message ? reason.replace(/([^.!?])$/, '$1.') : ''
+  const offered = names.length ? `Chrome offered ${names.join(', ')}.${code === 'SAVED_LOGIN_NOT_FOUND' ? ' Pass one of them if it is the right account.' : ''}` : ''
+  // For a closed tab or a watch that ended, the headline says all there is
+  const extra = reason && reason !== message && !['TAB_NOT_FOUND', 'WATCH_NOT_FOUND'].includes(code) ? reason.replace(/([^.!?])$/, '$1.') : ''
   const next = code === 'DOWNLOAD_FAILED' && hasPrompts ? 'Check the destination before retrying.' : hint
   return [`${line(code) || 'INTERNAL'}: ${message}`, extra, offered, next].filter(Boolean).join(' ')
 }
@@ -370,21 +371,24 @@ function status({ server, update = {}, chrome, extension, helper, agents, missin
   return [[...advice, parts.join(', ') + '.'].join(' '), ...updates, ...promptLines(dialogs)].join('\n')
 }
 
-// The address opened was a file, so Chrome downloaded it instead of showing a page. A download Chrome could not tie to
-// this tab's own navigation may be someone else's, so it is named as seen, never as this tab's file.
+// Downloads of the address a tab was sent to that Chrome started after the call began. Chrome does not say which tab
+// started a download, so each is told as what Chrome did, which stays true when it was the user's or another agent's.
 function addressDownloads({ chromeDownloads = [] }) {
-  return chromeDownloads.map(d => {
-    if (!d.attributed) return 'Chrome began downloading this address at about the same time, possibly for another tab or agent, so the file is not confirmed as this tab\'s. To save the address to a folder, use download with its url.'
-    if (d.state === 'complete' && d.filename) return `The address was a file. Chrome ${saved({ path: d.filename, bytes: d.bytes }).replace(/^Saved/, 'saved it to')} Move it if it belongs elsewhere.`
-    if (d.state === 'interrupted') return `The address was a file, and Chrome could not download it${d.error ? ` (${line(d.error)})` : ''}. To save it to a folder, use download with its url.`
-    if (d.saveAsShown) return 'The address was a file, and Chrome is asking where to save it. Answer with download, giving a folder and no ref or url.'
-    return `The address was a file, and Chrome is still downloading it${d.filename ? ` to ${line(d.filename)}. Check the file before using it.` : '. Check browser_prompts for a Save As.'}`
+  if (!chromeDownloads.length) return []
+  const seen = chromeDownloads.map(d => {
+    const name = line(d.filename)
+    const bytes = Number.isSafeInteger(d.bytes) && d.bytes >= 0 ? ` (${d.bytes} ${d.bytes === 1 ? 'byte' : 'bytes'})` : ''
+    const what = d.state === 'complete' && name ? `, saved as ${name}${bytes}`
+      : d.state === 'interrupted' ? `, which stopped${d.error ? ` (${line(d.error)})` : ''}`
+      : name ? `, still saving it to ${name}` : ', with no file name yet'
+    return `Chrome started a download from this address${what}.`
   })
+  return [...seen, 'To save it to a chosen folder and confirm it, use download with this url.']
 }
 
 export const results = {
   list_tabs: ({ windows }) => windows.map(w => [
-    [w.window, w.agentWindow && 'used by agents', w.focused && 'focused', w.state].filter(Boolean).join(' '),
+    [w.window, w.agentWindow && 'used by agents', w.focused && 'focused', w.state !== 'normal' && w.state].filter(Boolean).join(' '),
     ...w.tabs.map(t => [
       `${t.position}. ${t.tab}`, t.active && 'active', t.pinned && 'pinned',
       ownerLabels[t.owner], line(t.title), line(t.url),
