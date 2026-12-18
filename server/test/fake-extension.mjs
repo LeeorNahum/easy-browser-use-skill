@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { extensionBuild } from '../common.mjs';
-import { serverDir, started } from './fakes.mjs';
+import { VERSION, serverDir, started } from './fakes.mjs';
 
 export class FakeExtension {
   // host is the native host Chrome would start: the checkout's, or the installed copy's for setup tests. Chrome loads
@@ -41,7 +41,7 @@ export class FakeExtension {
     });
     // Chrome reads the extension's files again each time it starts it
     this.build = this.fixedBuild ?? extensionBuild(dirname(dirname(this.host)));
-    this.send({ type: 'hello', extension: this.version ?? '3.0.0', build: this.build, browser: 'FakeChrome/1', browserSession: this.browserSession });
+    this.send({ type: 'hello', extension: this.version ?? VERSION, build: this.build, browser: 'FakeChrome/1', browserSession: this.browserSession });
     return this;
   }
 

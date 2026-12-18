@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-18.4';
+const BUILD = '3.1.0-2026-12-18.5';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;

@@ -9,6 +9,7 @@ import { createServer } from 'node:http';
 import { createServer as pipeServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
+import { argumentsOf } from '../call.mjs';
 import { extensionBuild } from '../common.mjs';
 import { codexApproved, commandLineOf, commandWords, copyRuntime, putBack, setCodexApproval, swapRuntime } from '../install.mjs';
 import { FakeExtension } from './fake-extension.mjs';
@@ -79,8 +80,19 @@ function hostKey() {
   return key;
 }
 
-// Runs setup from the checkout, or from another copy given as from
-function setup(env, ...args) { return setupFrom(dirname(serverDir), env, ...args); }
+// Runs setup from the checkout, or from another copy given as from. An install from the checkout installs a copy of it
+// that says it is 3.0.0, so the tests' older and newer versions stay fixed whatever the package's own version is.
+let baselineCopy;
+function baseline() {
+  if (!baselineCopy) {
+    baselineCopy = join(testEnv().dir, 'baseline');
+    copyRuntime(checkout, baselineCopy);
+    const pkg = JSON.parse(readFileSync(join(baselineCopy, 'package.json'), 'utf8'));
+    writeFileSync(join(baselineCopy, 'package.json'), JSON.stringify({ ...pkg, version: '3.0.0' }, null, 2));
+  }
+  return baselineCopy;
+}
+function setup(env, ...args) { return setupFrom(args[0] === 'install' ? baseline() : dirname(serverDir), env, ...args); }
 function setupFrom(from, env, ...args) {
   return new Promise(resolve => execFile(process.execPath, [join(from, 'server', 'setup.mjs'), ...args], { env, windowsHide: true, timeout: 240000 },
     (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: String(stdout) + String(stderr) })));
@@ -224,7 +236,7 @@ test('an automatic update that Chrome does not run goes back, says why in status
     return s.structuredContent?.server?.version === '3.0.0' && s.structuredContent.extension.connected && s;
   });
   assert.match(text(status), /^The last automatic update failed: 3\.0\.1 was put in /m);
-  assert.match(text(status), /^Chrome runs build 3\.0\.0-1999-01-01\.1 of Easy Browser Use, not build 3\.0\.0-/m);
+  assert.match(text(status), new RegExp(`^Chrome runs build 3\\.0\\.0-1999-01-01\\.1 of Easy Browser Use, not build ${extensionBuild(t.app).replaceAll('.', '\\.')} `, 'm'));
   await sleep(6000); // past the first check the restarted server makes
   assert.equal(github.hits.filter(h => h.endsWith('.tar.gz')).length, 1, 'the failed version was not downloaded again');
   client.kill(); extension.stop();
@@ -692,15 +704,37 @@ test('install stops an easy-browser-use server on the pipe that does not take pa
 test('setup explains its commands, and names an unknown argument before pointing to the help', async () => {
   const help = await setup(process.env, '--help');
   assert.equal(help.code, 0);
-  for (const command of ['install', 'check', 'uninstall']) assert.match(help.out, new RegExp(`^  ${command} +\\S`, 'm'));
+  for (const command of ['install', 'check', 'uninstall', 'call']) assert.match(help.out, new RegExp(`^  ${command} +\\S`, 'm'));
   const wrong = await setup(process.env, 'instal');
   assert.equal(wrong.code, 2);
   const used = `node "${join(serverDir, 'setup.mjs')}"`;
-  assert.ok(help.out.startsWith(`Usage: ${used} [install | check | uninstall]`), help.out);
+  assert.ok(help.out.startsWith(`Usage: ${used} [install | check | uninstall | call <tool> [name=value ...]]`), help.out);
   assert.equal(wrong.out.trim(), `Unknown argument: instal. Run ${used} --help for the commands.`);
   const npx = await setup({ ...process.env, npm_command: 'exec' }, 'instal');
   assert.equal(npx.out.trim(), 'Unknown argument: instal. Run npx --yes github:LeeorNahum/easy-browser-use-skill --help for the commands.');
   const flag = await setup(process.env, 'check', '--update');
   assert.equal(flag.code, 2);
   assert.match(flag.out, /^Unknown argument: --update\./);
+});
+
+test('call makes one tool call through the installed copy, reading name=value by the tool\'s own types', async () => {
+  const t = installEnv();
+  const before = await setup(t.env, 'call', 'status');
+  assert.equal(before.code, 1, before.out);
+  assert.match(before.out, /not installed .*Run the install first/);
+  const installed = await setup(t.env, 'install');
+  assert.equal(installed.code, 0, installed.out);
+  const status = await setup(t.env, 'call', 'status');
+  assert.equal(status.code, 0, status.out);
+  assert.match(status.out, /^Easy Browser Use \d+\.\d+\.\d+/m);
+  // Each value is read as the tool declares it: text stays text, and false is false, not the text "false"
+  assert.deepEqual(argumentsOf('open_tab', ['url=https://example.com/?a=1', 'focus=false', 'keep=true']), { url: 'https://example.com/?a=1', focus: false, keep: true });
+  assert.deepEqual(argumentsOf('wait_for', ['tab=t812', 'text=123', 'timeout_s=5']), { tab: 't812', text: '123', timeout_s: 5 });
+  assert.deepEqual(argumentsOf('upload', ['tab=t1', 'paths=["C:\\\\a.txt"]']), { tab: 't1', paths: ['C:\\a.txt'] });
+  assert.deepEqual(argumentsOf('list_tabs', ['{"x":1}']), { x: 1 });
+  for (const bad of [['call'], ['call', 'read_page', 'tab'], ['call', 'list_tabs', '{not json']]) {
+    const r = await setup(t.env, ...bad);
+    assert.equal(r.code, 2, `${bad.join(' ')}: ${r.out}`);
+    assert.match(r.out, /call takes a tool name and its arguments as name=value/);
+  }
 });

@@ -1,6 +1,6 @@
 {
   "name": "easy-browser-use",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "type": "module",
   "description": "The user's own signed-in Chrome for any agent: one shared server per Windows user, an extension, and a desktop helper.",
   "bin": {

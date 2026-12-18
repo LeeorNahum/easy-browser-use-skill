@@ -4,7 +4,7 @@ description: "Use whenever a task needs a web browser, even if the user just say
 compatibility: "Windows with Google Chrome."
 metadata:
   author: "Leeor Nahum"
-  version: "3.0.0"
+  version: "3.1.0"
 ---
 
 # Easy Browser Use

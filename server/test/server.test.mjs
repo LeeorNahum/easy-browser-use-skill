@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { extensionBuild } from '../common.mjs';
 import { errorText } from '../messages.mjs';
-import { Client, removeTestDirs, serverDir, started as running, testEnv, text } from './fakes.mjs';
+import { Client, VERSION, removeTestDirs, serverDir, started as running, testEnv, text } from './fakes.mjs';
 import { FakeExtension } from './fake-extension.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -391,7 +391,7 @@ test('status names the build only when Chrome runs other extension files than th
   await client.init();
   const extension = new FakeExtension(env).start();
   const ours = extensionBuild(dirname(serverDir));
-  const hello = fields => extension.send({ type: 'hello', extension: '3.0.0', browser: 'FakeChrome/1', browserSession: 'b1', ...fields });
+  const hello = fields => extension.send({ type: 'hello', extension: VERSION, browser: 'FakeChrome/1', browserSession: 'b1', ...fields });
   const statusOnce = async build => {
     for (let i = 0; i < 25; i++) { const s = await client.call('status'); if (s.structuredContent.extension.build === build) return s; await sleep(200); }
     assert.fail(`the extension never reported build ${build}`);
@@ -414,7 +414,7 @@ test('status on a first run gives the state, then one next step', async () => {
   mkdirSync(env.EBU_STATE_DIR, { recursive: true });
   writeFileSync(join(env.EBU_STATE_DIR, 'native-host.json'), '{}'); // installed, with no extension loaded in Chrome
   const s = await client.call('status');
-  assert.equal(text(s), 'Easy Browser Use 3.0.0, Chrome running, 1 session.\nThe Easy Browser Use extension is not connected in Chrome. If Easy Browser Use is not listed at chrome://extensions, run the install (see references/setup.md). If it is listed, turn it on and reload it.');
+  assert.equal(text(s), `Easy Browser Use ${VERSION}, Chrome running, 1 session.\nThe Easy Browser Use extension is not connected in Chrome. If Easy Browser Use is not listed at chrome://extensions, run the install (see references/setup.md). If it is listed, turn it on and reload it.`);
   client.kill();
 });
 

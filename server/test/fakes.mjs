@@ -1,13 +1,15 @@
 // A fake extension, a fake helper and an MCP client over an adapter, so the server can be tested without Chrome
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const serverDir = dirname(here);
+// The package's own version, which the real extension reports and the server shows
+export const VERSION = JSON.parse(readFileSync(join(dirname(serverDir), 'package.json'), 'utf8')).version;
 
 // Every folder and lockfile testEnv made in this test file, so removeTestDirs can take them away
 const made = [];

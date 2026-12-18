@@ -15,9 +15,18 @@ This copies the extension, server and desktop helper into the installed folder a
 
 Before it changes anything, it lets running browser calls finish, and tells new ones to try again shortly. When calls are still running after a few minutes, it changes nothing, says to run it again and exits with code 75, which also means another install or uninstall was running. Code 1 means it failed, and the report says what to do.
 
-It ends with a short report. While the extension is not connected, the report names the one step that needs a person, or an agent that can use the desktop. In the everyday Chrome profile, open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and select `%LOCALAPPDATA%\easy-browser-use\app\extension`.
+It ends with a short report. While the extension is not connected, the report names the one step that needs a person, or an agent that can use the desktop. In the everyday Chrome profile, type `chrome://extensions` into the address bar (Chrome does not open `chrome://` addresses passed on its command line), turn on Developer mode, choose **Load unpacked** and select `%LOCALAPPDATA%\easy-browser-use\app\extension`.
 
 Then reload the tools in the harness or start a new session. Call `status`, then `list_tabs`, and look for a tab from the everyday profile. A tool list alone only shows that the tools can start.
+
+A session that cannot load the tools, such as one that began before the install, makes each call from the shell instead, with the arguments as `name=value`. It prints what the tool would return:
+
+```powershell
+npx --yes github:LeeorNahum/easy-browser-use-skill call open_tab url=https://example.com/
+node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call read_page tab=t812
+```
+
+Each value is read as the type the tool gives that argument, so a list is JSON, as in `paths=["C:\\file.txt"]`. Each call is a session of its own, and the next call that acts on a tab takes it over.
 
 Another MCP client runs `node` with the full path to `%LOCALAPPDATA%\easy-browser-use\app\server\adapter.mjs` as its argument, over stdio.
 
@@ -41,7 +50,7 @@ node <skill-root>\server\setup.mjs check
 
 This changes nothing. It names what is missing, one line each, including whether the extension is connected.
 
-- **Tools missing in the harness.** Run the install, then reload the tools in that harness.
+- **Tools missing in the harness.** Run the install, then reload the tools in that harness. Until then, use `call` as Install shows.
 - **Extension not connected.** Check that Chrome runs the everyday profile and that Easy Browser Use is listed and turned on in `chrome://extensions`.
 - **Desktop helper unavailable.** Page tools still run. Real mouse clicks, saved logins, file dialogs and Chrome prompts need it. `status` gives the reason, and `server.log` and `helper.log` in `%LOCALAPPDATA%\easy-browser-use` give the details.
 

@@ -86,7 +86,7 @@ export const tools = {
     title: 'Wait for a change',
     description: 'Watch for a specific result. If the user needs to act, first send a message they can see while you wait. If you cannot, ask in your reply and end the turn. Continue with the returned watch id to catch changes between calls.',
     args: {
-      tab, text: 'Page text to wait for. Returns immediately if already present.', text_gone: 'Text to disappear.', url: 'URL fragment or /pattern/flags to match.',
+      tab, text: 'Page text to wait for, not the tab title (use title_changes for that). Returns immediately if already present.', text_gone: 'Text to disappear.', url: 'URL fragment or /pattern/flags to match.',
       title_changes: 'Wait for a different title.', any_change: 'Wait for any change.',
       ref: 'Element to appear.', ref_gone: 'Element to disappear.',
       timeout_s: 'Seconds to wait on this call (default 40, maximum 50).',
