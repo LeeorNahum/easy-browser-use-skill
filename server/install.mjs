@@ -439,7 +439,7 @@ async function serverBack(ms = 5000) {
 // ---------- the commands ----------
 
 function loadStep() {
-  return `in the everyday Chrome profile, open chrome://extensions, turn on Developer mode, choose Load unpacked and select "${extensionDir}"`;
+  return `in the everyday Chrome profile, type chrome://extensions into the address bar (Chrome does not open it from the command line), turn on Developer mode, choose Load unpacked and select "${extensionDir}"`;
 }
 
 // Restarts a held server: the extension reloads from appDir and the native host starts the new server. Says what

@@ -742,6 +742,13 @@ test('call makes one tool call through the installed copy, reading name=value by
   const utf16 = join(t.dir, 'fill-utf16.json');
   writeFileSync(utf16, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(JSON.stringify(fill), 'utf16le')]));
   assert.deepEqual(argumentsOf('fill', ['--json', utf16]).args, fill);
+  for (const bad of [{ tab: 't1', fields: [{ ref: 'e1' }] }, { tab: 't1', fields: [{ ref: 'e1', value: 'a', extra: 1 }] }, { tab: 't1', fields: [{ ref: 'e1', value: null }] }]) {
+    const file = join(t.dir, 'bad-fill.json');
+    writeFileSync(file, JSON.stringify(bad));
+    assert.ok(argumentsOf('fill', ['--json', file]).problem, JSON.stringify(bad));
+  }
+  assert.ok(argumentsOf('list_tabs', ['constructor=1']).problem, 'constructor is not an argument');
+  assert.ok(argumentsOf('constructor', []).problem, 'constructor is not a tool');
   for (const bad of [{ url: 'https://a/', focus: 'False' }, { url: 'https://a/', nope: 1 }, { url: 1 }]) {
     const file = join(t.dir, 'bad.json');
     writeFileSync(file, JSON.stringify(bad));

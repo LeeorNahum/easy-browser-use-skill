@@ -29,7 +29,7 @@ export async function callTool(tool, args) {
       const line = buffer.slice(0, nl); buffer = buffer.slice(nl + 1);
       let message;
       try { message = JSON.parse(line); } catch { continue; }
-      answers.get(message.id)?.(message);
+      if (message && typeof message === 'object') answers.get(message.id)?.(message);
     }
   });
   const ended = new Promise(resolve => {
@@ -80,7 +80,20 @@ function misfit(name, value, declared) {
   if (type === 'array') {
     if (!Array.isArray(value) || !value.length) return `${name} takes a list.`;
     if (declared.items?.type === 'string') return value.every(v => typeof v === 'string') ? undefined : `${name} takes a list of text.`;
-    return value.every(v => v && typeof v === 'object' && !Array.isArray(v)) ? undefined : `${name} takes a list of objects.`;
+    // A list of objects is checked against the item's own fields, every required one present and nothing else
+    const item = declared.items ?? {};
+    for (const entry of value) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return `${name} takes a list of objects.`;
+      for (const key of item.required ?? []) if (!Object.hasOwn(entry, key)) return `Each item of ${name} needs ${key}.`;
+      for (const [key, v] of Object.entries(entry)) {
+        const field = Object.hasOwn(item.properties ?? {}, key) ? item.properties[key] : undefined;
+        if (!field) return `An item of ${name} has ${key}, which it does not take.`;
+        const types = [].concat(field.type ?? 'string');
+        const kind = typeof v === 'number' ? (Number.isInteger(v) ? 'integer' : 'number') : typeof v;
+        if (!types.includes(kind) && !(kind === 'integer' && types.includes('number'))) return `${key} in ${name} takes ${types.join(' or ')}.`;
+      }
+    }
+    return undefined;
   }
   if (typeof value !== 'string') return `${name} takes text.`;
   if (declared.enum && !declared.enum.includes(value)) return `${name} takes one of ${declared.enum.join(', ')}.`;
@@ -102,7 +115,7 @@ function readJsonFile(path) {
 // need more, such as fill's fields, come from a JSON file given as --json path. Either way every argument must be one
 // the tool has and fit its type. Returns { args } or { problem }.
 export function argumentsOf(tool, pairs) {
-  const schema = schemaOf(tool);
+  const schema = Object.hasOwn(Object.fromEntries(toolList().map(t => [t.name, 1])), tool) ? schemaOf(tool) : undefined;
   if (!schema) return { problem: `There is no tool named ${tool}. Run call with no tool for the list.` };
   let args = {};
   if (pairs[0] === '--json') {
@@ -115,7 +128,7 @@ export function argumentsOf(tool, pairs) {
       if (at < 1) return { problem: `${pair} is not name=value.` };
       const name = pair.slice(0, at);
       const raw = pair.slice(at + 1);
-      const declared = schema.args[name];
+      const declared = Object.hasOwn(schema.args, name) ? schema.args[name] : undefined;
       if (!declared) break; // reported below with the rest
       if (declared.type === 'array') {
         if (declared.items?.type !== 'string') return { problem: `${name} needs a JSON file: put all the arguments in one JSON object in a file and pass --json and its path.` };
@@ -129,11 +142,11 @@ export function argumentsOf(tool, pairs) {
     }
     for (const pair of pairs) {
       const name = pair.slice(0, pair.indexOf('='));
-      if (!schema.args[name]) return { problem: `${tool} has no argument named ${name}. Its arguments: ${Object.keys(schema.args).join(', ') || 'none'}.` };
+      if (!Object.hasOwn(schema.args, name)) return { problem: `${tool} has no argument named ${name}. Its arguments: ${Object.keys(schema.args).join(', ') || 'none'}.` };
     }
   }
   for (const [name, value] of Object.entries(args)) {
-    const declared = schema.args[name];
+    const declared = Object.hasOwn(schema.args, name) ? schema.args[name] : undefined;
     if (!declared) return { problem: `${tool} has no argument named ${name}. Its arguments: ${Object.keys(schema.args).join(', ') || 'none'}.` };
     const problem = misfit(name, value, declared);
     if (problem) return { problem };

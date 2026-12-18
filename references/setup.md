@@ -28,7 +28,7 @@ node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call open_tab url
 node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call upload tab=t812 ref=e14 paths=C:\Reports\a.pdf paths=C:\Reports\b.pdf
 ```
 
-Each argument is `name=value`. Switches take `true` or `false`, and a list repeats its name. For arguments that need more, such as `fill`'s fields, write all the arguments as one JSON object in a file and pass `--json` and its path. Each call is a session of its own: the next call that acts on a tab takes it over, a tab no call acts on for five minutes is closed unless `keep_tab` kept it, and a later call can continue a `wait_for` with its watch id for about five minutes after the call that started it.
+Each argument is `name=value`. Switches take `true` or `false`, and a list repeats its name. For arguments that need more, such as `fill`'s fields, write all the arguments as one JSON object in a file and pass `--json` and its path. Each call is a session of its own: the next call that acts on a tab takes it over, a tab is closed five minutes after the last call that acted on it ended, unless `keep_tab` kept it, and a later call can continue a `wait_for` with its watch id for about five minutes after the call that started it.
 
 Another MCP client runs `node` with the full path to `%LOCALAPPDATA%\easy-browser-use\app\server\adapter.mjs` as its argument, over stdio.
 
