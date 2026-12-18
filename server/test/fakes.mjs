@@ -27,6 +27,7 @@ export function testEnv(extra = {}) {
     EBU_FAKE_DIALOG_TRIGGER: join(dir, 'dialog-trigger.json'),
     EBU_FAKE_PROMPTS: join(dir, 'prompts.json'),
     EBU_FAKE_HELPER_LOG: join(dir, 'helper-log.jsonl'),
+    EBU_UPDATE: 'off', // no test server ever asks GitHub for a version
     ...extra,
   };
   mkdirSync(env.EBU_DOWNLOADS, { recursive: true });
@@ -41,11 +42,11 @@ export function testEnv(extra = {}) {
 // Everything a test starts, so teardown stops it even when an assertion fails first
 export const started = new Set();
 
-// An MCP client over one adapter process
+// An MCP client over one adapter process: the checkout's, or the installed copy's for setup tests
 export class Client {
-  constructor(env) {
+  constructor(env, adapter = join(serverDir, 'adapter.mjs')) {
     started.add(this);
-    this.child = spawn(process.execPath, [join(serverDir, 'adapter.mjs')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    this.child = spawn(process.execPath, [adapter], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.next = 1;
     this.pending = new Map();
     let buffer = '';

@@ -347,9 +347,9 @@ function promptLines(prompts) {
   })
 }
 
-function status({ server, chrome, extension, helper, agents, missing = [], dialogs = [] }) {
-  const parts = [`Easy Browser Use ${server.version}`]
-  if (server.build) parts.push(`server build ${line(server.build)}`)
+function status({ server, update = {}, chrome, extension, helper, agents, missing = [], dialogs = [] }) {
+  const parts = [`Easy Browser Use ${server.version}${server.installed ? ' installed' : ''}`]
+  if (server.build && server.build !== server.version) parts.push(`server build ${line(server.build)}`)
   if (chrome.running) parts.push('Chrome running')
   if (extension.connected) parts.push(`extension ${extension.version} connected`)
   if (extension.build) parts.push(`extension build ${line(extension.build)}`)
@@ -357,12 +357,16 @@ function status({ server, chrome, extension, helper, agents, missing = [], dialo
   if (helper.running) parts.push('desktop helper running')
   parts.push(`${agents} ${agents === 1 ? 'session' : 'sessions'}`)
   const advice = missing.map(line).filter(item => !(item.startsWith('A Windows sign-in prompt is open') && dialogs.some(d => d.kind === 'credential')))
-  if (chrome.running && !extension.connected && !advice.some(item => item.includes('setup.mjs'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
+  if (chrome.running && !extension.connected && !advice.some(item => item.includes('Run the install'))) advice.push(errors.EXTENSION_NOT_CONNECTED.hint)
   if (!helper.running) {
     if (!helper.lastError) advice.push('The desktop helper is unavailable.')
     advice.push('Page tools do not need the helper. Check server.log for the startup error. See Setup for the log folder.')
   }
-  return [[...advice, parts.join(', ') + '.'].join(' '), ...promptLines(dialogs)].join('\n')
+  const updates = [
+    update.pending && `Version ${line(update.pending)} is downloaded and installs once no browser call is running.`,
+    update.error && `The last automatic update failed: ${line(update.error)}`,
+  ].filter(Boolean)
+  return [[...advice, parts.join(', ') + '.'].join(' '), ...updates, ...promptLines(dialogs)].join('\n')
 }
 
 export const results = {

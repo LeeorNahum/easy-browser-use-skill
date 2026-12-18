@@ -24,13 +24,14 @@ function sources() {
   return fs.readdirSync(sourceDir).filter((f) => f.endsWith('.cs')).sort().map((f) => path.join(sourceDir, f));
 }
 
-// The compiled helper lives under the user's local app data, in a folder named for a hash of its
-// source, so an updated source builds a new helper and a running one is never overwritten.
+// The compiled helper lives in the state folder, in a folder named for a hash of its source, so an
+// updated source builds a new helper and a running one is never overwritten.
 export function helperPath() {
   const hash = createHash('sha256');
   for (const f of sources()) hash.update(path.basename(f)).update('\0').update(fs.readFileSync(f)).update('\0');
-  const base = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || here, 'AppData', 'Local');
-  return path.join(base, 'easy-browser-use', 'helper', hash.digest('hex').slice(0, 16), 'ebu-helper.exe');
+  const state = process.env.EBU_STATE_DIR
+    || path.join(process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || here, 'AppData', 'Local'), 'easy-browser-use');
+  return path.join(state, 'helper', hash.digest('hex').slice(0, 16), 'ebu-helper.exe');
 }
 
 // Compiles the helper unless it is already built. Resolves to the path of the exe.

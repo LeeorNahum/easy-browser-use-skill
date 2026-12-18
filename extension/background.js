@@ -1133,6 +1133,11 @@ const OPS = {
     setTimeout(() => chrome.runtime.reload(), 100);
     return { reloading: true };
   },
+  // Setup's uninstall. A self uninstall needs no management permission and shows no dialog.
+  async 'extension.uninstall'() {
+    setTimeout(() => chrome.management.uninstallSelf(), 100);
+    return { uninstalling: true };
+  },
   async 'download.cancel'({ downloadId }) {
     await chrome.downloads.cancel(Number(downloadId));
     const [d] = await chrome.downloads.search({ id: Number(downloadId) });
