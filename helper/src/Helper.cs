@@ -15,7 +15,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
 
-[assembly: System.Reflection.AssemblyVersion("3.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.0.0")]
 
 namespace EasyBrowserUse.Helper
 {
@@ -589,7 +589,7 @@ namespace EasyBrowserUse.Helper
             return 0;
         }
 
-        public const string Version = "3.0.0";
+        public const string Version = "3.1.0";
 
         static void WatchParent(int pid)
         {

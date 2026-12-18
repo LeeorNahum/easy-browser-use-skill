@@ -1018,3 +1018,18 @@ test('a Save As that appears after its click has answered is named in the next r
   assert.match(text(next), /Save As dialog/);
   client.kill(); extension.stop();
 });
+
+test('an address without a scheme opens as https, never as a page inside the extension', async () => {
+  const { env } = setup();
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const opened = await a.call('open_tab', { url: 'example.com/x' });
+  assert.ok(!opened.isError, text(opened));
+  assert.equal(extension.log.find(m => m.op === 'tabs.open').params.url, 'https://example.com/x');
+  await a.call('navigate', { tab: opened.structuredContent.tab, url: 'example.org' });
+  assert.equal(extension.log.find(m => m.op === 'tabs.navigate').params.url, 'https://example.org');
+  await a.call('open_tab', { url: 'about:blank' });
+  assert.equal(extension.log.filter(m => m.op === 'tabs.open')[1].params.url, 'about:blank');
+  a.kill(); extension.stop();
+});

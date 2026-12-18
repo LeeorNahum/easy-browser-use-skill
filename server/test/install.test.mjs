@@ -708,7 +708,7 @@ test('setup explains its commands, and names an unknown argument before pointing
   const wrong = await setup(process.env, 'instal');
   assert.equal(wrong.code, 2);
   const used = `node "${join(serverDir, 'setup.mjs')}"`;
-  assert.ok(help.out.startsWith(`Usage: ${used} [install | check | uninstall | call <tool> [name=value ...]]`), help.out);
+  assert.ok(help.out.startsWith(`Usage: ${used} [install | check | uninstall | call [<tool> name=value ... | <tool> @file.json]]`), help.out);
   assert.equal(wrong.out.trim(), `Unknown argument: instal. Run ${used} --help for the commands.`);
   const npx = await setup({ ...process.env, npm_command: 'exec' }, 'instal');
   assert.equal(npx.out.trim(), 'Unknown argument: instal. Run npx --yes github:LeeorNahum/easy-browser-use-skill --help for the commands.');
@@ -727,14 +727,23 @@ test('call makes one tool call through the installed copy, reading name=value by
   const status = await setup(t.env, 'call', 'status');
   assert.equal(status.code, 0, status.out);
   assert.match(status.out, /^Easy Browser Use \d+\.\d+\.\d+/m);
-  // Each value is read as the tool declares it: text stays text, and false is false, not the text "false"
-  assert.deepEqual(argumentsOf('open_tab', ['url=https://example.com/?a=1', 'focus=false', 'keep=true']), { url: 'https://example.com/?a=1', focus: false, keep: true });
-  assert.deepEqual(argumentsOf('wait_for', ['tab=t812', 'text=123', 'timeout_s=5']), { tab: 't812', text: '123', timeout_s: 5 });
-  assert.deepEqual(argumentsOf('upload', ['tab=t1', 'paths=["C:\\\\a.txt"]']), { tab: 't1', paths: ['C:\\a.txt'] });
-  assert.deepEqual(argumentsOf('list_tabs', ['{"x":1}']), { x: 1 });
-  for (const bad of [['call'], ['call', 'read_page', 'tab'], ['call', 'list_tabs', '{not json']]) {
+  // Each value is read as the tool declares it, and one that does not fit is refused rather than passed on
+  assert.deepEqual(argumentsOf('open_tab', ['url=https://example.com/?a=1', 'focus=False', 'keep=true']).args, { url: 'https://example.com/?a=1', focus: false, keep: true });
+  assert.deepEqual(argumentsOf('wait_for', ['tab=t812', 'text=123', 'timeout_s=5']).args, { tab: 't812', text: '123', timeout_s: 5 });
+  assert.deepEqual(argumentsOf('upload', ['tab=t1', 'paths=C:\\a.txt', 'paths=C:\\b.txt']).args, { tab: 't1', paths: ['C:\\a.txt', 'C:\\b.txt'] });
+  for (const [tool, pairs] of [['open_tab', ['focus=yes']], ['wait_for', ['timeout_s=5s']], ['navigate', ['action=up']], ['open_tab', ['nope=1']], ['fill', ['fields=x']], ['nope', []], ['open_tab', ['url=a', 'url=b']]]) {
+    assert.ok(argumentsOf(tool, pairs).problem, `${tool} ${pairs.join(' ')} is refused`);
+  }
+  const file = join(t.dir, 'fill.json');
+  writeFileSync(file, '\uFEFF' + JSON.stringify({ tab: 't1', fields: [{ ref: 'e1', value: 'Ada' }] }));
+  assert.deepEqual(argumentsOf('fill', [`@${file}`]).args, { tab: 't1', fields: [{ ref: 'e1', value: 'Ada' }] });
+  const catalog = await setup(t.env, 'call');
+  assert.equal(catalog.code, 0);
+  assert.match(catalog.out, /^open_tab: /m);
+  assert.match(catalog.out, /^    paths: a list, by repeating the name/m);
+  for (const bad of [['call', 'read_page', 'tab'], ['call', 'open_tab', 'url=x', 'focus=maybe'], ['call', 'list_tabs', '@missing.json']]) {
     const r = await setup(t.env, ...bad);
     assert.equal(r.code, 2, `${bad.join(' ')}: ${r.out}`);
-    assert.match(r.out, /call takes a tool name and its arguments as name=value/);
+    assert.match(r.out, /--help for how call takes arguments/);
   }
 });

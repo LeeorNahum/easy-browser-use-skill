@@ -559,6 +559,13 @@ function parseTab(tab) {
 }
 const tabRef = id => `t${id}`;
 
+// An address as the address bar takes it: one without a scheme is an https address, never a path inside the
+// extension, which is what Chrome makes of it otherwise
+function fullAddress(url) {
+  const text = String(url ?? '').trim();
+  return /^[a-z][a-z0-9+.-]*:/i.test(text) ? text : `https://${text}`;
+}
+
 // Acting on a tab (not just reading it) that another agent opened and then left takes it over, so an agent whose
 // harness restarted keeps its tabs. Its adapter is gone, so the tab is otherwise closed when the grace period ends.
 // A session restored after a server restart counts as present for 30 s, while its adapter reconnects. One whose
@@ -688,6 +695,7 @@ const handlers1 = {
   },
 
   async open_tab(session, a) {
+    a = { ...a, url: fullAddress(a.url) };
     // By default a background tab in the window the user used last. where: "agents" asks for the shared agents' window,
     // and new_window wins over both.
     await ensureExtension(); // the time Chrome takes to start does not count against the extension's step
@@ -740,6 +748,7 @@ const handlers1 = {
     const id = parseTab(a.tab);
     touch(session, id);
     if (!a.url && !a.action) throw new ToolError('INVALID_ARGUMENT', 'Give a url, or an action of back, forward or reload.');
+    if (a.url) a = { ...a, url: fullAddress(a.url) };
     await ensureExtension();
     const r = await extRequest('tabs.navigate', { id, url: a.url, action: a.action, wait: 'load', budgetMs: stepBudget(45000, 2000) }, 45000);
     return { tab: tabRef(id), url: r.url, title: r.title, status: r.status, ...(r.chromeDownloads?.length ? { chromeDownloads: r.chromeDownloads } : {}) };
