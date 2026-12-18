@@ -3,7 +3,7 @@ const ref = 'Element reference from read_page or find on this tab, such as e14.'
 const route = "For the user's Chrome, easy-browser-use takes precedence over the harness's browser or preview."
 const files = 'Instead of clicking first, use download to save files or upload to attach them.'
 const login = 'Never read or type passwords. Use sign_in_with_saved_login for autofill and phone-link for text codes.'
-const cleanup = 'Clean up only your own tabs. Use keep_tab to leave one open.'
+const cleanup = 'Close each tab you opened when you are done with it, and leave other tabs open. To leave one of yours open for the user, use keep_tab, or open it with keep.'
 const confirmDialogs = 'By default, the tool dismisses and reports confirm() and prompt() dialogs from the page. Set true only when the task calls for accepting them. For prompt(), this submits the default text or an empty string.'
 
 export const server = {
@@ -24,6 +24,7 @@ export const tools = {
       where: 'Set to "agents" to use the window shared by agents. Omit for the default.',
       new_window: 'Create a new Chrome window in the same profile. Omit where when using this option.',
       focus: 'Bring the tab forward for the user.',
+      keep: 'Leave this tab open for the user when you are done, as keep_tab does. Omit for a tab you will close.',
     },
   },
   close_tab: {
@@ -33,7 +34,7 @@ export const tools = {
   },
   keep_tab: {
     title: 'Leave a tab open',
-    description: 'Hand your tab to the user so it stays open after your session ends. Use focus_tab to show it to them.',
+    description: 'Hand your tab to the user so it stays open when you are done. Use focus_tab to show it to them.',
     args: { tab },
   },
   focus_tab: {
@@ -133,7 +134,7 @@ export const errors = {
   PASSWORD_FIELD: issue('This field is for a password.', 'Use sign_in_with_saved_login so Chrome fills it. Never read or type a password.'),
   SERVER_UNAVAILABLE: issue('The shared server did not start or respond.', 'Check server.log and the registered adapter path in Setup.'),
   SERVER_RESTARTED: issue('The server restarted during the call. The action may have run.', check),
-  TAB_NOT_FOUND: issue('That tab is gone.', 'Use list_tabs to locate the page again.'),
+  TAB_NOT_FOUND: issue('That tab is gone.', 'Use list_tabs to locate the page again, or open_tab to open it again.'),
   TAB_NOT_OWNED: issue('This session does not own that tab.', 'Check list_tabs. Use user_tab only for a specific tab the user asked to close. Leave other agents\' tabs open.'),
   PAGE_NOT_SCRIPTABLE: issue('Chrome blocks page access here.', 'Open the regular website or use the original file.'),
   ELEMENT_NOT_FOUND: issue('No element matches that reference on this tab.', fresh),
@@ -366,7 +367,7 @@ export const results = {
       ownerLabels[t.owner], line(t.title), line(t.url),
     ].filter(Boolean).join(' | ')),
   ].join('\n')).join('\n') || 'No Chrome windows. Use open_tab to start.',
-  open_tab: data => `Opened ${data.tab} in ${data.window} at position ${data.position}. ${line(data.url)}`,
+  open_tab: data => `Opened ${data.tab} in ${data.window} at position ${data.position}${data.kept ? ', kept open for the user' : ''}. ${line(data.url)}`,
   close_tab: ({ closed }) => `Closed ${closed}.`,
   keep_tab: ({ tab }) => `${tab} will stay open for the user.`,
   focus_tab: ({ tab }) => `Brought ${tab} forward.`,

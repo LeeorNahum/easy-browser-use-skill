@@ -514,3 +514,108 @@ test('browser_prompts gives a prompt the same shape as status does', async () =>
   assert.deepEqual(r.structuredContent.prompts[0], { kind: 'prompt', title: 'x wants to', text: 'Download multiple files', buttons: ['Block', 'Allow'], window: 'Docs - Google Chrome', id: 5 });
   client.kill(); extension.stop();
 });
+
+const tabsOf = async client => (await client.call('list_tabs')).structuredContent.windows.flatMap(w => w.tabs);
+
+test('an agent tab no call uses closes by itself, but not a kept tab, a user tab, a tab in use or the tab in front', async () => {
+  const { env } = setup({ EBU_TAB_IDLE_MS: '2000' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const open = async args => (await a.call('open_tab', { url: 'https://example.com/', ...args })).structuredContent;
+  const t0 = Date.now();
+  const unused = (await open()).tab;
+  const keptAtOpen = await open({ keep: true });
+  assert.equal(keptAtOpen.kept, true);
+  const keptLater = (await open()).tab;
+  assert.ok(!(await a.call('keep_tab', { tab: keptLater })).isError);
+  const inFront = (await open()).tab;
+  extension.tab(Number(inFront.slice(1))).t.active = true; // the user is looking at it
+  const used = (await open()).tab;
+  while (Date.now() - t0 < 3500) { // reads count as use
+    assert.ok(!(await a.call('read_page', { tab: used })).isError);
+    await sleep(500);
+  }
+  const tabs = await tabsOf(a);
+  const ids = tabs.map(t => t.tab);
+  assert.ok(!ids.includes(unused), 'the unused tab was closed');
+  for (const tab of [keptAtOpen.tab, keptLater, inFront, used, 't101', 't102']) assert.ok(ids.includes(tab), `${tab} stays`);
+  assert.equal(tabs.find(t => t.tab === keptAtOpen.tab).owner, 'user', 'keep at open hands the tab over as keep_tab does');
+  // Naming the closed tab later gives the ordinary tab-gone error
+  for (const [tool, args] of [['read_page', {}], ['close_tab', {}], ['keep_tab', {}], ['click', { ref: 'e1' }]]) {
+    const r = await a.call(tool, { tab: unused, ...args });
+    assert.ok(r.isError && text(r).startsWith('TAB_NOT_FOUND'), `${tool}: ${text(r)}`);
+    assert.match(text(r), /list_tabs.*open_tab/);
+  }
+  // Agents are never told about the limit
+  const listed = await a.request('tools/list', {});
+  const words = JSON.stringify(listed.result.tools);
+  assert.doesNotMatch(words, /hour|idle|unused|inactiv/i);
+  a.kill(); extension.stop();
+});
+
+test('a running watch keeps its tab, and the tab closes once the watch ends and nothing uses it', async () => {
+  const { env } = setup({ EBU_TAB_IDLE_MS: '2000' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const waited = (await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab;
+  const evented = (await a.call('open_tab', { url: 'https://b/' })).structuredContent.tab;
+  const first = await a.call('wait_for', { tab: waited, text: 'Signed in', timeout_s: 1 });
+  assert.equal(first.structuredContent.fired, false);
+  const second = await a.call('wait_for', { tab: evented, text: 'Signed in', timeout_s: 1 });
+  await sleep(3000);
+  let ids = (await tabsOf(a)).map(t => t.tab);
+  assert.ok(ids.includes(waited) && ids.includes(evented), 'watched tabs stay past the limit');
+  // One watch ends in a call, the other fires with nobody waiting on it
+  extension.fireWatchAfterMs = 0;
+  const done = await a.call('wait_for', { watch: first.structuredContent.watch });
+  assert.equal(done.structuredContent.fired, true);
+  extension.send({ type: 'event', event: 'watch.fired', data: { watch: second.structuredContent.watch, tab: Number(evented.slice(1)), what: 'text appeared' } });
+  await sleep(1000);
+  ids = (await tabsOf(a)).map(t => t.tab);
+  assert.ok(ids.includes(waited) && ids.includes(evented), 'a watch that just ended counts as use');
+  await sleep(2500);
+  ids = (await tabsOf(a)).map(t => t.tab);
+  assert.ok(!ids.includes(waited) && !ids.includes(evented), JSON.stringify(ids));
+  a.kill(); extension.stop();
+});
+
+test('when a tab was last used, and a running watch, survive a server restart', async () => {
+  const { env } = setup({ EBU_TAB_IDLE_MS: '4000' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const t0 = Date.now();
+  const used = (await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab;
+  const watched = (await a.call('open_tab', { url: 'https://b/' })).structuredContent.tab;
+  await a.call('wait_for', { tab: watched, text: 'Signed in', timeout_s: 1 });
+  await sleep(2500 - (Date.now() - t0));
+  assert.ok(!(await a.call('read_page', { tab: used })).isError);
+  const state = JSON.parse(readFileSync(join(env.EBU_STATE_DIR, 'state.json'), 'utf8'));
+  const owner = state.owners[used.slice(1)];
+  assert.ok(owner.used - owner.opened >= 2000, JSON.stringify(owner));
+  process.kill(serverPid(env));
+  await sleep(300);
+  assert.ok((await tabsOf(a)).length, 'the next call starts a new server');
+  await sleep(5000 - (Date.now() - t0)); // past the limit counted from opening, not from the read
+  let ids = (await tabsOf(a)).map(t => t.tab);
+  assert.ok(ids.includes(used), 'the read before the restart still counts');
+  for (let i = 0; i < 30 && ids.includes(used); i++) { await sleep(200); ids = (await tabsOf(a)).map(t => t.tab); }
+  assert.ok(!ids.includes(used), 'it closes once the limit passes from the read');
+  assert.ok(ids.includes(watched), 'the watch still keeps its tab after the restart');
+  a.kill(); extension.stop();
+});
+
+test('a tab stays open while a call that runs past the limit works on it', async () => {
+  const { env } = setup({ EBU_TAB_IDLE_MS: '1500' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  const tab = (await a.call('open_tab', { url: 'https://a/' })).structuredContent.tab;
+  extension.handlers['page.read'] = (p, reply) => setTimeout(() => reply({ url: 'https://a/', title: 'A', text: 'slow page' }), 3000);
+  const r = await a.call('read_page', { tab });
+  assert.ok(!r.isError, text(r));
+  assert.ok((await tabsOf(a)).some(t => t.tab === tab), 'the tab was not closed under the call');
+  a.kill(); extension.stop();
+});
