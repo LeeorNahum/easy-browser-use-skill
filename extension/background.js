@@ -7,7 +7,7 @@ import { judgeAddressDownload } from './address-download.js';
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-18.1';
+const BUILD = '3.0.0-2026-12-18.2';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -80,7 +80,6 @@ function connect() {
 // empty, the extension was either reloaded or updated in a running Chrome, or Chrome
 // itself just started. Tab ids tell the two apart: Chrome hands out new ones each run,
 // so a tab recorded earlier that is still open means the same run.
-let startupKind = null;
 let sessionPromise = null;
 function browserSession() {
   if (sessionPromise) return sessionPromise;
@@ -303,7 +302,7 @@ const tabOps = {
       // that is minimized or fully covered, so its pages answer slowly or not at all.
       tab = await openInAgentWindow(target, !!active);
     } else {
-      // By default a background tab in the window he used last, his own rule. The tab is
+      // By default a background tab in the window the user used last. The tab is
       // added at the end of that window's tab bar and does not take focus.
       let win = windowId;
       if (win == null) win = (await lastUserWindow())?.id;
@@ -359,7 +358,7 @@ const tabOps = {
 };
 
 // The agent window's id is kept with the browser session it belongs to, since window
-// ids start over when Chrome restarts and an old id could name one of his windows.
+// ids start over when Chrome restarts and an old id could name one of the user's windows.
 let agentWindowId = null;
 let agentWindowLoaded = null;
 function loadAgentWindow() {
@@ -661,7 +660,7 @@ function describeDownload(d) {
 }
 
 // Chrome downloads that belong to this action: started after it began, from this tab's
-// page or the link it clicked. Another agent's download or his own does not match.
+// page or the link it clicked. Another agent's download or the user's own does not match.
 function downloadsFor(t0, pageUrls, linkUrl) {
   const pages = new Set(pageUrls.filter(Boolean));
   return [...recentDownloads.values()].filter(d => {
@@ -1241,14 +1240,8 @@ const OPS = {
 
 // ---------- start ----------
 
-chrome.runtime.onStartup.addListener(() => {
-  startupKind = 'startup';
-  connect();
-});
-chrome.runtime.onInstalled.addListener(details => {
-  startupKind = details.reason === 'update' || details.reason === 'chrome_update' ? 'update' : 'install';
-  connect();
-});
+chrome.runtime.onStartup.addListener(() => connect());
+chrome.runtime.onInstalled.addListener(() => connect());
 chrome.alarms.create('ebu-keep-connected', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(a => {
   if (a.name === 'ebu-keep-connected' && !port) connect();

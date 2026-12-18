@@ -339,7 +339,7 @@ const describeWindow = w => {
 async function chromeWindowOf(dialog) {
   if (!dialog.window) return undefined;
   try {
-    // His Chrome can take several seconds to answer when it is busy, and a timeout here would leave a Save As unseen
+    // The user's Chrome can take several seconds to answer when it is busy, and a timeout here would leave a Save As unseen
     const { windows = [] } = await extRequest('tabs.list', {}, 15000);
     const hits = windows.filter(w => sameWindow(dialog.window, describeWindow(w)));
     if (hits.length !== 1) log('dialog window not tied', hits.length, dialog.window, windows.map(describeWindow));
@@ -698,7 +698,7 @@ const handlers1 = {
   },
 
   async open_tab(session, a) {
-    // By default a background tab in the window he used last. where: "agents" asks for the shared agents' window,
+    // By default a background tab in the window the user used last. where: "agents" asks for the shared agents' window,
     // and new_window wins over both.
     await ensureExtension(); // the time Chrome takes to start does not count against the extension's step
     const started = Date.now();

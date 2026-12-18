@@ -1,5 +1,5 @@
-// Finding Chrome, telling whether it runs, and launching it minimized when it is closed, so his session restores as
-// usual without his window jumping in front of what he is doing.
+// Finding Chrome, telling whether it runs, and launching it minimized when it is closed, so the user's session restores as
+// usual without their window jumping in front of what they are doing.
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, openSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -37,15 +37,15 @@ export function profileInUse(dir = userDataDir()) {
   try { closeSync(openSync(lock, 'r+')); return false; } catch (error) { return error.code === 'EBUSY' || error.code === 'EPERM'; }
 }
 
-// Launches Chrome with no arguments of ours, so it opens his everyday profile and restores whatever his startup
-// setting says. Only call this once profileInUse() says his profile is free: with Chrome running, a launch opens a
+// Launches Chrome with no arguments of ours, so it opens the user's everyday profile and restores whatever their startup
+// setting says. Only call this once profileInUse() says the profile is free: with Chrome running, a launch opens a
 // new window in it.
 export async function launchChrome(log = () => {}) {
   const exe = await chromePath();
   if (!exe) return { ok: false, reason: 'Chrome is not installed where Windows records it.' };
   const extra = process.env.EBU_CHROME_ARGS ? JSON.parse(process.env.EBU_CHROME_ARGS) : [];
   if (!extra.length) {
-    // His own Chrome is started the way the Start menu starts it, through Explorer, so it gets his whole environment
+    // The user's Chrome is started the way the Start menu starts it, through Explorer, so it gets their whole environment
     // rather than the trimmed one this server runs with, and so does everything Chrome starts in turn
     const shell = spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'explorer.exe'), [exe], { detached: true, stdio: 'ignore', windowsHide: true });
     shell.on('error', error => log('could not launch Chrome', error.message));
