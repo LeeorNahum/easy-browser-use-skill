@@ -96,7 +96,7 @@ export const tools = {
   download: {
     title: 'Download a file',
     description: 'Download a link, attachment or export in one call. Omit ref and url only if browser_prompts or a result identifies an open Save As for this tab. Give the destination folder and check the returned path and size. On supported drives, files fetched or captured from a page carry the Mark of the Web (Zone.Identifier, ZoneId=3) with page and file URLs when available.',
-    args: { tab, ref: 'Reference to the link or control that starts the download.', url: 'Direct file URL in place of a reference.', folder: 'Full destination folder. Downloads is temporary. Use the project or a Desktop folder for files the user keeps.', filename: 'File name including extension, without folders.' },
+    args: { tab, ref: 'Reference to the link or control that starts the download.', url: 'Direct file URL in place of a reference.', folder: 'Full destination folder: the one the task or user names, or the project folder. Use Downloads only for throwaway files.', filename: 'File name including extension, without folders.' },
   },
   upload: {
     title: 'Attach files',
@@ -144,6 +144,7 @@ export const errors = {
   COVERED: issue('Something else is where the mouse would press.', 'Read the page, then close what covers the element or scroll it into view, and try again.'),
   NAVIGATION_FAILED: issue('The page failed to load.', 'Check the URL and use read_page to see where the tab landed.'),
   TIMEOUT: issue('The call timed out. The action may have run.', check),
+  WATCH_NOT_FOUND: issue('That watch is no longer running.', 'The change may already have happened. Check the tab with read_page, then start a new wait_for with the tab and what to wait for.'),
   FETCH_FAILED: issue('The page could not fetch the file.', 'Use download with the link reference on the signed-in page.'),
   NOT_A_LINK: issue('The control has no direct link.', 'Use download with the reference to the export control.'),
   DOWNLOAD_FAILED: issue('The download could not be confirmed.', 'Check the destination and use browser_prompts to look for Save As or a request to allow multiple downloads before retrying.'),
@@ -369,11 +370,16 @@ function status({ server, update = {}, chrome, extension, helper, agents, missin
   return [[...advice, parts.join(', ') + '.'].join(' '), ...updates, ...promptLines(dialogs)].join('\n')
 }
 
-// The address opened was a file, so Chrome downloaded it instead of showing a page
+// The address opened was a file, so Chrome downloaded it instead of showing a page. A download Chrome could not tie to
+// this tab's own navigation may be someone else's, so it is named as seen, never as this tab's file.
 function addressDownloads({ chromeDownloads = [] }) {
-  return chromeDownloads.map(d => d.state === 'complete' && d.filename
-    ? `The address was a file. Chrome ${saved({ path: d.filename, bytes: d.bytes }).replace(/^Saved/, 'saved it to')} Move it if it belongs elsewhere.`
-    : `The address was a file${d.state === 'interrupted' ? ', and Chrome could not download it' : `, and Chrome is still downloading it${d.filename ? ' to ' + line(d.filename) : ''}`}. Check browser_prompts for a Save As. To save a file link to a chosen folder, use download with its url.`)
+  return chromeDownloads.map(d => {
+    if (!d.attributed) return 'Chrome began downloading this address at about the same time, possibly for another tab or agent, so the file is not confirmed as this tab\'s. To save the address to a folder, use download with its url.'
+    if (d.state === 'complete' && d.filename) return `The address was a file. Chrome ${saved({ path: d.filename, bytes: d.bytes }).replace(/^Saved/, 'saved it to')} Move it if it belongs elsewhere.`
+    if (d.state === 'interrupted') return `The address was a file, and Chrome could not download it${d.error ? ` (${line(d.error)})` : ''}. To save it to a folder, use download with its url.`
+    if (d.saveAsShown) return 'The address was a file, and Chrome is asking where to save it. Answer with download, giving a folder and no ref or url.'
+    return `The address was a file, and Chrome is still downloading it${d.filename ? ` to ${line(d.filename)}. Check the file before using it.` : '. Check browser_prompts for a Save As.'}`
+  })
 }
 
 export const results = {

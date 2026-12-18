@@ -3,9 +3,11 @@
 // requests, and sends it tab, window, download and watcher events. The open port is
 // also what keeps this worker alive.
 
+import { judgeAddressDownload } from './address-download.js';
+
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.16';
+const BUILD = '3.0.0-2026-12-18.1';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -218,20 +220,57 @@ async function waitForLoad(tabId, timeoutMs = 30000, sinceUrl) {
   return t;
 }
 
-// Downloads a navigation to this address started instead of loading a page. A small file
-// gets a few seconds to finish so the result can name it and its size.
-async function downloadsFromAddress(t0, url) {
+// Every tab's main-frame navigations and how each ended, so a download can be tied to the
+// tab whose navigation turned into it. Chrome ends a navigation that loads no page, a
+// download among them, with onErrorOccurred.
+const navigations = []; // { tabId, url, at, outcome: null | 'committed' | 'error', endedAt }
+chrome.webNavigation.onBeforeNavigate.addListener(d => {
+  if (d.frameId !== 0) return;
+  navigations.push({ tabId: d.tabId, url: d.url, at: Date.now(), outcome: null });
+  if (navigations.length > 100) navigations.shift();
+});
+const navigationEnded = outcome => d => {
+  if (d.frameId !== 0) return;
+  const n = navigations.findLast(x => x.tabId === d.tabId && !x.outcome);
+  if (n) Object.assign(n, { outcome, endedAt: Date.now() });
+};
+chrome.webNavigation.onCommitted.addListener(navigationEnded('committed'));
+chrome.webNavigation.onErrorOccurred.addListener(navigationEnded('error'));
+
+// Downloads of this address that began while the tab navigated to it. Only one Chrome can
+// tie to this tab's own navigation is attributed. Any other is reported as seen, since the
+// user or another agent may have started it. Waits for the navigation to end, until
+// navUntil, so a file that answers slowly is still found.
+async function downloadsFromAddress(tabId, t0, url, navUntil, deadline) {
   if (!url) return [];
-  await sleep(300);
-  const mine = [...recentDownloads.values()].filter(d => d.createdAt >= t0 - 50 && !d.byExtensionId && (d.url === url || d.finalUrl === url));
-  if (!mine.length) return [];
-  const look = () => Promise.all(mine.map(d => chrome.downloads.search({ id: d.id }).then(r => r[0] || d, () => d)));
-  let fresh = await look();
-  for (const until = Date.now() + 5000; fresh.some(d => d.state === 'in_progress' && d.filename) && Date.now() < until;) {
-    await sleep(300);
-    fresh = await look();
+  let verdict;
+  for (;;) {
+    verdict = judgeAddressDownload({ tabId, url, t0, now: Date.now(), until: Math.min(navUntil, deadline), navigations, downloads: [...recentDownloads.values()] });
+    if (verdict.done) break;
+    await sleep(200);
   }
-  return fresh.map(describeDownload);
+  const out = [];
+  for (const { item, attributed } of verdict.downloads) {
+    out.push(attributed ? { ...(await followDownload(item, deadline)), attributed: true } : { ...describeDownload(item), attributed: false });
+  }
+  return out;
+}
+
+// A small file gets a few seconds to finish so the result can name it and its size. Chrome
+// names a download as soon as the site answers, so a name still missing 2.5 s after the
+// download began means Chrome is asking where to save it.
+async function followDownload(item, deadline) {
+  const createdAt = recentDownloads.get(item.id)?.createdAt ?? Date.now();
+  const end = Math.min(deadline, Date.now() + 5000);
+  let d = item;
+  for (;;) {
+    d = (await chrome.downloads.search({ id: item.id }).catch(() => []))[0] || d;
+    if (d.state !== 'in_progress') break;
+    if (!d.filename && Date.now() - createdAt > 2500) return { ...describeDownload(d), saveAsShown: true };
+    if (Date.now() >= end) break;
+    await sleep(300);
+  }
+  return describeDownload(d);
 }
 
 const tabOps = {
@@ -251,9 +290,10 @@ const tabOps = {
     };
   },
 
-  async 'tabs.open'({ url, windowId, newWindow, active = false, wait = 'load', where }) {
+  async 'tabs.open'({ url, windowId, newWindow, active = false, wait = 'load', where, budgetMs = 25000 }) {
     const target = url || 'about:blank';
     const t0 = Date.now();
+    const deadline = t0 + budgetMs;
     let tab;
     if (newWindow) {
       const w = await chrome.windows.create({ url: target, focused: !!active, type: 'normal' });
@@ -272,36 +312,40 @@ const tabOps = {
         : await chrome.tabs.create({ url: target, windowId: win, active: !!active });
     }
     // Return within 10 s so the caller owns the tab even when the page is slow.
-    if (wait !== 'none' && url) tab = await waitForLoad(tab.id, 10000).catch(() => tab);
+    if (wait !== 'none' && url) tab = await waitForLoad(tab.id, Math.max(0, Math.min(10000, deadline - Date.now()))).catch(() => tab);
     // Put the content script in now, so the agent's first read does not wait for it.
     if (tab.status === 'complete') ensureInjected(tab.id).catch(() => {});
-    const chromeDownloads = await downloadsFromAddress(t0, url);
+    const chromeDownloads = await downloadsFromAddress(tab.id, t0, url, t0 + 10000, deadline);
     return { id: tab.id, windowId: tab.windowId, index: tab.index, url: tab.url || tab.pendingUrl || target, title: tab.title || '', status: tab.status, agentWindow: tab.windowId === agentWindowId, ...(chromeDownloads.length ? { chromeDownloads } : {}) };
   },
 
-  async 'tabs.close'({ id }) {
-    await getTab(id);
-    await chrome.tabs.remove(Number(id));
+  // unlessActive leaves the tab open while it is the one showing in its window, checked
+  // right before Chrome closes it, so a tab the user just selected is never taken away.
+  async 'tabs.close'({ id, unlessActive = false }) {
+    const t = await getTab(id);
+    if (unlessActive && t.active) return { active: true };
+    await chrome.tabs.remove(t.id);
     return {};
   },
 
-  async 'tabs.navigate'({ id, url, action, wait = 'load' }) {
+  async 'tabs.navigate'({ id, url, action, wait = 'load', budgetMs = 40000 }) {
     const tabId = Number(id);
     const before = await getTab(tabId);
     const t0 = Date.now();
+    const deadline = t0 + budgetMs;
     if (url) await chrome.tabs.update(tabId, { url });
     else if (action === 'back') await chrome.tabs.goBack(tabId).catch(() => { throw new Fail('NAVIGATION_FAILED', 'There is no page to go back to.'); });
     else if (action === 'forward') await chrome.tabs.goForward(tabId).catch(() => { throw new Fail('NAVIGATION_FAILED', 'There is no page to go forward to.'); });
     else if (action === 'reload') await chrome.tabs.reload(tabId);
     else throw new Fail('INVALID_ARGUMENT', 'navigate needs a url or an action of back, forward or reload.');
-    const t = wait === 'none' ? await getTab(tabId) : await waitForLoad(tabId, 30000, action === 'reload' ? null : before.url);
+    const t = wait === 'none' ? await getTab(tabId) : await waitForLoad(tabId, Math.max(0, Math.min(30000, deadline - Date.now())), action === 'reload' ? null : before.url);
     const result = { url: t.url || t.pendingUrl, title: t.title || '', status: t.status };
     if (t.status !== 'complete') result.note = 'Still loading after 30 s.';
-    const chromeDownloads = await downloadsFromAddress(t0, url);
-    if (chromeDownloads.length) return { ...result, chromeDownloads };
+    const chromeDownloads = await downloadsFromAddress(tabId, t0, url, t0 + 30000, deadline);
+    if (chromeDownloads.some(d => d.attributed)) return { ...result, chromeDownloads };
     const err = await frameError(tabId);
     if (err) throw new Fail('NAVIGATION_FAILED', err);
-    return result;
+    return { ...result, ...(chromeDownloads.length ? { chromeDownloads } : {}) };
   },
 
   async 'tabs.activate'({ id, focusWindow = true }) {
@@ -977,16 +1021,18 @@ async function evaluate({ id, expression }) {
 
 // ---------- watchers ----------
 
+// Session storage keeps watches while the worker sleeps. Chrome empties it when the
+// extension reloads or updates, so the server asks for the live list on every connection,
+// and ids are random so an id from before a reload never names a newer watch.
 const watches = new Map(); // id -> { id, tabId, until, startUrl, startTitle, fired, waiters: [] }
-let nextWatch = 1;
+const newWatchId = () => `watch-${[...crypto.getRandomValues(new Uint8Array(6))].map(b => b.toString(16).padStart(2, '0')).join('')}`;
 
 function persistWatches() {
   const plain = [...watches.values()].map(({ waiters, ...w }) => w);
-  chrome.storage.session.set({ watches: plain, nextWatch }).catch(() => {});
+  chrome.storage.session.set({ watches: plain }).catch(() => {});
 }
-chrome.storage.session.get(['watches', 'nextWatch']).then(v => {
+const watchesLoaded = chrome.storage.session.get('watches').then(v => {
   if (Array.isArray(v.watches)) for (const w of v.watches) if (!watches.has(w.id)) watches.set(w.id, { ...w, waiters: [] });
-  if (v.nextWatch > nextWatch) nextWatch = v.nextWatch;
 }).catch(() => {});
 
 function fire(w, what, extra = {}) {
@@ -1054,9 +1100,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 async function watchStart({ id, until }) {
+  await watchesLoaded;
   const t = await getTab(id);
   if (!until || typeof until !== 'object' || !Object.keys(until).length) throw new Fail('INVALID_ARGUMENT', 'A watcher needs something to wait for.');
-  const w = { id: `watch-${nextWatch++}`, tabId: t.id, until, startUrl: t.url, startTitle: t.title, fired: null, waiters: [], startedAt: Date.now() };
+  const w = { id: newWatchId(), tabId: t.id, until, startUrl: t.url, startTitle: t.title, fired: null, waiters: [], startedAt: Date.now() };
   watches.set(w.id, w);
   if (until.urlMatches && urlMatches(until.urlMatches, t.url)) fire(w, `the address already matches ${until.urlMatches}`, { url: t.url, title: t.title });
   // Under load the page may be slow to take the watcher. The wait arms it again, so the
@@ -1067,8 +1114,9 @@ async function watchStart({ id, until }) {
 }
 
 async function watchWait({ watch, timeoutMs = 40000 }) {
+  await watchesLoaded;
   const w = watches.get(watch);
-  if (!w) throw new Fail('INVALID_ARGUMENT', `No watcher ${watch}. It may have been stopped, or the browser restarted.`);
+  if (!w) throw new Fail('WATCH_NOT_FOUND', `${watch} ended, or the extension restarted since it began.`);
   const limit = Math.min(Math.max(Number(timeoutMs) || 0, 0), 50000);
   const end = Date.now() + limit;
   while (!w.fired && Date.now() < end) {
@@ -1098,6 +1146,7 @@ async function watchWait({ watch, timeoutMs = 40000 }) {
 }
 
 async function watchStop({ watch }) {
+  await watchesLoaded;
   const w = watches.get(watch);
   watches.delete(watch);
   persistWatches();
@@ -1144,6 +1193,10 @@ const OPS = {
   'watch.start': watchStart,
   'watch.wait': watchWait,
   'watch.stop': watchStop,
+  async 'watch.list'() {
+    await watchesLoaded;
+    return { watches: [...watches.values()].map(w => ({ watch: w.id, tab: w.tabId, fired: !!w.fired })) };
+  },
   'download.fetch': downloadFetch,
   'download.click': downloadClick,
   'upload.set': uploadSet,

@@ -1,6 +1,7 @@
 // Plays Chrome and the extension: starts the real native host the way Chrome does, speaks Chrome's framing to it,
 // and answers the server's ops from an in-memory set of windows and tabs.
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { serverDir, started } from './fakes.mjs';
 
@@ -47,6 +48,9 @@ export class FakeExtension {
   }
 
   stop() { this.child?.stdin.end(); this.child?.kill(); }
+  // Chrome reloading the extension: the port closes, session storage and with it every watch is emptied, and the new
+  // worker connects again under the same browser session
+  reload() { this.stop(); this.watches.clear(); return this.start(); }
   kill() { this.stop(); }
 
   tab(id) {
@@ -80,6 +84,8 @@ export class FakeExtension {
       case 'tabs.close': {
         const found = this.tab(p.id);
         if (!found) return error('TAB_NOT_FOUND', 'no tab');
+        this.beforeClose?.(p.id); // a test's user acting while the close is on its way
+        if (p.unlessActive && found.t.active) return reply({ active: true });
         found.w.tabs = found.w.tabs.filter(t => t.id !== p.id);
         this.send({ type: 'event', event: 'tab.removed', data: { tab: p.id } });
         return reply({});
@@ -113,17 +119,19 @@ export class FakeExtension {
         await this.request('file.chunk', { transfer: p.transfer, seq: 1, data: content.subarray(10).toString('base64'), last: true });
         return reply({ name: 'mission.ino', bytes: content.length, mime: 'text/plain' });
       }
-      case 'watch.start': { const w = `w${this.watches.size + 1}`; this.watches.set(w, { ...p, at: Date.now() }); return reply({ watch: w }); }
+      case 'watch.start': { const w = `watch-${randomBytes(6).toString('hex')}`; this.watches.set(w, { ...p, at: Date.now() }); return reply({ watch: w }); }
       case 'watch.wait': {
-        const fireAt = this.fireWatchAfterMs === undefined ? Infinity : this.watches.get(p.watch).at + this.fireWatchAfterMs;
+        if (!this.watches.has(p.watch)) return error('WATCH_NOT_FOUND', `${p.watch} ended, or the extension restarted since it began.`);
+        const fireAt = this.watches.get(p.watch).fired ? 0 : this.fireWatchAfterMs === undefined ? Infinity : this.watches.get(p.watch).at + this.fireWatchAfterMs;
         const wait = Math.min(p.timeoutMs, Math.max(0, fireAt - Date.now()));
         setTimeout(() => reply(Date.now() >= fireAt ? { fired: true, what: 'text appeared', url: 'https://x/', title: 'Signed in' } : { fired: false }), wait);
         return;
       }
       case 'watch.stop': this.watches.delete(p.watch); return reply({});
+      case 'watch.list': return reply({ watches: [...this.watches].map(([watch, w]) => ({ watch, tab: w.id, fired: Boolean(w.fired) })) });
       // Chrome closes the port, and after a reload starts the native host again. onReload lets a test play Chrome
       // reading the host's registration again.
-      case 'extension.reload': reply({ reloading: true }); setTimeout(() => { this.stop(); this.onReload?.(this); this.start(); }, 100); return;
+      case 'extension.reload': reply({ reloading: true }); setTimeout(() => { this.stop(); this.watches.clear(); this.onReload?.(this); this.start(); }, 100); return;
       case 'extension.uninstall': reply({ uninstalling: true }); setTimeout(() => { this.stop(); this.removed = true; }, 100); return;
       default: return error('UNSUPPORTED', `fake has no ${message.op}`);
     }

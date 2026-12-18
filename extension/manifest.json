@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Easy Browser Use",
-  "description": "Lets your AI agents read and work in the tabs of this Chrome, through the easy-browser-use tool on this computer.",
+  "description": "Lets AI agents on this computer read, click, fill in forms and download files in this profile's tabs, signed-in sites included.",
   "version": "3.0.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsF0vfBYwihtmW6yWiUx0UbsKSYJt3qVMqtfIN9c/uGWFgyo9+mvZ/xn28i/vZXLGyzqdQ9yopRBMt919k5vGS1oqIgQH2vOSYzk1a64w7Eyo7RZkHshw4l9BDD2a9/Zc2akNvGktWTN5ynZbLGnUuQCzjClBkZD8h5YGSEI29z40GSjnY1FBGG0nrjRNaQtuFf6QnCmOTKxaHuGH1ht7oQEFIJ1WCpbeHq0+6cHtZMvWVc7W5eKMvP5d7j9RXm1IANsU9h0Bk4E+avNUsZwXC5VbcA7SpP/kKPO25zhlnZwZAB0dsOrrziJKZKG+jL3EfZ8kkr8MB8J3dv+NdVK7jwIDAQAB",
   "minimum_chrome_version": "120",
