@@ -1,4 +1,4 @@
-# Maintenance contract for easy-browser-use
+# Maintaining easy-browser-use
 
 ## Ownership
 
@@ -31,7 +31,7 @@
   - `codex mcp add` rewrites the server's whole table, so set `default_tools_approval_mode` after it, editing only that table's lines.
   - The fixed key in `extension/manifest.json` determines the extension id. Keep `extension/extension-id.txt` and the host's `allowed_origins` in sync with that key.
 - `server/update.mjs` runs only in a server started from the installed copy. It looks up `main`'s latest commit through the GitHub API and reads the version and the archive from that one commit. It never installs an older or equal version, nor an archive that holds another version than the one read, and runs the new copy's own `install --update` once nothing is under way. A version whose install failed waits for the next regular check. A failure goes in `update.json`, which `status` and `check` report. A failed install stays there until an install passes, so a check that finds the installed version current never clears it. Tests point it at a local server through `EBU_UPDATE_SOURCE` and leave it off elsewhere with `EBU_UPDATE=off`.
-- `extension/` runs in the everyday Chrome profile. Use content scripts and ordinary Manifest V3 APIs. Leeor requires no debugger bar. Get Leeor's agreement before adding the `debugger` permission.
+- `extension/` runs in the everyday Chrome profile. Use content scripts and ordinary Manifest V3 APIs. Never add the `debugger` permission: Chrome shows its debugging bar to the user whenever an extension attaches the debugger.
 - `BUILD` is set by hand to the same value in `extension/background.js` and `extension/content.js`, and goes up with every change to any extension file. Setup and `status` compare it with what Chrome reports to tell whether Chrome runs the installed files.
 - `extension/background.js` keeps the service worker alive through a native messaging port and reconnects when it closes. `extension.reload` and `extension.uninstall` serve setup. A self uninstall needs no `management` permission. It handles server requests and reports changes to tabs, windows, downloads and watches. Keep tab bar order within each window. By default, open agents' tabs without taking focus from the user. Keep any detail about where tabs open in the `open_tab` description in `server/messages.mjs`.
 - `extension/content.js` keeps element references in each frame's isolated world so they survive worker and server restarts. When an element is replaced, match it again by role and name or return a stale reference error. Avoid page timers because Chrome throttles background tabs.
