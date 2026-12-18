@@ -12,22 +12,40 @@ namespace EasyBrowserUse.Helper
     {
         const int SettleMs = 900;
         const int RecentMs = 5000;
+        const int ReadMs = 4000;
+        // Chrome can ask Windows to verify the user (Windows Hello) after a login is chosen. Its
+        // prompt is waited for this long before the choice is reported as made.
+        const int VerifyWaitMs = 1500;
+        const string NotChosen = "No saved login was chosen.";
 
-        static bool AccountMatches(string row, string account)
-        {
-            var c = StringComparison.OrdinalIgnoreCase;
-            var first = FirstLine(row);
-            if (string.Equals(row.Trim(), account, c) || string.Equals(first, account, c)) return true;
-            // Chrome's own label around the account, compared whole: "Password for <account>"
-            const string label = "Password for ";
-            return first.StartsWith(label, c) && string.Equals(first.Substring(label.Length).Trim(), account, c);
-        }
+        // A row of Chrome's list. Chrome exposes a row and the content inside it as two list items,
+        // so the inner one is part of the row: its name is another name for it and its selection is
+        // the row's.
         sealed class Row
         {
             public AutomationElement Element;
-            public string Name;
+            public readonly List<AutomationElement> Parts = new List<AutomationElement>();
+            public string Name = "";
+            public readonly List<string> Names = new List<string>();
             public bool Selected;
-            public string Place;   // where the row sits, so two rows with one name stay two
+            public string Place = "";  // where the row sits, so two rows with one name stay two
+            public bool Login;         // above the list's first separator, where Chrome puts saved logins
+            public bool Same(Row other) { return other != null && Place == other.Place && Name == other.Name; }
+        }
+
+        // The account matches a whole row name, its first line, or one of its words, compared whole
+        // and without regard to case, so it holds in any language Chrome labels the row in
+        static bool AccountMatches(Row row, string account)
+        {
+            var c = StringComparison.OrdinalIgnoreCase;
+            var a = account.Trim();
+            foreach (var name in row.Names)
+            {
+                if (string.Equals(name.Trim(), a, c) || string.Equals(FirstLine(name), a, c)) return true;
+                foreach (var word in name.Split(new[] { ' ', '\t', '\r', '\n', ',', ';', '"', '\'', '(', ')', '<', '>', '\u00a0' }, StringSplitOptions.RemoveEmptyEntries))
+                    if (string.Equals(word.TrimEnd('.'), a, c)) return true;
+            }
+            return false;
         }
 
         public static object Pick(Dictionary<string, object> req, Watcher watcher)
@@ -35,66 +53,63 @@ namespace EasyBrowserUse.Helper
             IntPtr browser = Target.Browser(req, true);
             string account = Program.Str(req, "account", null);
             int openWait = (int)Program.Long(req, "openWaitMs", 2500);
-            int timeout = (int)Program.Long(req, "timeoutMs", 4000);
             bool restore = Program.Bool(req, "restoreFocus", true);
             var result = new Dictionary<string, object>();
             result["window"] = Windows.Describe(browser);
-            IntPtr previous = IntPtr.Zero;
-            bool wasMinimized = Native.IsIconic(browser);
-            bool movedIt = false;
+            var lease = new FocusLease(browser);
             var started = Program.NowMs();
             if (!(req.ContainsKey("field") && req["field"] is Dictionary<string, object>))
                 throw new HelperError("INVALID_ARGUMENT", "saved_login.pick needs field, the field's rect from page.rect");
-            // A minimized window has no page on screen and no list open, so it is placed after it comes forward
-            int[] point = Native.IsIconic(browser) ? null : FieldPoint(req, browser);
+            // A minimized window has no page on screen and no list open, so it is placed after it
+            // comes forward. A list already open is only looked for here, never clicked, so a place
+            // estimated while the page window is hidden is good enough to find it.
+            PagePoint point = lease.WasMinimized ? null : PagePoint.Of(req, "field", browser, true, true);
 
             try
             {
                 // A list already open is taken only when it opened in the last few seconds, which is
                 // the extension having just focused the field. Otherwise the helper clicks the field
                 // itself and takes only a list that opens after that click.
-                var popup = point == null ? null : FindList(watcher, browser, timeout, 300, started - RecentMs, point);
+                var popup = point == null ? null : FindList(watcher, browser, 300, started - RecentMs, point);
                 if (popup == null)
                 {
-                    previous = Native.GetForegroundWindow();
-                    bool moved = Focus.Forward(browser);
+                    bool moved = lease.Bring(NotChosen);
                     result["broughtForward"] = moved;
-                    movedIt = movedIt || moved;
-                    if (!moved) previous = IntPtr.Zero;
-                    // A window that was minimized has moved, so place the field again
-                    point = FieldPoint(req, browser);
+                    // A window that was minimized has moved, so place the field again, in the page as measured
+                    point = PagePoint.Of(req, "field", browser, true, false);
+                    Input.WaitReady(browser, point, moved || lease.WasMinimized, 1500, NotChosen);
                     var clickedAt = Program.NowMs();
-                    Input.ClickAt(browser, point[0], point[1]);
+                    Input.ClickAt(browser, point, 1, NotChosen);
                     result["clickedField"] = true;
-                    popup = FindList(watcher, browser, timeout, openWait, clickedAt, point);
-                    if (popup == null && Native.GetForegroundWindow() == browser && Input.PageAt(browser, point[0], point[1]))
+                    popup = FindList(watcher, browser, openWait, clickedAt, point);
+                    if (popup == null && Native.GetForegroundWindow() == browser && Input.PageAt(browser, point))
                     {
                         // Chrome also opens the list on the down arrow in the field just clicked
                         Keys(browser, Input.VK_DOWN);
                         result["pressedDown"] = true;
-                        popup = FindList(watcher, browser, timeout, openWait, clickedAt, point);
+                        popup = FindList(watcher, browser, openWait, clickedAt, point);
                     }
                     if (popup == null)
                     {
                         // Say where Chrome's lists were, if any, so a list in the wrong place shows up
                         var near = watcher.Snapshot().Where(x => x.Kind == "bubble" && x.Browser == browser).Select(x => (object)Native.Rect(x.Hwnd)).ToList();
-                        if (near.Count > 0) result["listsSeenAt"] = near;
-                    }
-                    if (popup == null)
                         throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome showed no saved-login list for the field. Chrome may have no saved login for this site, the field may not be a sign-in field, or another window took the front.")
-                            .With("foreground", Focus.Describe(Native.GetForegroundWindow())).With("clickedAt", new[] { point[0], point[1] })
-                            .With("field", new[] { point[2], point[3], point[5] - point[2], point[4] - point[3] }).With("listsSeenAt", result.ContainsKey("listsSeenAt") ? result["listsSeenAt"] : null);
+                            .With("foreground", Focus.Describe(Native.GetForegroundWindow())).With("clickedAt", new[] { point.X, point.Y })
+                            .With("field", new[] { point.Left, point.Top, point.Right - point.Left, point.Bottom - point.Top }).With("listsSeenAt", near.Count > 0 ? near : null);
+                    }
                 }
                 result["listId"] = popup.Hwnd.ToInt64();
 
-                var rows = Rows(popup.Hwnd, timeout);
+                var rows = Rows(popup.Hwnd);
                 var names = rows.Select(r => r.Name).Distinct().ToList();
                 result["shown"] = names;
-                var choices = rows.Where(r => !IsManageRow(r.Name)).ToList();
+                // Only a row above the list's first separator is a saved login. Chrome's commands, such
+                // as managing passwords, sit below it, or alone in a list with no separator at all.
+                var logins = rows.Where(r => r.Login).ToList();
                 List<Row> hits;
                 if (string.IsNullOrEmpty(account))
                 {
-                    hits = DistinctByName(choices);
+                    hits = logins;
                     if (hits.Count != 1)
                         throw new HelperError(hits.Count == 0 ? "SAVED_LOGIN_NOT_FOUND" : "SAVED_LOGIN_AMBIGUOUS",
                             hits.Count == 0 ? "Chrome's list offers no saved login" : "Chrome's list offers " + hits.Count + " saved logins. Name the account.")
@@ -102,9 +117,7 @@ namespace EasyBrowserUse.Helper
                 }
                 else
                 {
-                    // The account must match exactly: the whole row, its first line, or its last word
-                    // (Chrome names a row "Password for <account>" in English)
-                    hits = DistinctByName(choices.Where(r => AccountMatches(r.Name, account)).ToList());
+                    hits = logins.Where(r => AccountMatches(r, account)).ToList();
                     if (hits.Count == 0)
                         throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome's list has no saved login for '" + account + "'").With("shown", names);
                     if (hits.Count > 1)
@@ -117,41 +130,36 @@ namespace EasyBrowserUse.Helper
                 // Chrome ignores a choice made in the first moments after its list opens, a guard
                 // against clicks meant for the page, so let the list settle first
                 var age = Program.NowMs() - popup.FirstSeen;
-                if (age < SettleMs) Thread.Sleep((int)(SettleMs - age));
+                if (age < SettleMs) Thread.Sleep((int)Math.Min(SettleMs - age, Due.Ms(SettleMs, NotChosen)));
 
                 // First try UI Automation, which needs neither focus nor input
-                string how = TryInvoke(target, timeout);
+                string how = TryInvoke(target);
                 if (how == null) result["invokeProblem"] = "Chrome's row could not be chosen through UI Automation";
-                if (how != null && FileDialogs.WaitGone(popup.Hwnd, 1200))
+                if (how != null && FileDialogs.WaitGone(popup.Hwnd, Math.Min(1200, Due.Left)))
                 {
                     result["method"] = how;
+                    Verified(result);
                     return result;
                 }
 
                 // Otherwise walk the list with the arrow keys, which Chrome takes only in front
-                if (previous == IntPtr.Zero)
-                {
-                    var prev = Native.GetForegroundWindow();
-                    bool moved = Focus.Forward(browser);
-                    result["broughtForward"] = moved;
-                    movedIt = movedIt || moved;
-                    if (moved) previous = prev;
-                }
+                if (!result.ContainsKey("broughtForward")) result["broughtForward"] = lease.Bring(NotChosen);
                 for (int step = 0; step < 30; step++)
                 {
                     if (!Native.IsWindowVisible(popup.Hwnd))
                         throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome closed its list before a login was chosen, so no key was sent. Try again.");
-                    var now = Rows(popup.Hwnd, timeout);
+                    var now = Rows(popup.Hwnd);
                     var sel = now.FirstOrDefault(r => r.Selected);
                     // Reading the rows takes a moment, so check again that the list is still there
                     if (!Native.IsWindowVisible(popup.Hwnd))
                         throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome closed its list before a login was chosen, so no key was sent. Try again.");
-                    if (sel != null && sel.Name == target.Name)
+                    if (target.Same(sel))
                     {
                         Keys(browser, Input.VK_RETURN);
-                        if (!FileDialogs.WaitGone(popup.Hwnd, 1500))
-                            throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome's list stayed open after choosing '" + result["picked"] + "'");
+                        if (!FileDialogs.WaitGone(popup.Hwnd, Math.Min(1500, Due.Left)))
+                            throw new HelperError("TIMEOUT", "Enter was pressed on '" + result["picked"] + "', but Chrome's list stayed open, so whether Chrome took the login is unknown.").With("outcomeUnknown", true);
                         result["method"] = "keys";
+                        Verified(result);
                         return result;
                     }
                     Keys(browser, Input.VK_DOWN);
@@ -161,23 +169,33 @@ namespace EasyBrowserUse.Helper
             }
             finally
             {
-                if (restore) Focus.PutBack(browser, wasMinimized, previous, movedIt, result);
+                if (restore) lease.Release(result);
+            }
+        }
+
+        // Chrome took the login. When it now asks Windows to verify the user, the login is not filled
+        // until the user answers, so that is reported instead of a choice made.
+        static void Verified(Dictionary<string, object> result)
+        {
+            var until = Environment.TickCount + Math.Min(VerifyWaitMs, Due.Left);
+            while (true)
+            {
+                var prompt = Program.OpenUserOnlyPrompt();
+                if (prompt != null)
+                    throw Program.UserOnly(prompt, "Chrome took the saved login '" + result["picked"] + "' from its list, and Windows now asks the user to confirm before Chrome fills it. The prompt was left in front.")
+                        .With("picked", result["picked"]);
+                if (Environment.TickCount >= until) return;
+                Thread.Sleep(150);
             }
         }
 
         // A key goes only to the window in front, so check that first, every time
         static void Keys(IntPtr browser, ushort vk)
         {
+            Due.Before("No key was sent, so " + NotChosen.ToLowerInvariant());
             if (Native.GetForegroundWindow() != browser)
                 throw new HelperError("NO_FOCUS", "Another window came to the front, so no key was sent").With("foreground", Focus.Describe(Native.GetForegroundWindow()));
             Native.Key(vk);
-        }
-
-        static bool IsManageRow(string name)
-        {
-            var n = name.ToLowerInvariant();
-            return n.StartsWith("manage ") || n.StartsWith("use a passkey") || n.StartsWith("show all saved") ||
-                n.StartsWith("suggest strong password") || n.StartsWith("use password for") || n.StartsWith("generate");
         }
 
         static string FirstLine(string s)
@@ -186,25 +204,16 @@ namespace EasyBrowserUse.Helper
             return (i < 0 ? s : s.Substring(0, i)).Trim();
         }
 
-        static List<Row> DistinctByName(List<Row> rows)
-        {
-            // The same row can appear twice in Chrome's tree, at one place. Rows at different places
-            // are different rows, even with one name.
-            var seen = new HashSet<string>(); var list = new List<Row>();
-            foreach (var r in rows) if (seen.Add(r.Name + "|" + r.Place)) list.Add(r);
-            return list;
-        }
-
         // Chrome's list is a popup owned by the browser window that holds a List with rows, first
         // seen no earlier than notBefore
-        static Seen FindList(Watcher watcher, IntPtr browser, int timeout, int waitMs, long notBefore, int[] field)
+        static Seen FindList(Watcher watcher, IntPtr browser, int waitMs, long notBefore, PagePoint field)
         {
-            var until = Environment.TickCount + waitMs;
+            var until = Environment.TickCount + Math.Min(waitMs, Due.Left);
             while (true)
             {
                 foreach (var s in watcher.Snapshot().Where(x => x.Kind == "bubble" && x.Browser == browser && x.FirstSeen >= notBefore && AtField(x.Hwnd, field)))
                 {
-                    try { if (Rows(s.Hwnd, timeout).Count > 0) return s; } catch (HelperError) { }
+                    try { if (Rows(s.Hwnd).Count > 0) return s; } catch (HelperError e) { if (e.Code == "EXPIRED") throw; }
                 }
                 if (Environment.TickCount >= until) return null;
                 Thread.Sleep(100);
@@ -212,82 +221,90 @@ namespace EasyBrowserUse.Helper
         }
 
         // Chrome opens its list right under the field, or above it near the bottom of the screen,
-        // starting near the field's left edge
-        static bool AtField(IntPtr popup, int[] field)
+        // starting somewhere along the field, not always at its left edge
+        static bool AtField(IntPtr popup, PagePoint field)
         {
-            // field holds the click point, then the field's left, top, bottom and right on screen.
-            // Chrome starts its list somewhere along the field, not always at its left edge.
             var r = Native.Rect(popup);
-            bool across = r[0] >= field[2] - 40 && r[0] <= field[5];
-            bool below = r[1] >= field[4] - 12 && r[1] <= field[4] + 40;
-            bool above = r[1] + r[3] <= field[3] + 12 && r[1] + r[3] >= field[3] - 40;
+            bool across = r[0] >= field.Left - 40 && r[0] <= field.Right;
+            bool below = r[1] >= field.Bottom - 12 && r[1] <= field.Bottom + 40;
+            bool above = r[1] + r[3] <= field.Top + 12 && r[1] + r[3] >= field.Top - 40;
             return across && (below || above);
         }
 
-        static List<Row> Rows(IntPtr popup, int timeout)
+        // The rows of Chrome's list, in the order Chrome shows them, read from the list in its own popup
+        // window only. Chrome lists the logins it offers first, and its commands after a separator, so
+        // a row counts as a login only when a separator follows it. With no separator there is no login.
+        static List<Row> Rows(IntPtr popup)
         {
-            return Bounded.Run("Reading Chrome's saved-login list", timeout, () =>
+            return Bounded.Run("Reading Chrome's saved-login list", Due.Ms(ReadMs, NotChosen), () =>
             {
-                var list = new List<Row>();
-                if (Windows.IsBrowser(popup)) return list;
+                var rows = new List<Row>();
+                if (Windows.IsBrowser(popup)) return rows;
                 var root = AutomationElement.FromHandle(popup);
                 var box = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List));
-                if (box == null) return list;
-                foreach (var e in Uia.Walk(box, 200))
+                if (box == null) return rows;
+                var walker = TreeWalker.ControlViewWalker;
+                int seen = 0;
+                bool separated = false;
+                Action<AutomationElement, Row> visit = null;
+                visit = (parent, owner) =>
                 {
-                    var c = e.Current;
-                    if (c.ControlType != ControlType.ListItem) continue;
-                    if (string.IsNullOrEmpty(c.Name)) continue;
-                    object p; bool selected = false;
-                    if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) selected = ((SelectionItemPattern)p).Current.IsSelected;
-                    var b = c.BoundingRectangle;
-                    list.Add(new Row { Element = e, Name = c.Name, Selected = selected, Place = b.IsEmpty ? "" : ((int)b.X) + "," + ((int)b.Y) });
+                    for (var e = walker.GetFirstChild(parent); e != null && seen < 200; e = walker.GetNextSibling(e))
+                    {
+                        seen++;
+                        var c = e.Current;
+                        var row = owner;
+                        if (c.ControlType == ControlType.Separator && owner == null) { separated = true; continue; }
+                        if (c.ControlType == ControlType.ListItem)
+                        {
+                            object p; bool selected = false;
+                            if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) selected = ((SelectionItemPattern)p).Current.IsSelected;
+                            if (row == null)
+                            {
+                                var b = c.BoundingRectangle;
+                                row = new Row { Element = e, Login = !separated, Place = b.IsEmpty ? "" : ((int)b.X) + "," + ((int)b.Y) };
+                                rows.Add(row);
+                            }
+                            else row.Parts.Add(e);
+                            if (!string.IsNullOrEmpty(c.Name)) { row.Names.Add(c.Name); if (row.Name.Length == 0) row.Name = c.Name; }
+                            row.Selected = row.Selected || selected;
+                        }
+                        visit(e, row);
+                    }
+                };
+                visit(box, null);
+                if (!separated) foreach (var r in rows) r.Login = false;
+                // The same row can show up twice in Chrome's tree, at one place
+                var list = new List<Row>();
+                foreach (var r in rows.Where(r => r.Name.Length > 0))
+                {
+                    var twin = list.FirstOrDefault(x => x.Place.Length > 0 && x.Place == r.Place);
+                    if (twin == null) { list.Add(r); continue; }
+                    twin.Names.AddRange(r.Names); twin.Parts.Add(r.Element); twin.Parts.AddRange(r.Parts);
+                    twin.Selected = twin.Selected || r.Selected; twin.Login = twin.Login && r.Login;
                 }
                 return list;
             });
         }
 
-        static string TryInvoke(Row row, int timeout)
+        // Chooses the row itself, or the content inside it, through UI Automation
+        static string TryInvoke(Row row)
         {
+            Due.Before(NotChosen);
             try
             {
-                return Bounded.Act("Choosing in Chrome's saved-login list", timeout, () =>
+                return Bounded.Act("Choosing in Chrome's saved-login list", Due.Ms(ReadMs, NotChosen), () =>
                 {
-                    object p;
-                    if (row.Element.TryGetCurrentPattern(InvokePattern.Pattern, out p)) { ((InvokePattern)p).Invoke(); return "invoke"; }
+                    foreach (var e in new[] { row.Element }.Concat(row.Parts))
+                    {
+                        object p;
+                        if (e.TryGetCurrentPattern(InvokePattern.Pattern, out p)) { ((InvokePattern)p).Invoke(); return "invoke"; }
+                    }
                     return (string)null;
                 });
             }
-            catch (HelperError e) { if (e.Code == "TIMEOUT") throw; return null; }
+            catch (HelperError e) { if (e.Code == "TIMEOUT" || e.Code == "EXPIRED") throw; return null; }
             catch (ElementNotAvailableException) { return null; }
-        }
-
-        // The field's centre on screen, from the page.rect the extension gives: field {x, y, width,
-        // height, devicePixelRatio} in CSS pixels of the viewport. The viewport's place on screen is
-        // the page area Chrome draws into, read from the window itself.
-        static int[] FieldPoint(Dictionary<string, object> req, IntPtr browser) { return PagePoint(req, "field", browser, true); }
-
-        // A point on screen inside an element whose rect in CSS pixels of the viewport the extension
-        // gave: its centre, or near its left edge for a text field
-        public static int[] PagePoint(Dictionary<string, object> req, string key, IntPtr browser, bool nearLeft)
-        {
-            object f;
-            if (!req.TryGetValue(key, out f) || !(f is Dictionary<string, object>)) return null;
-            var field = (Dictionary<string, object>)f;
-            if (!field.ContainsKey("x") || !field.ContainsKey("y"))
-                throw new HelperError("INVALID_ARGUMENT", key + " needs x and y, from page.rect");
-            double x = Convert.ToDouble(field["x"]), y = Convert.ToDouble(field["y"]);
-            double w = field.ContainsKey("width") ? Convert.ToDouble(field["width"]) : 0;
-            double h = field.ContainsKey("height") ? Convert.ToDouble(field["height"]) : 0;
-            double dpr = field.ContainsKey("devicePixelRatio") ? Convert.ToDouble(field["devicePixelRatio"]) : 1;
-            var page = Input.PageArea(browser, field.ContainsKey("viewport") ? field["viewport"] as Dictionary<string, object> : null, dpr);
-            if (page == null) throw new HelperError("NO_WINDOW", "Chrome's page area was not found in its window");
-            // A little in from the left edge, where a field's own buttons never sit
-            int sx = page[0] + (int)Math.Round((x + (nearLeft ? Math.Min(w / 2, 24) : w / 2)) * dpr);
-            int sy = page[1] + (int)Math.Round((y + h / 2) * dpr);
-            if (sx < page[0] || sy < page[1] || sx >= page[0] + page[2] || sy >= page[1] + page[3])
-                throw new HelperError("NOT_INTERACTABLE", "The element is outside the visible page. Scroll it into view first.");
-            return new[] { sx, sy, page[0] + (int)Math.Round(x * dpr), page[1] + (int)Math.Round(y * dpr), page[1] + (int)Math.Round((y + h) * dpr), page[0] + (int)Math.Round((x + w) * dpr) };
         }
 
         // For diagnosis: every element of a Chrome popup with its role, name and patterns
@@ -310,12 +327,56 @@ namespace EasyBrowserUse.Helper
                     if (!r.IsEmpty) d["rect"] = new[] { (int)r.X, (int)r.Y, (int)r.Width, (int)r.Height };
                     object p;
                     if (e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) d["selected"] = ((SelectionItemPattern)p).Current.IsSelected;
+                    var parent = TreeWalker.ControlViewWalker.GetParent(e);
+                    if (parent != null) d["parent"] = parent.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
                     list.Add(d);
                 }
                 var o = new Dictionary<string, object>(); o["elements"] = list;
                 return (object)o;
             });
         }
+    }
+
+    // A point inside an element on the page, on screen and in CSS pixels of the viewport, placed
+    // from the rect the extension gave: { x, y, width, height, devicePixelRatio, viewport }
+    sealed class PagePoint
+    {
+        public int X, Y;                       // the point on screen
+        public double CssX, CssY;              // the same point in CSS pixels of the viewport
+        public int Left, Top, Right, Bottom;   // the element's edges on screen
+        public int[] Area;                     // the page area on screen the point was placed in
+        public bool Measured;                  // placed in Chrome's own page window, not estimated
+
+        // The element's centre, or near its left edge for a text field, where a field's own buttons
+        // never sit. A point to click needs a measured page area. allowEstimate is for finding
+        // something near the element only.
+        public static PagePoint Of(Dictionary<string, object> req, string key, IntPtr browser, bool nearLeft, bool allowEstimate)
+        {
+            object f;
+            if (!req.TryGetValue(key, out f) || !(f is Dictionary<string, object>))
+                throw new HelperError("INVALID_ARGUMENT", key + " is the element's rect from page.rect");
+            var field = (Dictionary<string, object>)f;
+            if (!field.ContainsKey("x") || !field.ContainsKey("y") || !(field.ContainsKey("viewport") && field["viewport"] is Dictionary<string, object>))
+                throw new HelperError("INVALID_ARGUMENT", key + " needs x, y and viewport, from page.rect");
+            double x = Convert.ToDouble(field["x"]), y = Convert.ToDouble(field["y"]);
+            double w = field.ContainsKey("width") ? Convert.ToDouble(field["width"]) : 0;
+            double h = field.ContainsKey("height") ? Convert.ToDouble(field["height"]) : 0;
+            double dpr = field.ContainsKey("devicePixelRatio") ? Convert.ToDouble(field["devicePixelRatio"]) : 1;
+            bool measured;
+            var page = Input.PageArea(browser, (Dictionary<string, object>)field["viewport"], dpr, allowEstimate, out measured);
+            var p = new PagePoint { Area = page, Measured = measured };
+            p.CssX = x + (nearLeft ? Math.Min(w / 2, 24) : w / 2);
+            p.CssY = y + h / 2;
+            p.X = page[0] + (int)Math.Round(p.CssX * dpr);
+            p.Y = page[1] + (int)Math.Round(p.CssY * dpr);
+            p.Left = page[0] + (int)Math.Round(x * dpr); p.Right = page[0] + (int)Math.Round((x + w) * dpr);
+            p.Top = page[1] + (int)Math.Round(y * dpr); p.Bottom = page[1] + (int)Math.Round((y + h) * dpr);
+            if (!p.Inside(page))
+                throw new HelperError("NOT_INTERACTABLE", "The element is outside the visible page. Scroll it into view first.");
+            return p;
+        }
+
+        public bool Inside(int[] area) { return X >= area[0] && Y >= area[1] && X < area[0] + area[2] && Y < area[1] + area[3]; }
     }
 
     // A real click on the page, for the rare element that ignores the extension's own click: the
@@ -331,33 +392,27 @@ namespace EasyBrowserUse.Helper
             bool restore = Program.Bool(req, "restoreFocus", true);
             if (!(req.ContainsKey("target") && req["target"] is Dictionary<string, object>))
                 throw new HelperError("INVALID_ARGUMENT", "input.click needs target, the element's rect from page.rect");
-            int[] point = null;
+            const string notDone = "No click was sent.";
             var result = new Dictionary<string, object>();
-            IntPtr previous = Native.GetForegroundWindow();
-            bool wasMinimized = Native.IsIconic(browser);
-            bool moved = false;
+            var lease = new FocusLease(browser);
             try
             {
-                moved = Focus.Forward(browser);
+                bool moved = lease.Bring(notDone);
                 result["broughtForward"] = moved;
                 // Placed after the window is in front, since a minimized window moves when restored
-                point = SavedLogin.PagePoint(req, "target", browser, false);
-                // A window that just came forward or was restored is not ready for input at once: Chrome shows its
-                // page area a moment later and only then paints it. Wait until Chrome is in front with its page at the
-                // point on two checks in a row, then give it time to paint, before the mouse goes down.
-                result["settledMs"] = Input.WaitReady(browser, point[0], point[1], moved || wasMinimized, 1500);
-                int done = Input.ClickAt(browser, point[0], point[1], count);
+                var point = PagePoint.Of(req, "target", browser, false, false);
+                result["settledMs"] = Input.WaitReady(browser, point, moved || lease.WasMinimized, 1500, notDone);
+                int done = Input.ClickAt(browser, point, count, notDone);
                 result["clicked"] = true;
                 result["clicks"] = done;
-                result["point"] = new[] { point[0], point[1] };
+                result["point"] = new[] { point.X, point.Y };
                 result["at"] = result["point"];
                 result["window"] = Windows.Describe(browser);
                 return result;
             }
             finally
             {
-                // restoredFocus is true when focus went back to the window that was in front
-                if (restore) Focus.PutBack(browser, wasMinimized, previous, moved, result);
+                if (restore) lease.Release(result);
             }
         }
     }
@@ -365,122 +420,152 @@ namespace EasyBrowserUse.Helper
     static class Input
     {
         public const ushort VK_DOWN = 0x28, VK_RETURN = 0x0D;
+        const string PageClass = "Chrome_RenderWidgetHostHWND";
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, IntPtr extra);
-        public struct POINT { public int X, Y; }
-
-        // True when the window at that point is the page area of that browser window
-        public static bool PageAt(IntPtr browser, int x, int y)
-        {
-            var under = WindowFromPoint(new POINT { X = x, Y = y });
-            // Chrome may answer for its page area with the browser window itself or with a child.
-            // Its own popups, such as the address bar's list, are separate windows and fail this.
-            return under == browser || (Windows.Root(under) == browser &&
-                (Native.Class(under) == "Chrome_RenderWidgetHostHWND" || Native.Class(under) == "Intermediate D3D Window"));
-        }
-
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Native.RECT r);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+        public struct POINT { public int X, Y; }
 
-        // Chrome hides its page window while the browser window is covered, and shows it again a
-        // moment after it comes forward. Wait up to a second for it. Failing that, the page sits at
-        // the bottom of the window's client area, viewport wide and high, which the extension knows.
-        public static int[] PageArea(IntPtr browser, Dictionary<string, object> viewport, double dpr)
+        // True when the window at the point is Chrome's page in that browser window, inside the page
+        // area the point was placed in. Chrome may answer for its page with the browser window itself
+        // or with a child of it. Its toolbars lie outside the page area, and its own popups, such as
+        // the address bar's list, are separate windows, so both fail this.
+        public static bool PageAt(IntPtr browser, PagePoint p)
         {
-            var until = Environment.TickCount + 1000;
+            if (!p.Inside(p.Area)) return false;
+            var under = WindowFromPoint(new POINT { X = p.X, Y = p.Y });
+            if (under == IntPtr.Zero || Native.GetAncestor(under, Native.GA_ROOT) != browser) return false;
+            var cls = Native.Class(under);
+            return under == browser || cls == PageClass || cls == "Intermediate D3D Window";
+        }
+
+        // Chrome's page window for this tab: the visible page window whose size is the viewport's.
+        // Chrome hides it while the browser window is covered and shows it again a moment after the
+        // window comes forward, so it is waited for. With allowEstimate, a page window that stays
+        // hidden is estimated at the bottom of the client area instead, viewport wide and high.
+        // Without, a page area that cannot be measured stops the step.
+        public static int[] PageArea(IntPtr browser, Dictionary<string, object> viewport, double dpr, bool allowEstimate, out bool measured)
+        {
+            if (!viewport.ContainsKey("width") || !viewport.ContainsKey("height"))
+                throw new HelperError("INVALID_ARGUMENT", "viewport needs width and height, from page.rect");
+            int w = (int)Math.Round(Convert.ToDouble(viewport["width"]) * dpr), hgt = (int)Math.Round(Convert.ToDouble(viewport["height"]) * dpr);
+            var until = Environment.TickCount + Math.Min(1000, Due.Left);
             while (true)
             {
-                var r = PageArea(browser);
-                if (r != null) return r;
+                var r = MeasuredArea(browser, w, hgt, dpr);
+                if (r != null) { measured = true; return r; }
                 if (Environment.TickCount >= until) break;
                 Thread.Sleep(50);
             }
-            if (viewport == null || !viewport.ContainsKey("width") || !viewport.ContainsKey("height")) return null;
-            Native.RECT c; if (!GetClientRect(browser, out c)) return null;
+            measured = false;
+            if (!allowEstimate)
+                throw new HelperError("NOT_VISIBLE", "Chrome's page window for this tab was not found on screen at the tab's size, so where the element is on screen is uncertain.");
+            Native.RECT c; if (!GetClientRect(browser, out c)) throw new HelperError("NO_WINDOW", "Chrome's page area was not found in its window");
             var o = new POINT { X = 0, Y = 0 }; ClientToScreen(browser, ref o);
-            int w = (int)Math.Round(Convert.ToDouble(viewport["width"]) * dpr), hgt = (int)Math.Round(Convert.ToDouble(viewport["height"]) * dpr);
             int left = o.X + Math.Max(0, (c.Right - w) / 2), top = o.Y + c.Bottom - hgt;
-            if (w <= 0 || hgt <= 0 || top < o.Y) return null;
+            if (w <= 0 || hgt <= 0 || top < o.Y) throw new HelperError("NO_WINDOW", "Chrome's page area was not found in its window");
             return new[] { left, top, w, hgt };
         }
 
-        // The page area is the largest visible Chrome_RenderWidgetHostHWND inside the window
-        public static int[] PageArea(IntPtr browser)
+        // The one visible page window of this size. Null when there is none. Two of that size, as in
+        // a split view, leave which one shows the tab uncertain, which stops the step.
+        static int[] MeasuredArea(IntPtr browser, int w, int h, double dpr)
         {
-            int[] best = null;
+            int slack = (int)Math.Max(3, Math.Ceiling(2 * dpr));
+            var hits = new List<int[]>();
             foreach (var c in Native.Children(browser))
             {
-                if (Native.Class(c) != "Chrome_RenderWidgetHostHWND" || !Native.IsWindowVisible(c)) continue;
+                if (Native.Class(c) != PageClass || !Native.IsWindowVisible(c)) continue;
                 var r = Native.Rect(c);
-                if (best == null || r[2] * r[3] > best[2] * best[3]) best = r;
+                if (Math.Abs(r[2] - w) <= slack && Math.Abs(r[3] - h) <= slack) hits.Add(r);
             }
-            return best;
+            if (hits.Count > 1)
+                throw new HelperError("NOT_VISIBLE", "Chrome shows " + hits.Count + " pages of this tab's size in the window, so which one is the tab is uncertain.");
+            return hits.Count == 1 ? hits[0] : null;
         }
 
-        // One left click at a screen point, which must land inside the given window. The pointer
-        // goes back where it was.
-        public static void ClickAt(IntPtr browser, int x, int y) { ClickAt(browser, x, y, 1); }
-
-
-        // Returns how many clicks went out. Before each one the window in front, the pointer and
-        // what is under it are checked again, and a second click that fails the check is not sent.
-        // Waits up to limitMs for the browser window to be in front with its page area at (x, y), seen twice 50 ms
-        // apart, then 200 ms more when the window has just come forward, so the page has painted and takes input.
-        // Returns the milliseconds waited. ClickAt checks again and refuses if the window still is not ready.
-        public static int WaitReady(IntPtr browser, int x, int y, bool justMoved, int limitMs)
+        // Waits up to limitMs for the browser window to be in front with its page at the point, seen
+        // twice 50 ms apart, then 200 ms more when the window has just come forward, so the page has
+        // painted and takes input. Returns the milliseconds waited. A window never seen ready stops
+        // the step.
+        public static int WaitReady(IntPtr browser, PagePoint p, bool justMoved, int limitMs, string notDone)
         {
             var started = Environment.TickCount;
+            var limit = Due.Ms(limitMs, notDone);
             int seen = 0;
-            while (Environment.TickCount - started < limitMs)
+            while (seen < 2 && Environment.TickCount - started < limit)
             {
-                if (Native.GetForegroundWindow() == browser && PageAt(browser, x, y)) { if (++seen >= 2) break; }
+                if (Native.GetForegroundWindow() == browser && PageAt(browser, p)) seen++;
                 else seen = 0;
-                Thread.Sleep(50);
+                if (seen < 2) Thread.Sleep(50);
             }
-            if (justMoved) Thread.Sleep(200);
+            if (seen < 2)
+                throw new HelperError("NO_FOCUS", "Chrome did not show its page in front at the element within " + limit + " ms. " + notDone)
+                    .With("foreground", Focus.Describe(Native.GetForegroundWindow()));
+            if (justMoved) Thread.Sleep(Math.Min(200, Due.Left));
             return Environment.TickCount - started;
         }
 
-        public static int ClickAt(IntPtr browser, int x, int y, int count)
+        // Chrome in front, its page at the point, and the page area where it was measured
+        static void CheckNative(IntPtr browser, PagePoint p, string what, string notDone)
         {
-            if (!PageAt(browser, x, y))
-                throw new HelperError("NOT_INTERACTABLE", "Something other than the page covers the field at that point, so no click was sent")
-                    .With("covering", Focus.Describe(Windows.Root(WindowFromPoint(new POINT { X = x, Y = y }))));
             if (Native.GetForegroundWindow() != browser)
-                throw new HelperError("NO_FOCUS", "The Chrome window is not in front, so no click was sent");
+                throw new HelperError("NO_FOCUS", "The Chrome window was no longer in front " + what + ". " + notDone).With("foreground", Focus.Describe(Native.GetForegroundWindow()));
+            var now = MeasuredArea(browser, p.Area[2], p.Area[3], 1);
+            if (now == null || now[0] != p.Area[0] || now[1] != p.Area[1])
+                throw new HelperError("NOT_VISIBLE", "Chrome's page moved or was hidden " + what + ". " + notDone);
+            if (!PageAt(browser, p))
+                throw new HelperError("NOT_INTERACTABLE", "Something other than the page was at the point " + what + ". " + notDone)
+                    .With("covering", Focus.Describe(Windows.Root(WindowFromPoint(new POINT { X = p.X, Y = p.Y }))));
+        }
+
+        static bool PointerAt(PagePoint p) { POINT at; return GetCursorPos(out at) && at.X == p.X && at.Y == p.Y; }
+
+        // Every real mouse click goes through here. The pointer rests on the point first, so the page
+        // sees it arrive as with a person's hand. Then the page itself confirms that the tab still
+        // shows in front and that the element is what is under the point, after any hover change.
+        // Just before each button press the window in front, the pointer, the page window and the
+        // window title (the tab showing) are checked again. The pointer always goes back where it was.
+        // Returns how many clicks went out.
+        public static int ClickAt(IntPtr browser, PagePoint p, int count, string notDone)
+        {
+            if (!p.Measured) throw new HelperError("NOT_VISIBLE", "The element's place on screen was estimated, not measured. " + notDone);
+            Due.Before(notDone);
+            CheckNative(browser, p, "before the pointer moved", notDone);
             POINT was; GetCursorPos(out was);
-            POINT at;
-            if (!SetCursorPos(x, y) || !GetCursorPos(out at) || at.X != x || at.Y != y || Native.GetForegroundWindow() != browser || !PageAt(browser, x, y))
-            {
-                SetCursorPos(was.X, was.Y);
-                throw new HelperError("NO_FOCUS", "The pointer or the front window changed before the click, so no click was sent");
-            }
-            // The pointer rests on the point a moment first, so the page sees it arrive (hover, pointer events)
-            // before the button goes down, as with a person's click
-            Thread.Sleep(60);
-            if (!GetCursorPos(out at) || at.X != x || at.Y != y || Native.GetForegroundWindow() != browser || !PageAt(browser, x, y))
-            {
-                SetCursorPos(was.X, was.Y);
-                throw new HelperError("NO_FOCUS", "The pointer or the front window changed before the click, so no click was sent");
-            }
             int sent = 0;
-            for (int i = 0; i < count; i++)
+            try
             {
-                if (i > 0 && (!GetCursorPos(out at) || at.X != x || at.Y != y || Native.GetForegroundWindow() != browser || !PageAt(browser, x, y)))
+                if (!SetCursorPos(p.X, p.Y) || !PointerAt(p))
+                    throw new HelperError("NO_FOCUS", "The pointer could not be placed on the element. " + notDone);
+                Thread.Sleep(60);
+                var title = Native.Text(browser);
+                Program.Confirm(p.CssX, p.CssY, notDone);
+                for (int i = 0; i < count; i++)
                 {
-                    SetCursorPos(was.X, was.Y);
-                    throw new HelperError("NO_FOCUS", "The front window or the pointer changed after the first click, so the second was not sent").With("clicksSent", sent);
+                    var stage = i == 0 ? "while the page was checked" : "after the first click";
+                    var undone = i == 0 ? notDone : "The second click was not sent.";
+                    Due.Before(undone);
+                    if (!PointerAt(p)) throw new HelperError("NO_FOCUS", "The pointer moved " + stage + ". " + undone).With("clicksSent", sent);
+                    if (Native.Text(browser) != title) throw new HelperError("NOT_VISIBLE", "Another tab came to the front " + stage + ". " + undone).With("clicksSent", sent);
+                    CheckNative(browser, p, stage, undone);
+                    mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
+                    mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+                    sent++;
                 }
-                mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
-                mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
-                sent++;
+                Thread.Sleep(30);
+                return sent;
             }
-            Thread.Sleep(30);
-            SetCursorPos(was.X, was.Y);
-            return sent;
+            catch (HelperError e)
+            {
+                if (sent > 0 && !e.Extra.ContainsKey("clicksSent")) e.With("clicksSent", sent);
+                throw;
+            }
+            finally { SetCursorPos(was.X, was.Y); }
         }
     }
 }

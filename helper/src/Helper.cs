@@ -66,7 +66,7 @@ namespace EasyBrowserUse.Helper
 
         public const uint WM_SETTEXT = 0x000C, WM_GETTEXT = 0x000D, WM_GETTEXTLENGTH = 0x000E, WM_COMMAND = 0x0111;
         public const int IDOK = 1, IDCANCEL = 2;
-        public const uint GW_OWNER = 4, GA_ROOTOWNER = 3, SMTO_ABORTIFHUNG = 2;
+        public const uint GW_OWNER = 4, GA_ROOT = 2, GA_ROOTOWNER = 3, SMTO_ABORTIFHUNG = 2;
         public const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
         public const int SW_RESTORE = 9;
 
@@ -420,6 +420,39 @@ namespace EasyBrowserUse.Helper
         }
     }
 
+    // The one deadline of the request being handled, from its timeoutMs, and the gate every step that
+    // changes something on the desktop passes first. Requests are handled one at a time.
+    static class Due
+    {
+        static int at = Environment.TickCount + 15000;
+
+        public static void Start(long ms) { at = Environment.TickCount + (int)Math.Max(0, Math.Min(ms, 600000)); }
+
+        public static int Left { get { return Math.Max(0, unchecked(at - Environment.TickCount)); } }
+
+        // A wait or a bounded call gets at most what the request has left. With nothing left it does
+        // not start, and notDone says what that leaves undone.
+        public static int Ms(int cap, string notDone)
+        {
+            int left = Left;
+            if (left <= 0) throw Expired(notDone);
+            return Math.Min(cap, left);
+        }
+
+        // Before each step that changes something: time left, and no Windows sign-in prompt waiting
+        // for the user, which a desktop action could bury or answer
+        public static void Before(string notDone)
+        {
+            if (Left <= 0) throw Expired(notDone);
+            Program.NoUserOnlyPrompt(notDone);
+        }
+
+        public static HelperError Expired(string notDone)
+        {
+            return new HelperError("EXPIRED", notDone);
+        }
+    }
+
     static class Uia
     {
         public static Dictionary<string, object> Describe(AutomationElement e)
@@ -528,12 +561,26 @@ namespace EasyBrowserUse.Helper
 
             // Requests are read on their own thread, so a closed stdin ends the helper at once, even
             // in the middle of a request: its owner is gone and a new one will start a new helper
+            // A confirmation for the request being handled goes to that request, not into the queue
             var queue = new System.Collections.Concurrent.BlockingCollection<string>();
             new Thread(() =>
             {
                 var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+                var reader = new JavaScriptSerializer();
                 string l;
-                try { while ((l = stdin.ReadLine()) != null) { l = l.Trim(); if (l.Length > 0) queue.Add(l); } } catch { }
+                try
+                {
+                    while ((l = stdin.ReadLine()) != null)
+                    {
+                        l = l.Trim();
+                        if (l.Length == 0) continue;
+                        Dictionary<string, object> m = null;
+                        try { m = reader.Deserialize<Dictionary<string, object>>(l); } catch { }
+                        if (m != null && Str(m, "type", null) == "confirm") confirmations.Add(m);
+                        else queue.Add(l);
+                    }
+                }
+                catch { }
                 Environment.Exit(0);
             }) { IsBackground = true, Name = "stdin" }.Start();
             foreach (var line in queue.GetConsumingEnumerable())
@@ -572,10 +619,13 @@ namespace EasyBrowserUse.Helper
                 catch (Exception e) { throw new HelperError("INVALID_ARGUMENT", "The request is not JSON: " + e.Message); }
                 if (req == null) throw new HelperError("INVALID_ARGUMENT", "The request is empty");
                 req.TryGetValue("id", out id);
+                currentId = id;
                 string op = Str(req, "op", null);
                 if (op == null) throw new HelperError("INVALID_ARGUMENT", "The request has no op");
                 object p;
                 var prm = req.TryGetValue("params", out p) && p is Dictionary<string, object> ? (Dictionary<string, object>)p : new Dictionary<string, object>();
+                // One deadline for the whole request, counted from when it arrived
+                Due.Start(Long(prm, "timeoutMs", op == "file_dialog.cancel" ? 2000 : 15000));
                 reply["result"] = Dispatch(op, prm);
                 reply["ok"] = true;
             }
@@ -613,15 +663,12 @@ namespace EasyBrowserUse.Helper
                 case "file_dialog.open": req["kind"] = "open"; return Desktop(req, () => FileDialogs.Answer(req, watcher));
                 case "file_dialog.cancel":
                     req["cancel"] = true; req["existing"] = true;
-                    if (!req.ContainsKey("timeoutMs")) req["timeoutMs"] = 2000;
                     return Desktop(req, () => FileDialogs.Answer(req, watcher));
                 case "prompts.list": return Prompts.List(req, watcher);
                 case "prompts.press": return Desktop(req, () => Prompts.Press(req, watcher));
                 case "window.front": return Desktop(req, () => Focus.Bring(req));
                 case "saved_login.pick": return Desktop(req, () => SavedLogin.Pick(req, watcher));
-                case "input.click":
-                case "real_click": // the same op under its earlier name
-                    return Desktop(req, () => RealClick.Click(req));
+                case "input.click": return Desktop(req, () => RealClick.Click(req));
                 case "prompts.inspect":
                     if (!diagnostics) throw new HelperError("INVALID_ARGUMENT", "prompts.inspect runs only when the helper is started with --diagnostics");
                     return SavedLogin.Inspect(req, watcher);
@@ -630,35 +677,61 @@ namespace EasyBrowserUse.Helper
         }
 
         // A Windows sign-in prompt is answered only by the user, and while it is open Chrome may not
-        // respond, so every desktop op stops at once and names it instead of waiting behind it
-        public static void NoUserOnlyPrompt()
+        // respond, so a desktop step stops at once and names it instead of acting behind it.
+        // notDone says what that leaves undone.
+        public static void NoUserOnlyPrompt(string notDone)
         {
-            var c = watcher.Snapshot().FirstOrDefault(x => x.Kind == "credential");
-            if (c == null) return;
+            var c = OpenUserOnlyPrompt();
+            if (c != null) throw UserOnly(c, notDone);
+        }
+
+        public static Seen OpenUserOnlyPrompt() { return watcher.Snapshot().FirstOrDefault(x => x.Kind == "credential"); }
+
+        public static HelperError UserOnly(Seen c, string message)
+        {
             var prompt = new Dictionary<string, object>();
             prompt["kind"] = "windows_security"; prompt["title"] = c.Title; prompt["process"] = c.Process; prompt["id"] = c.Hwnd.ToInt64();
-            throw new HelperError("USER_ONLY_PROMPT", "A Windows sign-in prompt titled '" + c.Title + "' is open. Only the user can answer it, so nothing was done.")
-                .With("prompt", prompt);
+            return new HelperError("USER_ONLY_PROMPT", message).With("prompt", prompt);
         }
 
         static object Desktop(Dictionary<string, object> req, Func<object> work)
         {
-            NoUserOnlyPrompt();
+            NoUserOnlyPrompt("Nothing was done.");
             bool held = false;
             try
             {
-                // One deadline for the whole request, set before waiting for the desktop
-                long limit = Long(req, "timeoutMs", 15000);
-                req["__deadline"] = (long)(Environment.TickCount + limit);
-                int wait = (int)Math.Min(Math.Max(limit - 500, 0), 30000);
-                try { held = desktop.WaitOne(wait); } catch (AbandonedMutexException) { held = true; }
-                if (!held) throw new HelperError("DESKTOP_BUSY", "Another helper held the desktop for " + wait + " ms");
-                NoUserOnlyPrompt();
-                // What the wait used comes off every op's own limit
-                req["timeoutMs"] = Math.Max(500, (long)req["__deadline"] - Environment.TickCount);
+                try { held = desktop.WaitOne(Due.Ms(30000, "Nothing was done.")); } catch (AbandonedMutexException) { held = true; }
+                if (!held) throw Due.Expired("Another desktop action held the desktop the whole time, so nothing was done.");
+                Due.Before("Nothing was done.");
                 return work();
             }
             finally { if (held) desktop.ReleaseMutex(); }
+        }
+
+        // Asks the server, through the request's own id, whether the page still has the element
+        // at this point (in CSS pixels of the viewport) in its tab showing in front. Returns only
+        // on a yes. A no, or no answer while the request has time, stops the step.
+        static readonly System.Collections.Concurrent.BlockingCollection<Dictionary<string, object>> confirmations =
+            new System.Collections.Concurrent.BlockingCollection<Dictionary<string, object>>();
+        static object currentId;
+
+        public static void Confirm(double x, double y, string notDone)
+        {
+            Dictionary<string, object> stale;
+            while (confirmations.TryTake(out stale)) { }
+            var ask = new Dictionary<string, object>();
+            var point = new Dictionary<string, object>(); point["x"] = x; point["y"] = y;
+            ask["type"] = "confirm"; ask["id"] = currentId; ask["point"] = point;
+            Emit(ask);
+            while (true)
+            {
+                Dictionary<string, object> answer;
+                if (!confirmations.TryTake(out answer, Due.Ms(30000, notDone)))
+                    throw Due.Expired("The page was not checked in time. " + notDone);
+                if (!Equals(Convert.ToString(answer.ContainsKey("id") ? answer["id"] : null), Convert.ToString(currentId))) continue;
+                if (Bool(answer, "go", false)) return;
+                throw new HelperError(Str(answer, "code", null) ?? "NOT_INTERACTABLE", (Str(answer, "message", null) ?? "The page did not confirm the element at that point.") + " " + notDone);
+            }
         }
 
         static object ListWindows()

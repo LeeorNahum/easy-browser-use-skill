@@ -3,7 +3,7 @@
 // no-op, so element refs live as long as the document does, across server and worker
 // restarts. Nothing here uses page timers, since a background tab throttles them.
 (() => {
-  const BUILD = '3.0.0-2026-12-15.13';
+  const BUILD = '3.0.0-2026-12-15.14';
   // A page keeps the content script it was first given. When the extension is newer,
   // this copy takes over and the old one's refs are dropped.
   if (globalThis.__ebu && globalThis.__ebu.build === BUILD) return;
@@ -968,6 +968,23 @@
     };
   }
 
+  // What the page has at a point of the viewport, for a real mouse press there. Only the element
+  // itself, something inside it (through shadow roots too), or its own label counts. Anything
+  // else, such as a menu that opened over it or the element having moved away, is named.
+  function hitTest(el, x, y) {
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { hit: false, coveredBy: 'the edge of the visible page' };
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    if (!hit) return { hit: false, coveredBy: 'nothing on the page' };
+    for (let n = hit; n; n = n.parentNode || n.host) if (n === el) return { hit: true };
+    if (hit.tagName === 'LABEL' && hit.control === el) return { hit: true };
+    return { hit: false, coveredBy: describe(hit) || hit.tagName.toLowerCase() };
+  }
+
   // ---------- uploads ----------
 
   const uploads = new Map();
@@ -1261,6 +1278,7 @@
   Object.assign(ops, {
     async sendCaptured(p) { return sendCaptured(p && p.transfer); },
     async rect(p) { return rectOf(resolve(p.ref)); },
+    async hitTest(p) { return hitTest(resolve(p.ref), p.x, p.y); },
     async focusField(p) {
       const el = resolve(p.ref);
       bringIntoView(el);

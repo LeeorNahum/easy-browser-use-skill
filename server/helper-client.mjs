@@ -3,6 +3,16 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { onJsonLines, repoDir, sendLine, sleep } from './common.mjs';
+import { deadlineAt, msLeft, outsideCall, withDeadline } from './deadline.mjs';
+
+// The helper's own deadline ends this long before the call's, so it has time to put focus back and answer
+const HELPER_GRACE_MS = 2500;
+// A desktop step is not started with less time than this left
+const MIN_START_MS = 500;
+// How long a helper that overran is given to exit after it is ended
+const EXIT_WAIT_MS = 2000;
+
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 export class HelperClient {
   constructor({ log, logHelper, onEvent }) {
@@ -10,6 +20,7 @@ export class HelperClient {
     this.logHelper = logHelper;
     this.onEvent = onEvent;
     this.child = undefined;
+    this.exePid = undefined; // the helper itself, which the launcher in launch.json starts
     this.ready = undefined; // a promise that settles when the helper says ready
     this.queue = Promise.resolve();
     this.pending = new Map();
@@ -34,7 +45,10 @@ export class HelperClient {
     };
   }
 
-  start() {
+  // The helper and its events belong to the server, never to the call that happened to start it
+  start() { return outsideCall(() => this.startNow()); }
+
+  startNow() {
     if (this.stopped) return Promise.reject(new Error('stopped'));
     if (this.ready) return this.ready;
     const spec = this.launchSpec();
@@ -45,17 +59,19 @@ export class HelperClient {
     const command = spec.command === 'node' ? process.execPath : spec.command;
     const child = spawn(command, spec.args ?? [], { cwd: repoDir, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.child = child;
+    this.exePid = undefined;
     this.ready = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('the helper did not say ready within 15 s')), 15000);
       child.once('error', error => { clearTimeout(timer); this.lastError = error.message; reject(error); });
       onJsonLines(child.stdout, message => {
-        if (message.type === 'ready') { clearTimeout(timer); this.log('helper ready', child.pid); resolve(); return; }
+        if (message.type === 'ready') { clearTimeout(timer); this.exePid = message.pid; this.log('helper ready', child.pid, message.pid); resolve(); return; }
         if (message.type === 'event') { this.onEvent?.(message); return; }
+        if (message.type === 'confirm') { this.confirm(child, message); return; }
         // The helper could not start, and says why before it exits
         if (message.type === 'unavailable') { this.lastError = `${message.code ?? 'UNAVAILABLE'}: ${message.message ?? 'the helper could not start'}`; this.log('helper unavailable', this.lastError); return; }
         if (message.type === 'response') {
           const call = this.pending.get(message.id);
-          if (call) { this.pending.delete(message.id); call(message); }
+          if (call) { this.pending.delete(message.id); call.done(message); }
         }
       }, line => this.logHelper(`stdout: ${line.slice(0, 500)}`));
       child.stderr.setEncoding('utf8');
@@ -67,10 +83,9 @@ export class HelperClient {
         reject(new Error(this.lastError));
         for (const [id, call] of this.pending) {
           this.pending.delete(id);
-          call({ ok: false, error: { code: 'HELPER_UNAVAILABLE', message: 'The desktop helper exited during the request.' } });
+          call.done({ ok: false, error: { code: 'HELPER_UNAVAILABLE', message: 'The desktop helper exited during the request, so whether it acted is unknown.', data: { outcomeUnknown: true } } });
         }
-        this.child = undefined;
-        this.ready = undefined;
+        if (this.child === child) { this.child = undefined; this.ready = undefined; }
         this.restarts.push(Date.now());
         // It comes back by itself, sooner after a rare exit and slower when it keeps failing
         const recent = this.restarts.filter(t => Date.now() - t < 60000).length;
@@ -82,27 +97,59 @@ export class HelperClient {
     return this.ready;
   }
 
-  // One request at a time: each waits for the one before it to answer. A request that waits in line past its own
-  // time limit is not run at all, so no desktop action happens after its caller has given up.
-  request(op, params = {}, timeoutMs = 20000) {
-    const queued = Date.now();
+  // The helper asks, just before it presses the mouse, whether the page still agrees. The request's own check answers,
+  // within the deadline of the call that sent it. With no check, or a check that fails, the answer is no.
+  confirm(child, message) {
+    const call = this.pending.get(message.id);
+    const answer = reply => { if (child.exitCode === null) sendLine(child.stdin, { type: 'confirm', id: message.id, ...reply }); };
+    if (!call?.onConfirm) { answer({ go: false, code: 'INTERNAL', message: 'The server had no check for this step.' }); return; }
+    withDeadline(call.at, () => Promise.resolve().then(() => call.onConfirm(message.point)))
+      .then(reply => answer(reply?.go ? { go: true } : { go: false, code: reply?.code, message: reply?.message }),
+        error => answer({ go: false, code: error.code ?? 'INTERNAL', message: error.detail ?? error.message }));
+  }
+
+  // Ends a helper that overran, the helper itself and its launcher, and waits until both are gone, so nothing it was
+  // doing can still happen after its caller hears back
+  async abandon(child) {
+    const pid = this.exePid;
+    const exited = child.exitCode === null ? new Promise(resolve => child.once('exit', resolve)) : Promise.resolve();
+    if (pid) { try { process.kill(pid); } catch {} }
+    child.kill();
+    const until = Date.now() + EXIT_WAIT_MS;
+    await Promise.race([exited, sleep(EXIT_WAIT_MS)]);
+    while (pid && alive(pid) && Date.now() < until) await sleep(50);
+    if (pid && alive(pid)) this.log('the helper did not exit after it was ended', pid);
+  }
+
+  // One request at a time: each waits for the one before it to answer. The call's deadline (deadline.mjs) bounds the
+  // wait in line and what the helper is given, and limitMs bounds the request itself. A request whose call has too
+  // little time left is not sent at all. onConfirm answers the helper's check before a mouse press.
+  request(op, params = {}, { limitMs = 20000, onConfirm } = {}) {
+    const at = deadlineAt();
     const run = async () => {
-      if (Date.now() - queued > timeoutMs) {
-        return { ok: false, error: { code: 'DESKTOP_BUSY', message: `Another desktop action held the helper for over ${Math.round(timeoutMs / 1000)} s, so ${op} was not started.` } };
+      if (msLeft() - HELPER_GRACE_MS < MIN_START_MS) {
+        return { ok: false, error: { code: 'EXPIRED', message: `Another desktop action held the helper until this call's time ran out, so ${op} was not started. Nothing was done.` } };
       }
       try { await this.start(); } catch (error) {
         return { ok: false, error: { code: 'HELPER_UNAVAILABLE', message: error.message } };
       }
+      // What the helper gets is worked out now, after the wait in line
+      const budget = Math.min(limitMs, msLeft() - HELPER_GRACE_MS);
+      if (budget < MIN_START_MS) {
+        return { ok: false, error: { code: 'EXPIRED', message: `The desktop helper was not ready before this call's time ran out, so ${op} was not started. Nothing was done.` } };
+      }
+      const child = this.child;
       const id = `h${this.nextId++}`;
       return new Promise(resolve => {
-        const timer = setTimeout(() => {
+        const timer = setTimeout(async () => {
+          if (!this.pending.has(id)) return;
           this.pending.delete(id);
-          resolve({ ok: false, error: { code: 'TIMEOUT', message: `The desktop helper did not finish ${op} within ${Math.round(timeoutMs / 1000)} s.` } });
-          // A helper stuck on one action would hold every later one, so it is restarted
-          this.child?.kill();
-        }, timeoutMs + 2000);
-        this.pending.set(id, answer => { clearTimeout(timer); resolve(answer); });
-        if (!this.child || !sendLine(this.child.stdin, { type: 'request', id, op, params })) {
+          // A helper stuck on one action would hold every later one, and could still act, so it is ended first
+          await this.abandon(child);
+          resolve({ ok: false, error: { code: 'TIMEOUT', message: `The desktop helper did not finish ${op} within ${Math.round(budget / 1000)} s and was stopped, so whether it acted is unknown.`, data: { outcomeUnknown: true } } });
+        }, budget + HELPER_GRACE_MS - 500);
+        this.pending.set(id, { at, onConfirm, done: answer => { clearTimeout(timer); resolve(answer); } });
+        if (!child || !sendLine(child.stdin, { type: 'request', id, op, params: { ...params, timeoutMs: budget } })) {
           clearTimeout(timer);
           this.pending.delete(id);
           resolve({ ok: false, error: { code: 'HELPER_UNAVAILABLE', message: 'The desktop helper is not running.' } });

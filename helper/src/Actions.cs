@@ -55,8 +55,9 @@ namespace EasyBrowserUse.Helper
             if (id != 0) { named = true; candidates = candidates.Where(h => h.ToInt64() == id).ToList(); }
             if (!string.IsNullOrEmpty(title)) { named = true; candidates = candidates.Where(h => TitleMatches(Native.Text(h), title)).ToList(); }
             if (bounds != null) { named = true; candidates = candidates.Where(h => BoundsMatch(h, bounds)).ToList(); }
-            // Windows alike in title and size are told apart by their tab strips, read only when needed
-            if (tabs.Count > 0) { named = true; candidates = candidates.Where(h => TabsMatch(h, tabs)).ToList(); }
+            // Windows alike in title and size are told apart by their tab strips, read only when the
+            // other details leave more than one
+            if (tabs.Count > 0 && candidates.Count > 1) { named = true; candidates = candidates.Where(h => TabsMatch(h, tabs)).ToList(); }
 
             if (!named)
             {
@@ -80,12 +81,15 @@ namespace EasyBrowserUse.Helper
             return windowTitle.StartsWith(wanted + " - ", StringComparison.Ordinal);
         }
 
+        // Chrome's tab strip sits inside its frame's containers. Only those are opened on the way to
+        // it, so toolbars, buttons, the side panel and the page are never walked.
+        static readonly ControlType[] FrameContainers = { ControlType.Pane, ControlType.Group, ControlType.Custom, ControlType.Window };
+
         // The window's tab titles in tab-bar order, read from its tab strip only
         public static List<string> TabTitles(IntPtr h)
         {
-            return Bounded.Run("Reading a window's tab strip", 3000, () =>
+            return Bounded.Run("Reading a window's tab strip", Due.Ms(3000, "The window was not told apart by its tabs."), () =>
             {
-                // Only Chrome's own frame is searched, a few levels deep, never inside a page
                 var root = AutomationElement.FromHandle(h);
                 var walker = TreeWalker.ControlViewWalker;
                 AutomationElement strip = null;
@@ -95,12 +99,11 @@ namespace EasyBrowserUse.Helper
                     var next = new List<AutomationElement>();
                     foreach (var e in level)
                     {
-                        for (var c = walker.GetFirstChild(e); c != null && next.Count < 200; c = walker.GetNextSibling(c))
+                        for (var c = walker.GetFirstChild(e); c != null && next.Count < 40; c = walker.GetNextSibling(c))
                         {
                             var t = c.Current.ControlType;
-                            if (t == ControlType.Document) continue;
                             if (t == ControlType.Tab) { strip = c; break; }
-                            next.Add(c);
+                            if (FrameContainers.Contains(t)) next.Add(c);
                         }
                         if (strip != null) break;
                     }
@@ -115,7 +118,7 @@ namespace EasyBrowserUse.Helper
         static bool TabsMatch(IntPtr h, List<string> wanted)
         {
             List<string> have;
-            try { have = TabTitles(h); } catch (HelperError) { return false; }
+            try { have = TabTitles(h); } catch (HelperError e) { if (e.Code == "EXPIRED") throw; return false; }
             if (have.Count != wanted.Count) return false;
             // A tab strip names a tab by its title, sometimes with more after it, such as a state
             for (int i = 0; i < have.Count; i++) if (!have[i].StartsWith(wanted[i], StringComparison.Ordinal)) return false;
@@ -182,6 +185,7 @@ namespace EasyBrowserUse.Helper
                 if (!Native.IsWindow(h) || !Native.IsWindowVisible(h)) throw new HelperError("NO_WINDOW", "That window has closed");
             }
             else h = Target.Browser(req, true);
+            Due.Before("No window was brought forward.");
             var prev = Native.GetForegroundWindow();
             bool moved = Forward(h);
             var r = new Dictionary<string, object>();
@@ -240,32 +244,77 @@ namespace EasyBrowserUse.Helper
             return Native.GetForegroundWindow() == h;
         }
 
-        // Puts things back as they were before a native step: the Chrome window minimized again
-        // if it was, and the window that was in front brought back. Sets restored: true only when
-        // both held. Runs whether the step worked or not.
-        public static void PutBack(IntPtr browser, bool wasMinimized, IntPtr previous, bool moved, Dictionary<string, object> result)
+    }
+
+    // The foreground around a desktop step that brings a Chrome window forward. Bringing it forward
+    // and giving focus back both go through here, so focus is given back only from a window this
+    // helper put in front, never from one the user chose since, and restoredFocus is reported only
+    // once the window that was in front is seen in front again.
+    sealed class FocusLease
+    {
+        readonly IntPtr browser;
+        public readonly bool WasMinimized;
+        IntPtr previous;
+        bool tried;
+
+        public FocusLease(IntPtr browser) { this.browser = browser; WasMinimized = Native.IsIconic(browser); }
+
+        // Brings the browser window forward. False when it already was in front. The window in front
+        // before the first try is the one focus goes back to, even when a try fails or times out after
+        // Windows has already acted on it.
+        public bool Bring(string notDone)
         {
-            bool ok = true;
-            if (moved && previous != IntPtr.Zero && previous != browser && Native.IsWindow(previous))
-            {
-                Thread.Sleep(150);
-                try { Forward(previous); result["restoredFocus"] = true; }
-                catch (HelperError e) { ok = false; result["restoredFocus"] = false; result["restoreProblem"] = e.Message; }
-            }
-            // When the helper did not move focus there was nothing to give back, so it says nothing
-            if (wasMinimized && Native.IsWindow(browser) && !Native.IsIconic(browser))
-            {
-                Native.ShowWindow(browser, 7); // minimized, without taking focus
-                ok = ok && Native.IsIconic(browser);
-            }
-            result["restored"] = ok;
+            Due.Before(notDone);
+            if (!tried) { previous = Native.GetForegroundWindow(); tried = true; }
+            return Focus.Forward(browser);
         }
 
-        public static void Restore(IntPtr prev, Dictionary<string, object> result)
+        // In front now because of this step: the browser window or a window it owns, such as its
+        // saved-login list or a prompt the step raised
+        bool Ours(IntPtr fg) { return fg == browser || (fg != IntPtr.Zero && Windows.Root(fg) == browser); }
+
+        // Runs whether the step worked or not. Says nothing when this step never moved focus.
+        public void Release(Dictionary<string, object> result)
         {
-            if (prev == IntPtr.Zero || !Native.IsWindow(prev)) return;
-            try { Forward(prev); result["restoredFocus"] = Describe(prev); }
-            catch (HelperError e) { result["restoredFocus"] = false; result["restoreProblem"] = e.Message; }
+            if (!tried) return;
+            bool movedAway = previous != IntPtr.Zero && previous != browser;
+            // A Windows sign-in prompt waits for the user, so it keeps the front and Chrome stays as it is
+            var prompt = Program.OpenUserOnlyPrompt();
+            if (prompt != null)
+            {
+                if (movedAway) result["restoredFocus"] = false;
+                result["restored"] = false;
+                result["userOnlyPrompt"] = prompt.Title;
+                result["restoreProblem"] = "A Windows sign-in prompt titled '" + prompt.Title + "' is open for the user, so it was left in front.";
+                return;
+            }
+            string problem = null;
+            if (movedAway)
+            {
+                var fg = Native.GetForegroundWindow();
+                if (fg == previous) { }
+                else if (!Ours(fg)) problem = "'" + Native.Text(fg) + "' came to the front meanwhile, so it was left there.";
+                else if (!Native.IsWindow(previous) || !Native.IsWindowVisible(previous)) problem = "The window that was in front has closed.";
+                else
+                {
+                    Thread.Sleep(150);
+                    fg = Native.GetForegroundWindow();
+                    if (!Ours(fg)) { if (fg != previous) problem = "'" + Native.Text(fg) + "' came to the front meanwhile, so it was left there."; }
+                    else
+                    {
+                        try { Focus.Forward(previous); } catch (HelperError e) { problem = e.Message; }
+                    }
+                }
+            }
+            // Minimized again only once Chrome is no longer in front, so minimizing never hands the
+            // front to some other window
+            if (WasMinimized && Native.IsWindow(browser) && !Native.IsIconic(browser) && !Ours(Native.GetForegroundWindow()))
+                Native.ShowWindow(browser, 7); // minimized, without taking focus
+            bool focusBack = !movedAway || Native.GetForegroundWindow() == previous;
+            if (movedAway) result["restoredFocus"] = focusBack;
+            if (movedAway && !focusBack && problem == null) problem = "'" + Native.Text(Native.GetForegroundWindow()) + "' is in front instead.";
+            if (problem != null) result["restoreProblem"] = problem;
+            result["restored"] = focusBack && (!WasMinimized || !Native.IsWindow(browser) || Native.IsIconic(browser));
         }
     }
 
@@ -273,7 +322,6 @@ namespace EasyBrowserUse.Helper
     {
         public static object Answer(Dictionary<string, object> req, Watcher watcher)
         {
-            Deadline = int.MaxValue;
             var paths = Program.Strings(req, "paths");
             var single = Program.Str(req, "path", null);
             if (single != null) paths.Insert(0, single);
@@ -287,11 +335,10 @@ namespace EasyBrowserUse.Helper
             bool existing = Program.Bool(req, "existing", since == 0);
             string kind = Program.Str(req, "kind", "any");
             long dialogId = Program.Long(req, "dialog", 0);
-            int timeout = (int)Program.Long(req, "timeoutMs", 15000);
-            // One deadline for the whole op: the wait for the dialog leaves time to fill it, see it
-            // close and look for the file
-            var opDeadline = (int)Program.Long(req, "__deadline", Environment.TickCount + timeout);
-            timeout = Math.Max(0, opDeadline - Environment.TickCount);
+            // The request's one deadline: the wait for the dialog leaves time to fill it, see it close
+            // and look for the file
+            int timeout = Due.Left;
+            var opDeadline = Environment.TickCount + timeout;
             var waitStarted = Environment.TickCount;
             int afterMs = Math.Min(6500, Math.Max(timeout / 2, 1000));
             int confirmMs = (int)Math.Min(Program.Long(req, "confirmMs", 1500), afterMs / 3);
@@ -357,8 +404,6 @@ namespace EasyBrowserUse.Helper
             finally { Program.AnsweringFilter = null; }
 
             var h = dialog.Hwnd;
-            // From here each window message gets at most what the request has left
-            Deadline = opDeadline;
             var result = new Dictionary<string, object>();
             result["dialog"] = dialog.ToJson();
             var over = OwnedBoxes(h);
@@ -368,6 +413,7 @@ namespace EasyBrowserUse.Helper
 
             if (cancel)
             {
+                Due.Before("Cancel was not pressed. The dialog is left open.");
                 Post(h, Native.IDCANCEL);
                 if (WaitGone(h, Math.Max(0, opDeadline - Environment.TickCount))) { result["cancelled"] = true; return result; }
                 throw new HelperError("OPEN", "The dialog did not close after Cancel").With("dialog", dialog.ToJson());
@@ -395,8 +441,10 @@ namespace EasyBrowserUse.Helper
                 var folder = Path.GetDirectoryName(paths[0]);
                 if (!Exists(folder))
                 {
-                    try { Bounded.Run("Making the folder", 3000, () => Directory.CreateDirectory(folder)); result["createdFolder"] = folder; }
-                    catch (Exception e) { throw new HelperError("BAD_PATH", "The folder '" + folder + "' could not be made (" + e.Message + "). The dialog is left open.").With("dialog", dialog.ToJson()); }
+                    // Making a folder changes the disk, so a call that overruns is one whose outcome is unknown
+                    Due.Before("The folder '" + folder + "' was not made. The dialog is left open.");
+                    try { Bounded.Act("Making the folder '" + folder + "'", Due.Ms(3000, "The folder was not made. The dialog is left open."), () => Directory.CreateDirectory(folder)); result["createdFolder"] = folder; }
+                    catch (HelperError e) { if (e.Code == "TIMEOUT" || e.Code == "EXPIRED") throw; throw new HelperError("BAD_PATH", "The folder '" + folder + "' could not be made (" + e.Message + "). The dialog is left open.").With("dialog", dialog.ToJson()); }
                 }
             }
             else
@@ -406,6 +454,7 @@ namespace EasyBrowserUse.Helper
             }
             string text = paths.Count > 1 ? string.Join(" ", paths.Select(p => "\"" + p + "\"")) : paths[0];
             IntPtr r;
+            Due.Before("The path was not typed in. The dialog is left open.");
             if (Native.SendText(edit, Native.WM_SETTEXT, IntPtr.Zero, text, Native.SMTO_ABORTIFHUNG, MsgLimit, out r) == IntPtr.Zero)
                 throw new HelperError("NOT_SET", "The dialog did not take the path in time. It is left open.");
             if (ReadBox(edit) != text) throw new HelperError("NOT_SET", "The file name box does not hold the path. The dialog is left open.");
@@ -413,6 +462,11 @@ namespace EasyBrowserUse.Helper
             // Posted, not sent: a rejected name raises a modal box, and a sent message would wait on it
             var before = isOpen ? new HashSet<string>() : Siblings(paths[0]);
             var downloadsBefore = isOpen ? null : Downloads(paths[0]);
+            // OK goes out only with time left to see the dialog close, so a reply never says the
+            // dialog stayed open while Chrome is still taking the path
+            const string okNotDone = "OK was not pressed. The dialog is left open with the path in its name box.";
+            Due.Before(okNotDone);
+            if (Due.Left < confirmMs + 1500) throw Due.Expired(okNotDone);
             Post(h, Native.IDOK);
             var deadline = opDeadline - confirmMs;
             while (Environment.TickCount < deadline)
@@ -437,10 +491,13 @@ namespace EasyBrowserUse.Helper
                             if (renamed != null)
                             {
                                 result["requested"] = paths[0]; result["saved"] = renamed; result["renamed"] = true;
-                                result["fileExists"] = true; result["bytes"] = new FileInfo(renamed).Length;
+                                result["fileExists"] = true; result.Remove("bytes"); result.Remove("stillWriting");
+                                var size = Size(renamed);
+                                if (size >= 0) result["bytes"] = size; else result["sizeUnknown"] = true;
                             }
                         }
-                        result["confirmed"] = Equals(result["fileExists"], true);
+                        // Confirmed only when the file is there with a size read back
+                        result["confirmed"] = Equals(result["fileExists"], true) && result.ContainsKey("bytes");
                     }
                     result["paths"] = paths;
                     return result;
@@ -454,7 +511,16 @@ namespace EasyBrowserUse.Helper
                 throw new HelperError("BLOCKED", "A box titled '" + Native.Text(box) + "' came up over the dialog. Both are left open.")
                     .With("box", info).With("dialog", dialog.ToJson());
             }
-            throw new HelperError("OPEN", "The dialog did not close. It is left open.").With("dialog", dialog.ToJson());
+            // OK went out, so Chrome may still take the path after this reply
+            throw new HelperError("TIMEOUT", "OK was pressed, but the dialog had not closed when the request's time ran out, so whether Chrome takes the path is unknown. Check the destination and prompts.list.")
+                .With("outcomeUnknown", true).With("dialog", dialog.ToJson());
+        }
+
+        // A file's size, or -1 when the disk does not answer in time
+        static long Size(string path)
+        {
+            try { return Bounded.Run("Reading the file's size", Due.Ms(2000, ""), () => new FileInfo(path).Length); }
+            catch (HelperError) { return -1; }
         }
 
         // A Save As closing means Chrome took the name. The file itself can take longer, so wait a
@@ -480,16 +546,15 @@ namespace EasyBrowserUse.Helper
                     long size = -1;
                     while (true)
                     {
-                        long now;
-                        try { now = Bounded.Run("Reading the file's size", 2000, () => new FileInfo(path).Length); }
-                        catch (HelperError) { break; }
-                        if (now == size && now > 0) break;
+                        long now = Size(path);
+                        if (now < 0 || (now == size && now > 0)) break;
                         size = now;
                         if (Environment.TickCount >= until) break;
                         Thread.Sleep(250);
                     }
                     result["fileExists"] = true;
-                    result["bytes"] = size;
+                    // A size that could not be read is said to be unknown, never given as a number
+                    if (size >= 0) result["bytes"] = size; else result["sizeUnknown"] = true;
                     if (size == 0) result["stillWriting"] = true;
                     return;
                 }
@@ -609,17 +674,7 @@ namespace EasyBrowserUse.Helper
 
         // Each window message waits no longer than the request has left, and at most 2 s. Worked out
         // again before every message.
-        public static int Deadline = int.MaxValue;
-        static uint MsgLimit
-        {
-            get
-            {
-                if (Deadline == int.MaxValue) return 2000;
-                long left = (long)Deadline - Environment.TickCount;
-                if (left <= 0) throw new HelperError("TIMEOUT", "The request's time ran out. Any dialog it was answering is left open.");
-                return (uint)Math.Min(2000, left);
-            }
-        }
+        static uint MsgLimit { get { return (uint)Due.Ms(2000, "The dialog is left open."); } }
 
         static string ReadBox(IntPtr edit)
         {
@@ -721,6 +776,7 @@ namespace EasyBrowserUse.Helper
             if (Windows.IsBrowser(h)) throw new HelperError("NO_PROMPT", "That is a browser window, not a prompt");
             var result = new Dictionary<string, object>();
             result["prompt"] = s.ToJson();
+            Due.Before("Nothing was pressed.");
             if (s.Kind == "box")
             {
                 var target = Native.Children(h).FirstOrDefault(c => Native.Class(c) == "Button" &&
@@ -732,7 +788,7 @@ namespace EasyBrowserUse.Helper
             }
             else
             {
-                var names = Bounded.Act("Pressing a button in a Chrome prompt", timeout, () =>
+                var names = Bounded.Act("Pressing a button in a Chrome prompt", Due.Ms(timeout, "Nothing was pressed."), () =>
                 {
                     var all = Roots(s).SelectMany(r => Uia.Walk(r, 300)).Where(e =>
                     {

@@ -26,6 +26,7 @@ export function testEnv(extra = {}) {
     EBU_DOWNLOADS: join(dir, 'Downloads'),
     EBU_FAKE_DIALOG_TRIGGER: join(dir, 'dialog-trigger.json'),
     EBU_FAKE_PROMPTS: join(dir, 'prompts.json'),
+    EBU_FAKE_HELPER_LOG: join(dir, 'helper-log.jsonl'),
     ...extra,
   };
   mkdirSync(env.EBU_DOWNLOADS, { recursive: true });

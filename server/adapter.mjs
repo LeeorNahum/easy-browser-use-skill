@@ -31,9 +31,11 @@ function errorResult(code, detail, data) {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
-// The longest the server may take on a call before the adapter answers for it. The server keeps its own, shorter
-// limits, so this only fires when the pipe connects but the server goes silent.
-const callLimitMs = tool => (tool === 'wait_for' ? 80000 : tool === 'download' || tool === 'upload' ? 150000 : 75000);
+// The longest the server may take on a call before the adapter answers for it. The server gets this as the call's
+// deadline and answers before it, so this only fires when the pipe connects but the server goes silent.
+// EBU_CALL_LIMIT_MS shortens it for tests.
+const callLimitMs = tool => Number(process.env.EBU_CALL_LIMIT_MS)
+  || (tool === 'wait_for' ? 80000 : tool === 'download' || tool === 'upload' ? 150000 : 75000);
 
 // The pipe to the server, made on first need and remade after it closes
 let link;
@@ -84,7 +86,8 @@ async function callOnce(tool, args) {
       done: answer => { clearTimeout(timer); resolve(answer); },
       lost: reason => { clearTimeout(timer); reject(Object.assign(new Error(reason), { lost: true })); },
     });
-    if (!sendLine(socket, { type: 'call', id, tool, args })) {
+    // The server sees when this adapter stops waiting, so it starts nothing after that
+    if (!sendLine(socket, { type: 'call', id, tool, args, deadline: Date.now() + callLimitMs(tool) })) {
       pending.delete(id);
       clearTimeout(timer);
       reject(Object.assign(new Error('the pipe was closed'), { lost: true }));

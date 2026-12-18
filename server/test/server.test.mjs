@@ -514,3 +514,99 @@ test('browser_prompts gives a prompt the same shape as status does', async () =>
   assert.deepEqual(r.structuredContent.prompts[0], { kind: 'prompt', title: 'x wants to', text: 'Download multiple files', buttons: ['Block', 'Allow'], window: 'Docs - Google Chrome', id: 5 });
   client.kill(); extension.stop();
 });
+
+const helperLog = env => (existsSync(env.EBU_FAKE_HELPER_LOG) ? readFileSync(env.EBU_FAKE_HELPER_LOG, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []);
+async function helperUp(client) {
+  for (let i = 0; i < 25; i++) { const st = await client.call('status'); if (st.structuredContent.helper.running) return; await sleep(200); }
+}
+
+test('a real click still waiting for its window when its call runs out of time never reaches the desktop', async () => {
+  const { env } = setup();
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  await helperUp(a);
+  // Another action in the same window holds it for 6 s
+  extension.handlers['page.act'] = (p, reply) => setTimeout(() => reply({ effect: { did: 'clicked' } }), 6000);
+  const slow = a.call('click', { tab: 't101', ref: 'e1' });
+  await sleep(300);
+  const b = new Client({ ...env, EBU_CALL_LIMIT_MS: '5000' });
+  await b.init();
+  const t0 = Date.now();
+  const r = await b.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.ok(r.isError && text(r).startsWith('EXPIRED'), text(r));
+  assert.match(text(r), /not started/);
+  assert.ok(Date.now() - t0 < 5000, `answered after ${Date.now() - t0} ms, past the adapter's own limit`);
+  assert.ok(!(await slow).isError);
+  await sleep(500);
+  assert.ok(!helperLog(env).some(e => e.op === 'input.click'), 'the helper never got the click');
+  // The window is free again for the next action
+  extension.handlers['page.act'] = undefined;
+  const next = await a.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.ok(!next.isError, text(next));
+  a.kill(); b.kill(); extension.stop();
+});
+
+test('a desktop action that overruns its call is stopped before the call answers, and says its outcome is unknown', async () => {
+  const { env } = setup({ EBU_FAKE_CLICK_MS: '6000' });
+  const client = new Client({ ...env, EBU_CALL_LIMIT_MS: '8000' });
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  await helperUp(client);
+  const t0 = Date.now();
+  const r = await client.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.ok(Date.now() - t0 < 8000, `answered after ${Date.now() - t0} ms, past the adapter's own limit`);
+  assert.ok(r.isError && text(r).startsWith('TIMEOUT'), text(r));
+  assert.match(text(r), /whether it acted is unknown/);
+  const sent = helperLog(env).find(e => e.op === 'input.click');
+  assert.ok(sent && sent.params.timeoutMs < 5000, `the helper was given ${sent?.params.timeoutMs} ms`);
+  assert.ok(!alive(sent.pid), 'the helper that overran was ended before the call answered');
+  await sleep(2500);
+  assert.ok(!helperLog(env).some(e => e.pressed), 'nothing was pressed after the call answered');
+  client.kill(); extension.stop();
+});
+
+test('a real click is refused before the mouse goes down when the page no longer has the element at the point or the tab is not in front', async () => {
+  const { env } = setup({ EBU_FAKE_FOCUS: '{"broughtForward":false,"restored":true}' });
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  await helperUp(client);
+  extension.handlers['page.hit'] = (p, reply) => reply({ tabActive: true, hit: false, coveredBy: 'dialog "Cookie settings"' });
+  const covered = await client.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.ok(covered.isError && text(covered).startsWith('NOT_INTERACTABLE'), text(covered));
+  assert.match(text(covered), /Cookie settings.*No click was sent/);
+  const hit = extension.log.find(m => m.op === 'page.hit');
+  assert.deepEqual([hit.params.id, hit.params.ref, hit.params.x, hit.params.y], [102, 'e1', 58, 50]);
+  extension.handlers['page.hit'] = (p, reply) => reply({ tabActive: false });
+  const switched = await client.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.ok(switched.isError && text(switched).startsWith('NOT_VISIBLE'), text(switched));
+  assert.match(text(switched), /no longer the tab showing.*No click was sent/);
+  assert.ok(!helperLog(env).some(e => e.pressed), 'no press went out');
+  // Agreed by the page, the click goes out, and Chrome that was already in front is not said to have come forward
+  extension.handlers['page.hit'] = undefined;
+  const ok = await client.call('click', { tab: 't102', ref: 'e1', real: true });
+  assert.ok(!ok.isError, text(ok));
+  assert.ok(helperLog(env).some(e => e.pressed === 'input.click'));
+  assert.equal(ok.structuredContent.effect.windowBroughtForward, false);
+  assert.doesNotMatch(text(ok), /Chrome came forward/);
+  client.kill(); extension.stop();
+});
+
+test('a saved login checks its field the same way and reports focus left with the user, and a prompt is pressed by its id', async () => {
+  const focus = { broughtForward: true, restoredFocus: false, restored: false, restoreProblem: "'Notepad' came to the front meanwhile, so it was left there." };
+  const { env } = setup({ EBU_FAKE_FOCUS: JSON.stringify(focus) });
+  const client = new Client(env);
+  await client.init();
+  const extension = new FakeExtension(env).start();
+  await helperUp(client);
+  const r = await client.call('sign_in_with_saved_login', { tab: 't102', ref: 'e3', account: 'ada@example.com' });
+  assert.ok(!r.isError, text(r));
+  assert.equal(extension.log.find(m => m.op === 'page.hit').params.ref, 'e3');
+  assert.equal(r.structuredContent.focusRestored, false);
+  assert.match(text(r), /Focus did not return to the previous window\. 'Notepad' came to the front meanwhile/);
+  const pressed = await client.call('browser_prompts', { action: 'press', id: 5, button: 'Allow' });
+  assert.ok(!pressed.isError, text(pressed));
+  assert.equal(helperLog(env).find(e => e.op === 'prompts.press').params.id, 5);
+  client.kill(); extension.stop();
+});

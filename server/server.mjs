@@ -10,6 +10,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { VERSION, repoDir, ensureStateDir, logTo, newToken, onJsonLines, pipePath, readJson, sendLine, serverJson, sleep, stateDir, writeJsonAtomic } from './common.mjs';
 import { launchChrome, profileInUse } from './chrome.mjs';
 import { FileError, confirmFile, downloadsDir, moveFile, resolveFolder, safeName, uniquePath } from './files.mjs';
+import { RESERVE_MS, msLeft, outsideCall, withDeadline } from './deadline.mjs';
 import { HelperClient } from './helper-client.mjs';
 import * as messages from './messages.mjs';
 import { schemaOf, toolNames } from './tools.mjs';
@@ -138,8 +139,11 @@ async function extensionDiagnosis() {
   return 'Chrome is running but the Easy Browser Use extension has not connected. It may be missing, turned off, or blocked in this Chrome profile.';
 }
 
-async function extRequest(op, params = {}, timeoutMs = OP_MS) {
+// Nothing goes to Chrome once the call's time is up, and no answer is waited for past it
+async function extRequest(op, params = {}, limitMs = OP_MS) {
   await ensureExtension();
+  const timeoutMs = Math.min(limitMs, msLeft());
+  if (timeoutMs <= 0) throw new ToolError('EXPIRED', 'The call\'s time ran out before its next step in Chrome, so that step was not started.');
   const id = `r${generation}-${nextExtId++}`;
   const answer = await new Promise(resolve => {
     const timer = setTimeout(() => {
@@ -301,7 +305,8 @@ async function chromeWindowOf(dialog) {
 }
 
 // Actions that can raise a dialog run one at a time per Chrome window, so a dialog in a window has at most one
-// action it can belong to, even with five agents sharing the agents' window
+// action it can belong to, even with five agents sharing the agents' window. An action still waiting its turn when
+// its call's time is up gives up its place and never runs.
 const windowLocks = new Map();
 const unclaimedPrompts = new Map(); // Chrome window id -> prompts no single action could claim
 async function withWindowLock(windowId, run) {
@@ -310,11 +315,22 @@ async function withWindowLock(windowId, run) {
   const mine = new Promise(done => { release = done; });
   const chain = before.then(() => mine);
   windowLocks.set(windowId, chain);
-  await before;
-  try { return await run(); } finally {
+  const done = () => {
     release();
     if (windowLocks.get(windowId) === chain) windowLocks.delete(windowId);
+  };
+  let timer;
+  const left = msLeft();
+  const turn = await Promise.race([
+    before.then(() => true),
+    ...(Number.isFinite(left) ? [new Promise(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, left)); })] : []),
+  ]);
+  clearTimeout(timer);
+  if (!turn) {
+    before.then(done);
+    throw new ToolError('EXPIRED', 'Another action in the same Chrome window ran until this call\'s time was up, so this one was not started.');
   }
+  try { return await run(); } finally { done(); }
 }
 
 async function onHelperEvent({ event: kind, data }) {
@@ -384,10 +400,13 @@ function maybeAutoSave(dialog) {
   autoSave(dialog);
 }
 
-async function autoSave(dialog) {
+// The server answers it for the action that raised it, on its own time, whichever call is running
+function autoSave(dialog) { return outsideCall(() => autoSaveNow(dialog)); }
+
+async function autoSaveNow(dialog) {
   dialog.handled = { pending: true };
   const folder = await downloadsDir();
-  const answer = await helper.request('file_dialog.save', { folder, existing: true, window: dialog.window.id, dialog: dialog.id, timeoutMs: 10000 }, 10000);
+  const answer = await helper.request('file_dialog.save', { folder, existing: true, window: dialog.window.id, dialog: dialog.id }, { limitMs: 10000 });
   if (answer.ok) {
     try { const file = await confirmSaved(answer.result); dialog.handled = { saved: file.path, bytes: file.bytes }; } catch (error) { dialog.handled = { error: { message: error.message } }; }
   } else dialog.handled = { error: answer.error };
@@ -431,8 +450,8 @@ async function confirmSaved(result) {
   }
 }
 
-async function helperCall(op, params, timeoutMs = 20000) {
-  const answer = await helper.request(op, params, timeoutMs);
+async function helperCall(op, params, options) {
+  const answer = await helper.request(op, params, options);
   if (!answer.ok) {
     const { code = 'HELPER_UNAVAILABLE', message, data, shown } = answer.error ?? {};
     throw new ToolError(code, message, data ?? (shown ? { shown } : undefined));
@@ -664,7 +683,7 @@ const handlers1 = {
     if (!a.ref && !a.url) {
       // Answer a Save As that is already open, or one that appears shortly
       const win = await windowOf(id);
-      const r = await helperCall('file_dialog.save', { folder, ...(filename ? { path: join(folder, filename) } : {}), existing: true, window: helperWindow(win), timeoutMs: 15000 }, 17000);
+      const r = await helperCall('file_dialog.save', { folder, ...(filename ? { path: join(folder, filename) } : {}), existing: true, window: helperWindow(win) }, { limitMs: 15000 });
       return { ...(await confirmSaved(r)), how: 'save_as' };
     }
     // First route: fetch inside the signed-in page, so cookies and sign-in come along
@@ -749,7 +768,7 @@ async function clickDownload(id, a, folder, filename, fetchError, win) {
       const d = await dialog.promise;
       if (!d) throw new ToolError('DIALOG_UNANSWERED', 'Chrome asked where to save, but no Save As window could be tied to this tab\'s window, so none was answered.');
       const target = filename ? join(folder, filename) : undefined;
-      const answer = await helperCall('file_dialog.save', { folder, ...(target ? { path: target } : {}), existing: true, window: d.window.id, dialog: d.id, timeoutMs: 10000 }, 12000);
+      const answer = await helperCall('file_dialog.save', { folder, ...(target ? { path: target } : {}), existing: true, window: d.window.id, dialog: d.id }, { limitMs: 10000 });
       return { ...(await confirmSaved(answer)), how: 'click_save_as' };
     }
     dialog.cancel();
@@ -782,7 +801,7 @@ const handlers2 = {
     }
     if (!a.ref) {
       const win = await windowOf(id);
-      const r = await helperCall('file_dialog.open', { paths: a.paths, existing: true, window: helperWindow(win), timeoutMs: 15000 }, 17000);
+      const r = await helperCall('file_dialog.open', { paths: a.paths, existing: true, window: helperWindow(win) }, { limitMs: 15000 });
       return { tab: tabRef(id), attached: r.opened ?? a.paths.length, how: 'open_dialog' };
     }
     const files = [];
@@ -817,14 +836,14 @@ const handlers2 = {
       window: helperWindow({ ...place.window, activeTabTitle: place.title, tabs: (await windowOf(id).catch(() => undefined))?.tabs }),
       field: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
       ...(a.account ? { account: a.account } : {}),
-    }, 30000);
-    return { tab: tabRef(id), picked: r.picked };
+    }, { limitMs: 30000, onConfirm: pageAgrees(id, a.ref) });
+    return { tab: tabRef(id), picked: r.picked, ...focusOutcome(r) };
   },
 
   async browser_prompts(session, a) {
     if (a.action === 'press') {
       if (!a.button) throw new ToolError('INVALID_ARGUMENT', 'Give the button to press.');
-      await helperCall('prompts.press', { title: a.title, button: a.button });
+      await helperCall('prompts.press', { ...(a.id !== undefined ? { id: a.id } : {}), ...(a.title ? { title: a.title } : {}), button: a.button });
       return { pressed: a.button, ...(a.title ? { title: a.title } : {}) };
     }
     const r = await helperCall('prompts.list', {});
@@ -915,7 +934,7 @@ const isPrompt = p => Array.isArray(p.buttons) && p.buttons.length > 0
 // started are reported with their whole text and buttons
 async function promptsRaised(action, win) {
   if (!helper.state().running) return [];
-  const answer = await helper.request('prompts.list', {}, 3000);
+  const answer = await helper.request('prompts.list', {}, { limitMs: 3000 });
   if (!answer.ok) return [];
   let windows;
   try { ({ windows = [] } = await extRequest('tabs.list', {}, 5000)); } catch { return []; }
@@ -1006,26 +1025,27 @@ async function realClick(session, a) {
     // The extension watches the page around a click it does not make itself, as it does around its own
     const observing = await extRequest('page.observe', { id, phase: 'start', ...(a.confirm_dialogs === true ? { dialogs: 'accept' } : {}) }, 10000).then(() => true, () => false);
     try {
-      done = await helperCall('input.click', request, 20000);
+      done = await helperCall('input.click', request, { limitMs: 20000, onConfirm: pageAgrees(id, a.ref) });
       log('real click done', done);
     } catch (error) {
       log('real click failed', error.code, error.message, error.data ?? '');
-      if (observing) extRequest('page.observe', { id, phase: 'end' }, 25000).catch(() => {});
+      if (observing) outsideCall(() => extRequest('page.observe', { id, phase: 'end' }, 25000).catch(() => {}));
       error.detail = `${error.detail ?? error.message} Chrome was asked to bring the tab's window forward before this.`;
       throw error;
     }
-    const extra = { ...(done.restoredFocus ? { focusRestored: true } : {}), ...(done.restored ? { windowRestored: true } : {}) };
+    const extra = { ...focusOutcome(done), ...(done.restored ? { windowRestored: true } : {}) };
+    const windowBroughtForward = done.broughtForward === true;
     if (observing) {
       try {
         const seen = await extRequest('page.observe', { id, phase: 'end' }, 25000);
-        const effect = { ...(seen.effect ?? {}), did: 'real click', windowBroughtForward: true };
+        const effect = { ...(seen.effect ?? {}), did: 'real click', windowBroughtForward };
         return { effect: { ...effect, ...observed(effect) }, ...extra };
       } catch (error) { log('page.observe end failed', error.message); }
     }
     // Without the extension's watch only the tab's address and title can be compared
     await sleep(800);
     const after = await tabInfo(id);
-    const effect = { did: 'real click', windowBroughtForward: true, confirmed: false };
+    const effect = { did: 'real click', windowBroughtForward, confirmed: false };
     if (after && before && (after.url !== before.url)) effect.navigated = { url: after.url, title: after.title };
     else if (after && before && after.title !== before.title) effect.title = after.title;
     return { effect: { ...effect, ...observed(effect) }, ...extra };
@@ -1041,6 +1061,26 @@ function observed(effect) {
   const seen = effect.navigated || effect.changed || effect.newText?.length || effect.download || effect.downloads?.length
     || effect.chromeDownloads?.length || effect.dialogs?.length || effect.openedTabs?.length || effect.title || effect.filePicker;
   return seen ? { observed: 'change' } : { observed: 'none', confirmed: false };
+}
+
+// The page's own check, made by the helper just before the mouse goes down at a point (CSS pixels of the viewport):
+// the tab still shows in its window, and the element is what is under the point, after any hover change
+function pageAgrees(id, ref) {
+  return async point => {
+    const r = await extRequest('page.hit', { id, ref, x: point?.x, y: point?.y }, 5000);
+    if (r.tabActive === false) return { go: false, code: 'NOT_VISIBLE', message: `${tabRef(id)} was no longer the tab showing in its window.` };
+    if (!r.hit) return { go: false, code: 'NOT_INTERACTABLE', message: `${r.coveredBy ? `${r.coveredBy} was` : 'Something else was'} over [${ref}] at the point the mouse would press.` };
+    return { go: true };
+  };
+}
+
+// What the helper confirmed about focus after a step that brought Chrome forward: present only when focus moved
+function focusOutcome(r) {
+  return {
+    ...(typeof r.restoredFocus === 'boolean' ? { focusRestored: r.restoredFocus } : {}),
+    ...(r.restoredFocus === false && r.restoreProblem ? { focusNote: r.restoreProblem } : {}),
+    ...(r.broughtForward === true ? { broughtForward: true } : {}),
+  };
 }
 
 // The control a ref names, as the page shows it (role and name), so a real click's result names it like a click does
@@ -1133,7 +1173,8 @@ function onClient(socket) {
       const started = Date.now();
       let reply;
       try {
-        const { content, data } = await runTool(session, message.tool, message.args ?? {});
+        if (!Number.isFinite(message.deadline)) throw new ToolError('INVALID_ARGUMENT', 'The call came without a deadline.');
+        const { content, data } = await withDeadline(message.deadline - RESERVE_MS, () => runTool(session, message.tool, message.args ?? {}));
         reply = { type: 'result', id: message.id, ok: true, content, data };
       } catch (error) {
         const code = error.code ?? 'INTERNAL';

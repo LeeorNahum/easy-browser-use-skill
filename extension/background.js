@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-15.13';
+const BUILD = '3.0.0-2026-12-15.14';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -1103,6 +1103,16 @@ const OPS = {
     const r = await page(Number(id), 'rect', { ref }, refFrame(ref));
     const { tab, window } = await windowOf(id);
     return { ...r, window, title: tab.title, tabActive: tab.active };
+  },
+  // The check the desktop helper makes just before it presses the mouse at a point it already
+  // moved the pointer to: the tab still shows in its window, and the element is what the page has
+  // under that point. Nothing scrolls or moves.
+  async 'page.hit'({ id, ref, x, y }) {
+    if (refFrame(ref)) throw new Fail('UNSUPPORTED', `${ref} is inside a frame, and its position on screen cannot be given yet.`);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Fail('INVALID_ARGUMENT', 'page.hit needs x and y in CSS pixels of the viewport.');
+    const tab = await getTab(Number(id));
+    if (!tab.active) return { tabActive: false };
+    return { tabActive: true, ...(await page(Number(id), 'hitTest', { ref, x, y }, 0, 4000)) };
   },
   'page.screenshot': screenshot,
   'page.eval': evaluate,
