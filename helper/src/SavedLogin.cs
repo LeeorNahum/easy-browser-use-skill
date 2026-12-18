@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 
@@ -32,34 +33,33 @@ namespace EasyBrowserUse.Helper
         }
 
         // Chrome builds a saved password's row from its username, a line of password dots, and the
-        // name "Password for <username>", followed by the site when it differs. Its other rows, such
-        // as the offer to suggest a strong password, have neither the dots nor that name. The dots
-        // mark the row in any language. The name is read only in English.
+        // name "Password for <username>", followed by ", " and the site when it differs. Its other
+        // rows, such as the offer to suggest a strong password, have neither the dots nor that name.
+        // The dots mark the row in any language. The name is read only in English.
         const char Dot = '\u2022';
         const string PasswordFor = "Password for ";
+        // The site Chrome appends to the name is a host name. A username may itself hold ", ", so only
+        // a trailing part shaped like a host is taken for the site.
+        static readonly Regex SiteAfter = new Regex(@", [a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$", RegexOptions.IgnoreCase);
 
         static bool IsDots(string s) { var t = s.Trim(); return t.Length > 0 && t.All(ch => ch == Dot); }
 
-        // The username a saved password's row fills, as its own line shows it. Null for any other row.
+        // The username a saved password's row fills, as its own line shows it, or as its name gives it
+        // without the site. Null for any other row.
         internal static string Username(Row row)
         {
             if (row.Texts.Any(IsDots)) return row.Texts.Where(t => !IsDots(t)).Select(t => t.Trim()).FirstOrDefault();
             foreach (var name in row.Names)
                 if (name.StartsWith(PasswordFor, StringComparison.OrdinalIgnoreCase) && name.Trim().Length > PasswordFor.Length)
-                    return name.Substring(PasswordFor.Length).Trim();
+                    return SiteAfter.Replace(name.Substring(PasswordFor.Length).Trim(), "").Trim();
             return null;
         }
 
-        // The account is the row's whole username, never a part of it, without regard to case. A
-        // username read from the name may be followed by ", " and the site.
+        // The account is the row's whole username, never a part of it, without regard to case
         internal static bool Offers(Row row, string account)
         {
-            var c = StringComparison.OrdinalIgnoreCase;
-            var a = account.Trim();
             var user = Username(row);
-            if (user == null) return false;
-            if (row.Texts.Any(IsDots)) return string.Equals(user, a, c);
-            return string.Equals(user, a, c) || user.StartsWith(a + ", ", c);
+            return user != null && string.Equals(user, account.Trim(), StringComparison.OrdinalIgnoreCase);
         }
 
         // The saved passwords' rows that fill this account, and the usernames of every saved password
@@ -147,6 +147,7 @@ namespace EasyBrowserUse.Helper
                     throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome closed or moved its list before a login was chosen. " + NotChosen);
 
                 // Chosen through UI Automation, which needs neither focus nor a key press
+                Due.ChoseLoginAt = Program.NowMs();
                 string how = TryInvoke(target);
                 if (how == null)
                     throw new HelperError("INTERNAL", "Chrome's row for '" + result["picked"] + "' could not be chosen through UI Automation. " + NotChosen);

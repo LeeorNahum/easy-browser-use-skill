@@ -60,9 +60,14 @@ namespace EasyBrowserUse.Helper
 
             // A row read by its name only, with the site after the username
             var named = new List<SavedLogin.Row> { Row(true, "Password for ada@example.com, login.example.com"), Manage() };
-            Expect("a username followed by its site", named, "ada@example.com", 1, "ada@example.com, login.example.com");
-            Expect("the site alone", named, "login.example.com", 0, "ada@example.com, login.example.com");
-            Expect("part of a named username", named, "ada", 0, "ada@example.com, login.example.com");
+            Expect("a username followed by its site", named, "ada@example.com", 1, "ada@example.com");
+            Expect("the site alone", named, "login.example.com", 0, "ada@example.com");
+            Expect("part of a named username", named, "ada", 0, "ada@example.com");
+
+            // A username that holds a comma, read by its name only, with and without a site after it
+            var comma = new List<SavedLogin.Row> { Row(true, "Password for ada, jr"), Row(true, "Password for ada, jr, login.example.com"), Manage() };
+            Expect("the start of a username with a comma", comma, "ada", 0, "ada, jr");
+            Expect("a whole username with a comma", comma, "ada, jr", 2, "ada, jr");
 
             // In another language the dots still mark the row, and its own line gives the username
             var german = new List<SavedLogin.Row> { Row(true, "Passwort f\u00fcr ada@example.com", "ada@example.com", Dots), Row(true, "Starkes Passwort vorschlagen\u2026", "Starkes Passwort vorschlagen\u2026"), Manage() };
@@ -83,6 +88,7 @@ namespace EasyBrowserUse.Helper
             return new Seen { Hwnd = new IntPtr(hwnd), Kind = "credential", Title = "Windows Security", FirstSeen = firstSeen, Browser = new IntPtr(ownedBy) };
         }
 
+        // since is when the request chose a saved login, or long.MaxValue for one that chose none
         static void SignInPrompts()
         {
             var raised = new HashSet<IntPtr>();
@@ -92,10 +98,13 @@ namespace EasyBrowserUse.Helper
             // A prompt a Chrome window owns
             var owned = Prompt(2, 1000, 77);
             Check(Program.ForChrome(new List<Seen> { other, owned }, 2000, raised) == owned, "a prompt Chrome owns does not stop the step");
-            // A prompt that appeared during the request, such as Chrome's check after a saved login
+            // Another program's prompt that appears while a request runs that chose no saved login
+            var unrelated = Prompt(5, 2500, 0);
+            Check(Program.ForChrome(new List<Seen> { unrelated }, long.MaxValue, raised) == null && raised.Count == 0, "another program's prompt during a request that chose no saved login stops the step");
+            // A prompt that appeared after a saved login was chosen, Chrome's check of the user
             var during = Prompt(3, 2500, 0);
-            Check(Program.ForChrome(new List<Seen> { other, during }, 2000, raised) == during, "a prompt that appeared during the request does not stop it");
-            Check(Program.ForChrome(new List<Seen> { other, during }, 9000, raised) == during, "a prompt that appeared during an earlier request no longer counts while it is open");
+            Check(Program.ForChrome(new List<Seen> { other, during }, 2000, raised) == during, "a prompt that appeared after a saved login was chosen does not stop the step");
+            Check(Program.ForChrome(new List<Seen> { other, during }, long.MaxValue, raised) == during, "Chrome's check of the user no longer counts in a later request while it is open");
             // Once closed it is forgotten
             Check(Program.ForChrome(new List<Seen> { other }, 9000, raised) == null && raised.Count == 0, "a closed prompt is still remembered");
             // A prompt the helper found open when it started (first seen 0) is older than any request

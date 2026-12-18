@@ -414,10 +414,12 @@ namespace EasyBrowserUse.Helper
     static class Due
     {
         static int at = Environment.TickCount + 15000;
-        // When the request arrived, in Unix ms, so a prompt first seen after it appeared during the request
-        public static long StartedAt;
+        // When this request chose a saved login, in Unix ms. A sign-in prompt first seen from then on
+        // is Chrome asking Windows to verify the user, whichever program shows it. Before that, and in
+        // every other request, only a prompt a Chrome window owns is Chrome's.
+        public static long ChoseLoginAt = long.MaxValue;
 
-        public static void Start(long ms) { at = Environment.TickCount + (int)Math.Max(0, Math.Min(ms, 600000)); StartedAt = Program.NowMs(); }
+        public static void Start(long ms) { at = Environment.TickCount + (int)Math.Max(0, Math.Min(ms, 600000)); ChoseLoginAt = long.MaxValue; }
 
         public static int Left { get { return Math.Max(0, unchecked(at - Environment.TickCount)); } }
 
@@ -676,21 +678,19 @@ namespace EasyBrowserUse.Helper
             if (c != null) throw UserOnly(c, notDone);
         }
 
-        // Sign-in prompts that appeared while a request of this helper ran, which Chrome may have
-        // raised, such as its own check of the user after a saved login is chosen. Each one counts
-        // until it closes.
+        // Sign-in prompts that appeared after a saved login was chosen: Chrome's own check of the user,
+        // which no Chrome window owns. Each one counts until it closes.
         static readonly HashSet<IntPtr> raisedMeanwhile = new HashSet<IntPtr>();
 
         public static Seen OpenUserOnlyPrompt()
         {
             var open = watcher.Snapshot().Where(x => x.Kind == "credential").ToList();
-            lock (raisedMeanwhile) return ForChrome(open, Due.StartedAt, raisedMeanwhile);
+            lock (raisedMeanwhile) return ForChrome(open, Due.ChoseLoginAt, raisedMeanwhile);
         }
 
-        // A sign-in prompt for Chrome among those open: one a Chrome window owns, or one that appeared
-        // while a request of this helper ran, since the request that started at since. raised keeps the
-        // latter until they close. A prompt another program raised before is left out, since it is no
-        // reason to stop.
+        // A sign-in prompt for Chrome among those open: one a Chrome window owns, or one first seen
+        // since a saved login was chosen, at since. raised keeps the latter until they close. Any other
+        // program's prompt is left out, since it is no reason to stop.
         internal static Seen ForChrome(List<Seen> open, long since, HashSet<IntPtr> raised)
         {
             raised.RemoveWhere(h => !open.Any(x => x.Hwnd == h));
