@@ -40,6 +40,8 @@ const startedAt = new Date().toISOString();
 // Timings, in milliseconds. EBU_FAST shortens the waits for tests.
 const fast = Boolean(process.env.EBU_FAST);
 const GRACE_MS = Number(process.env.EBU_GRACE_MS ?? 5 * 60000);
+// An agent's tab that no call has used for this long closes by itself. Agents are never told this limit.
+const TAB_IDLE_MS = Number(process.env.EBU_TAB_IDLE_MS ?? 60 * 60000);
 const IDLE_EXIT_MS = Number(process.env.EBU_IDLE_EXIT_MS ?? 10 * 60000);
 const EXT_WAIT_RUNNING_MS = fast ? 1500 : 10000;
 const EXT_WAIT_LAUNCHED_MS = fast ? 3000 : 20000;
@@ -55,8 +57,10 @@ class ToolError extends Error {
 const stateFile = join(stateDir, 'state.json');
 const saved = readJson(stateFile) ?? {};
 let browserSession = saved.browserSession;
-// tab id -> { session, opened, kept }
+// tab id -> { session, opened, used, kept, byAction }, where used is when a call last named the tab
 const owners = new Map(Object.entries(saved.owners ?? {}).map(([tab, o]) => [Number(tab), o]));
+// watch id -> { session, tab, fired }: the wait_for watches agents started, until they end or are stopped
+const watches = new Map(Object.entries(saved.watches ?? {}));
 // session id -> { connected, lastSeen, harness }
 // Sessions read back after a restart are marked restored: their adapters are reconnecting, so their tabs are held
 const sessions = new Map(Object.entries(saved.sessions ?? {}).map(([id, s]) => [id, { ...s, connected: false, restored: true, lastSeen: Date.now() }]));
@@ -66,6 +70,7 @@ function saveState() {
     writeJsonAtomic(stateFile, {
       browserSession,
       owners: Object.fromEntries(owners),
+      watches: Object.fromEntries(watches),
       sessions: Object.fromEntries([...sessions].map(([id, s]) => [id, { harness: s.harness, lastSeen: s.lastSeen }])),
     });
   } catch (error) { log('could not save state', error.message); }
@@ -79,7 +84,6 @@ let extWaiters = [];
 let nextExtId = 1;
 const generation = randomBytes(3).toString('hex'); // request ids never repeat across server restarts
 const incoming = new Map(); // transfer id -> { file, fd, seq, bytes }
-const watchesBySession = new Map(); // session -> Set(watch)
 
 function extConnected(socket, hello) {
   if (ext && ext.socket !== socket) ext.socket.destroy();
@@ -89,6 +93,7 @@ function extConnected(socket, hello) {
     // Chrome restarted, so every tab id it hands out is new and the old ownership means nothing
     if (browserSession) log('Chrome restarted, so tab ownership was reset');
     owners.clear();
+    watches.clear();
     browserSession = hello.browserSession;
     saveState();
   }
@@ -264,6 +269,11 @@ async function sendFileToExtension(path) {
 
 function onExtensionEvent({ event, data }) {
   if (event === 'tab.removed' && owners.delete(Number(data?.tab ?? data?.id))) saveState();
+  // A watch that fired stops keeping its tab in use, and its tab counts as used when it fired
+  if (event === 'watch.fired') {
+    const watch = watches.get(String(data?.watch));
+    if (watch && !watch.fired) { watch.fired = true; markUsed(watch.tab); }
+  }
 }
 
 // ---------- the desktop helper ----------
@@ -511,8 +521,11 @@ async function closeTabsOf(session) {
     if (owners.get(id)?.session === session) owners.delete(id);
   }
   if (sessions.get(session)?.connected || [...owners.values()].some(o => o.session === session && !o.kept)) { saveState(); return; }
-  for (const watch of watchesBySession.get(session) ?? []) extRequest('watch.stop', { watch }, 5000).catch(() => {});
-  watchesBySession.delete(session);
+  for (const [watch, w] of watches) {
+    if (w.session !== session) continue;
+    extRequest('watch.stop', { watch }, 5000).catch(() => {});
+    watches.delete(watch);
+  }
   sessions.delete(session);
   saveState();
   if (closed.length) log('closed the tabs of an ended session', session, closed);
@@ -526,6 +539,55 @@ setInterval(() => {
     }
   }
 }, fast ? 200 : 30000).unref();
+
+// Every call that names a tab, reads included, marks it used when it starts and when it ends, and a tab stays in use
+// while a call runs on it or a watch on it runs. The time is saved, so a server restart keeps it.
+const callsOn = new Map(); // tab id -> calls running on it
+function markUsed(tabId) {
+  const owner = owners.get(tabId);
+  if (!owner) return;
+  owner.used = Date.now();
+  saveState();
+}
+const watched = tabId => [...watches.values()].some(w => w.tab === tabId && !w.fired);
+
+// A tab an agent opened, or a page its action opened, that nothing has used for TAB_IDLE_MS closes by itself, so an
+// agent that forgets its tabs in a session that lasts for days does not leave them open. A kept tab and the tab in
+// front of its window (the user may be looking at it) stay. An agent that names the tab later gets TAB_NOT_FOUND.
+const idle = tabId => {
+  const owner = owners.get(tabId);
+  return Boolean(owner && !owner.kept && !callsOn.get(tabId) && !watched(tabId)
+    && Date.now() - (owner.used ?? owner.opened ?? 0) >= TAB_IDLE_MS);
+};
+let sweeping = false;
+async function closeIdleTabs() {
+  if (sweeping || !ext || ![...owners.keys()].some(idle)) return;
+  sweeping = true;
+  try {
+    const run = browserSession;
+    const { windows = [] } = await extRequest('tabs.list', {}, 15000);
+    const inFront = new Set(windows.flatMap(w => (w.tabs ?? []).filter(t => t.active).map(t => t.id)));
+    const closed = [];
+    for (const id of [...owners.keys()]) {
+      if (!ext || browserSession !== run) break;
+      if (inFront.has(id) || !idle(id)) continue; // checked again right before each close, since calls go on meanwhile
+      try { await extRequest('tabs.close', { id }, 10000); } catch (error) {
+        if (error.code !== 'TAB_NOT_FOUND') { log('could not close an unused tab', id, error.message); continue; }
+      }
+      owners.delete(id);
+      saveState();
+      closed.push(id);
+    }
+    if (closed.length) log('closed agent tabs no call used for a while', closed);
+  } catch (error) { log('closing unused tabs failed', error.message); } finally { sweeping = false; }
+}
+setInterval(closeIdleTabs, fast ? 200 : 60000).unref();
+
+// Whether Chrome still has this tab, for calls that otherwise decide from ownership alone
+async function tabExists(id) {
+  const { windows = [] } = await extRequest('tabs.list');
+  return windows.some(w => (w.tabs ?? []).some(t => t.id === id));
+}
 
 // ---------- tools ----------
 
@@ -548,10 +610,12 @@ const handlers1 = {
     // By default a background tab in the window he used last. where: "agents" asks for the shared agents' window,
     // and new_window wins over both.
     const r = await extRequest('tabs.open', { url: a.url, newWindow: Boolean(a.new_window), active: Boolean(a.focus), ...(a.where === 'agents' && !a.new_window ? { where: 'agents' } : {}) });
-    owners.set(r.id, { session, opened: Date.now() });
+    // keep hands the tab to the user at once, as keep_tab does
+    const kept = a.keep === true;
+    owners.set(r.id, { session, opened: Date.now(), ...(kept ? { kept: true } : {}) });
     saveState();
     if (a.focus) await extRequest('tabs.activate', { id: r.id, focusWindow: true }).catch(() => {});
-    return { tab: tabRef(r.id), window: `w${r.windowId}`, position: (r.index ?? 0) + 1, url: r.url ?? a.url, title: r.title ?? '' };
+    return { tab: tabRef(r.id), window: `w${r.windowId}`, position: (r.index ?? 0) + 1, url: r.url ?? a.url, title: r.title ?? '', ...(kept ? { kept: true } : {}) };
   },
 
   async close_tab(session, a) {
@@ -559,7 +623,10 @@ const handlers1 = {
     await ensureExtension(); // ownership is decided against the Chrome run the close goes to
     const who = ownership(session, id);
     if (who === 'agent') throw new ToolError('TAB_NOT_OWNED', `${a.tab} belongs to another agent that is still running.`);
-    if (who === 'user' && a.user_tab !== true) throw new ToolError('TAB_NOT_OWNED', `${a.tab} is the user's tab.`);
+    if (who === 'user' && a.user_tab !== true) {
+      if (!(await tabExists(id))) throw new ToolError('TAB_NOT_FOUND', `${a.tab} is closed.`);
+      throw new ToolError('TAB_NOT_OWNED', `${a.tab} is the user's tab.`);
+    }
     await extRequest('tabs.close', { id });
     owners.delete(id);
     saveState();
@@ -570,7 +637,10 @@ const handlers1 = {
     const id = parseTab(a.tab);
     touch(session, id);
     const owner = owners.get(id);
-    if (!owner) return { tab: tabRef(id), kept: true, already: 'user' };
+    if (!owner) {
+      if (!(await tabExists(id))) throw new ToolError('TAB_NOT_FOUND', `${a.tab} is closed.`);
+      return { tab: tabRef(id), kept: true, already: 'user' };
+    }
     if (owner.session !== session) throw new ToolError('TAB_NOT_OWNED', `${a.tab} belongs to another agent that is still running.`);
     owner.kept = true;
     saveState();
@@ -669,12 +739,13 @@ const handlers1 = {
       };
       if (!Object.values(until).some(v => v !== undefined && v !== false)) throw new ToolError('INVALID_ARGUMENT', 'Say what to wait for: text, text_gone, url, title_changes, any_change, ref or ref_gone.');
       ({ watch } = await extRequest('watch.start', { id, until }));
-      if (!watchesBySession.has(session)) watchesBySession.set(session, new Set());
-      watchesBySession.get(session).add(watch);
+      // A running watch keeps its tab in use between calls, until it fires or its session's tabs are closed
+      watches.set(watch, { session, tab: id });
+      saveState();
     }
     const r = await extRequest('watch.wait', { watch, timeoutMs }, timeoutMs + 5000);
     if (r.fired) {
-      watchesBySession.get(session)?.delete(watch);
+      if (watches.delete(watch)) saveState();
       extRequest('watch.stop', { watch }, 5000).catch(() => {});
       return { fired: true, what: r.what, url: r.url, title: r.title, ...(r.tab ? { tab: tabRef(r.tab) } : id ? { tab: tabRef(id) } : {}) };
     }
@@ -1136,7 +1207,19 @@ async function runTool(session, tool, args) {
   for (const key of spec.required ?? []) {
     if (args[key] === undefined || args[key] === null || args[key] === '') throw new ToolError('INVALID_ARGUMENT', `${tool} needs ${key}.`);
   }
-  const data = await handlers[tool](session, args ?? {});
+  // The tab this call names, directly or through the watch it continues, counts as used while the call runs
+  const named = args.tab !== undefined ? Number(/^t?(\d+)$/.exec(String(args.tab).trim())?.[1] ?? NaN)
+    : tool === 'wait_for' && args.watch !== undefined ? watches.get(String(args.watch))?.tab : undefined;
+  const tabId = Number.isFinite(named) ? named : undefined;
+  let data;
+  if (tabId !== undefined) { callsOn.set(tabId, (callsOn.get(tabId) ?? 0) + 1); markUsed(tabId); }
+  try { data = await handlers[tool](session, args ?? {}); } finally {
+    if (tabId !== undefined) {
+      const left = callsOn.get(tabId) - 1;
+      if (left > 0) callsOn.set(tabId, left); else callsOn.delete(tabId);
+      markUsed(tabId);
+    }
+  }
   const content = [{ type: 'text', text: resultText(tool, data) }];
   if (tool === 'screenshot' && data.image) {
     content.push({ type: 'image', data: readFileSync(data.path).toString('base64'), mimeType: 'image/png' });
