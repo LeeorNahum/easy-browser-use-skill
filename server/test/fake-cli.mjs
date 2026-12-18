@@ -13,6 +13,8 @@ store.calls.push([tool, group, action, ...args]);
 const save = () => writeFileSync(storeFile, JSON.stringify(store, null, 2));
 const done = (code, text = '') => { save(); if (text) (code ? console.error : console.log)(text); process.exit(code); };
 if (group !== 'mcp') done(2, `unknown command ${group}`);
+// A test's harness command that fails whatever it is asked
+if (process.env.EBU_FAKE_CLI_FAIL === tool) done(1, `${tool} failed`);
 
 if (tool === 'claude') {
   const name = args.filter(a => !a.startsWith('-') && a !== 'user')[0];

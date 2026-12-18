@@ -5,7 +5,7 @@
 
 const HOST = 'easy_browser_use';
 // Changes with every change to any of the extension's files, so mixed versions show.
-const BUILD = '3.0.0-2026-12-18.3';
+const BUILD = '3.0.0-2026-12-18.4';
 const VERSION = chrome.runtime.getManifest().version;
 const PAGE_TIMEOUT_MS = 20000;
 globalThis.EBU_TIMING = false;
@@ -29,8 +29,9 @@ class Fail extends Error {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// Called right before a step that changes Chrome or a page. Once the server has stopped
-// waiting, the step does not start, since nobody would hear that it ran.
+// Called right before a step that changes Chrome or a page, with nothing awaited between the
+// check and the step. stopAt comes a moment before the server stops waiting, so a step started in
+// time is heard. Past it the step does not start, since nobody would hear that it ran.
 function beforeStop(stopAt) {
   if (!(Date.now() < stopAt)) throw new Fail('EXPIRED', 'Its next step in Chrome was not started.');
 }
@@ -243,12 +244,13 @@ function sameAddress(a, b) {
 
 // Chrome downloads of exactly this address that began after t0. Chrome's download items name
 // no tab, so any of them may be the user's or another agent's: the caller reports them as seen,
-// never as its own file. A tab's url is its last committed page, so a tab whose navigation
+// never as its own file. Chrome reports a download after creating it, so one this call caused is
+// never stamped before t0. A tab's url is its last committed page, so a tab whose navigation
 // became a download still shows the page from before. Its download item can come a moment
 // after the tab stops loading, so that case waits up to 1.5 s, and never past waitUntil.
 async function downloadsOfAddress(url, t0, tab, before, waitUntil) {
   if (!url) return [];
-  const found = () => [...recentDownloads.values()].filter(d => d.createdAt >= t0 - 50 && !d.byExtensionId && (sameAddress(d.url, url) || sameAddress(d.finalUrl, url)));
+  const found = () => [...recentDownloads.values()].filter(d => d.createdAt >= t0 && !d.byExtensionId && (sameAddress(d.url, url) || sameAddress(d.finalUrl, url)));
   const showsNoNewPage = !sameAddress(tab.url, url) && (!tab.url || tab.url === 'about:blank' || tab.url === before);
   for (const end = Math.min(Date.now() + (showsNoNewPage ? 1500 : 0), waitUntil); !found().length && Date.now() < end;) await sleep(200);
   // A small file finishes in a moment, so its name and size can be given. One Chrome is still
@@ -282,6 +284,7 @@ const tabOps = {
     const deadline = Math.min(t0 + budgetMs, stopAt);
     let tab;
     if (newWindow) {
+      beforeStop(stopAt);
       const w = await chrome.windows.create({ url: target, focused: !!active, type: 'normal' });
       tab = w.tabs[0];
     } else if (where === 'agents') {
@@ -308,9 +311,10 @@ const tabOps = {
 
   // unlessActive leaves the tab open while it is the one showing in its window, checked
   // right before Chrome closes it, so a tab the user just selected is never taken away.
-  async 'tabs.close'({ id, unlessActive = false }) {
+  async 'tabs.close'({ id, unlessActive = false, stopAt }) {
     const t = await getTab(id);
     if (unlessActive && t.active) return { active: true };
+    beforeStop(stopAt);
     await chrome.tabs.remove(t.id);
     return {};
   },
@@ -330,12 +334,14 @@ const tabOps = {
     const result = { url: t.url || t.pendingUrl, title: t.title || '', status: t.status };
     if (t.status !== 'complete') result.note = 'Still loading after 30 s.';
     const chromeDownloads = await downloadsOfAddress(url, t0, t, before.url, deadline);
-    // Chrome counts a navigation that became a download as interrupted, so when a download of
-    // the address was seen, it is reported in place of a failed load
-    if (chromeDownloads.length) return { ...result, chromeDownloads };
+    const seen = chromeDownloads.length ? { chromeDownloads } : {};
     const err = await frameError(tabId);
-    if (err) throw new Fail('NAVIGATION_FAILED', err);
-    return result;
+    // Chrome counts a navigation that became a download as interrupted, and the tab keeps showing
+    // the page from before. A tab that shows this address with Chrome's error page failed to load
+    // it, whatever download of the address another tab started, so that failure is the result and
+    // the download is told beside it.
+    if (err && (!chromeDownloads.length || sameAddress(t.url, url))) throw new Fail('NAVIGATION_FAILED', err, seen);
+    return { ...result, ...seen };
   },
 
   async 'tabs.activate'({ id, focusWindow = true }) {
@@ -382,10 +388,11 @@ let agentWindowQueue = Promise.resolve();
 function openInAgentWindow(url, active, stopAt) {
   const run = agentWindowQueue.then(async () => {
     await loadAgentWindow();
-    beforeStop(stopAt);
     if (agentWindowId != null) {
+      const there = await chrome.windows.get(agentWindowId).then(() => true, () => false);
+      beforeStop(stopAt);
       try {
-        await chrome.windows.get(agentWindowId);
+        if (!there) throw new Error('The agents\' window is closed.');
         const tab = await chrome.tabs.create({ url, windowId: agentWindowId, active: !!active });
         const win = await chrome.windows.get(agentWindowId).catch(() => null);
         if (active) await chrome.windows.update(agentWindowId, { state: 'normal', focused: true });
@@ -397,6 +404,7 @@ function openInAgentWindow(url, active, stopAt) {
     }
     // Not minimized: Chrome stops loading and running pages in a minimized window, so
     // agents' pages there would never answer. The window opens without taking focus.
+    beforeStop(stopAt);
     const w = await chrome.windows.create({ url, type: 'normal', focused: !!active });
     await rememberAgentWindow(w.id);
     return w.tabs[0];
@@ -461,9 +469,10 @@ function scriptingError(e, tab) {
   return new Fail('INTERNAL', m);
 }
 
-async function ensureInjected(tabId, frameIds = [0]) {
+async function ensureInjected(tabId, frameIds = [0], stopAt = Infinity) {
   const tab = await getTab(tabId);
   if (tab.discarded) {
+    beforeStop(stopAt);
     await chrome.tabs.reload(tabId);
     await waitForLoad(tabId, 20000);
   }
@@ -489,37 +498,41 @@ async function injectHooks(tabId, frameId = 0) {
 
 // One script call per op: it runs the op when the content script is already in the
 // frame, and injects it first only when it is not. An op that changes the page passes its
-// request's stopAt, so a run delayed by injecting the script does not start after it.
+// request's stopAt, so a run delayed by injecting the script does not start after it. Chrome
+// can hold a script until the document is ready, so the script itself starts the op only
+// before startBy: while this worker still waits for its answer, and never past stopAt.
 async function page(tabId, op, params = {}, frameId = 0, timeoutMs = PAGE_TIMEOUT_MS, stopAt = Infinity) {
-  const run = () => {
+  const run = ms => {
     beforeStop(stopAt);
-    return chrome.scripting.executeScript({
+    const startBy = Math.min(stopAt, Date.now() + ms);
+    return withTimeout(chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
-      func: (m) => (globalThis.__ebu ? globalThis.__ebu.handle(m) : { missing: true }),
-      args: [{ op, params, build: BUILD }],
-    });
+      func: (m) => (!(Date.now() < m.startBy) ? { late: true } : globalThis.__ebu ? globalThis.__ebu.handle(m) : { missing: true }),
+      args: [{ op, params, build: BUILD, startBy }],
+    }), ms, `The page's answer to ${op}`);
   };
   const deadline = Date.now() + timeoutMs;
   let tab = null;
   let results;
   try {
-    results = await withTimeout(run(), timeoutMs, `The page's answer to ${op}`);
+    results = await run(timeoutMs);
     const first = results && results[0] && results[0].result;
     if (first && (first.missing || first.stale)) {
-      tab = await ensureInjected(tabId, [frameId]);
-      results = await withTimeout(run(), Math.max(1000, deadline - Date.now()), `The page's answer to ${op}`);
+      tab = await ensureInjected(tabId, [frameId], stopAt);
+      results = await run(Math.max(1000, deadline - Date.now()));
     }
   } catch (e) {
     if (e instanceof Fail) throw e;
     tab = tab || await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) throw new Fail('TAB_NOT_FOUND', `No tab ${tabId}. It was probably closed. List the tabs again.`);
     if (tab && tab.discarded) {
-      await ensureInjected(tabId, [frameId]);
+      await ensureInjected(tabId, [frameId], stopAt);
       return page(tabId, op, params, frameId, Math.max(1000, deadline - Date.now()), stopAt);
     }
     throw scriptingError(e, tab);
   }
   const r = results && results[0] && results[0].result;
+  if (r && r.late) throw new Fail('EXPIRED', 'Its next step in Chrome was not started.');
   if (!r || r.missing) throw new Fail('ELEMENT_STALE', 'The page navigated while the extension worked on it. Read the page again.');
   if (r.stale) throw new Fail('INTERNAL', 'The page kept an older copy of the extension\'s script. Reload the page, then try again.');
   // The files on disk are newer than this worker: reload once to run them. The op itself
@@ -891,9 +904,9 @@ async function downloadClick({ id, ref, dialogs, transfer, stopAt }) {
     const why = effect.downloadError ? ` The page's own save failed: ${effect.downloadError}.` : effect.navigated ? ` The page went to ${effect.navigated.url} instead.` : '';
     throw new Fail('DOWNLOAD_FAILED', `Clicking did not start a download.${why}`, { effect });
   }
-  // A download Chrome itself started: follow it to the end.
+  // A download Chrome itself started: follow it to the end, or until the server stops waiting.
   const item = mine[0];
-  const end = Date.now() + 25000;
+  const end = Math.min(Date.now() + 25000, stopAt);
   while (Date.now() < end) {
     const [cur] = await chrome.downloads.search({ id: item.downloadId });
     if (!cur) break;
@@ -909,7 +922,7 @@ async function downloadClick({ id, ref, dialogs, transfer, stopAt }) {
     await sleep(300);
   }
   const [cur] = await chrome.downloads.search({ id: item.downloadId });
-  return { ...describeDownload(cur || { id: item.downloadId, state: 'in_progress' }), how: 'chrome', pageUrl: effect.pageUrl, note: 'Still downloading after 25 s.' };
+  return { ...describeDownload(cur || { id: item.downloadId, state: 'in_progress' }), how: 'chrome', pageUrl: effect.pageUrl, note: 'Still downloading.' };
 }
 
 // ---------- uploads ----------
@@ -1113,12 +1126,12 @@ async function watchStart({ id, until }) {
   return { watch: w.id, fired: !!w.fired, ...(w.fired ? { what: w.fired.what } : {}) };
 }
 
-async function watchWait({ watch, timeoutMs = 40000 }) {
+async function watchWait({ watch, timeoutMs = 40000, stopAt }) {
   await watchesLoaded;
   const w = watches.get(watch);
   if (!w) throw new Fail('WATCH_NOT_FOUND', `${watch} ended, or the extension restarted since it began.`);
   const limit = Math.min(Math.max(Number(timeoutMs) || 0, 0), 50000);
-  const end = Date.now() + limit;
+  const end = Math.min(Date.now() + limit, stopAt);
   while (!w.fired && Date.now() < end) {
     await new Promise(resolve => {
       const done = () => {
@@ -1205,7 +1218,7 @@ const OPS = {
     if (refFrame(ref)) throw new Fail('UNSUPPORTED', `${ref} is inside a frame, so the saved-login list cannot be opened from here yet. Open the frame's page in its own tab.`);
     const r = await page(Number(id), 'focusField', { ref }, refFrame(ref), PAGE_TIMEOUT_MS, stopAt);
     const { tab, window } = await windowOf(id);
-    return { ...r, window, title: tab.title, tabActive: tab.active };
+    return { ...r, window, title: tab.title, url: tab.url, tabActive: tab.active };
   },
   async 'extension.reload'() {
     setTimeout(() => chrome.runtime.reload(), 100);

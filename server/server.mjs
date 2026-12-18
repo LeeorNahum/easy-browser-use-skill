@@ -48,6 +48,12 @@ const IDLE_EXIT_MS = Number(process.env.EBU_IDLE_EXIT_MS ?? 10 * 60000);
 const EXT_WAIT_RUNNING_MS = fast ? 1500 : 10000;
 const EXT_WAIT_LAUNCHED_MS = fast ? 3000 : 20000;
 const OP_MS = 30000;
+// A request tells the extension to start nothing after a moment this long before the server stops waiting for it,
+// so a step it starts in time is answered while the caller still listens
+const EXT_ANSWER_MS = 2000;
+// How long Chrome may still take to carry out a step the extension started just before a request's deadline, once
+// the connection that carried the request has closed and no answer can come
+const EXT_SETTLE_MS = 2000;
 const CHUNK_BYTES = 384 * 1024; // 512 KB once base64, under Chrome's 1 MB limit for host to extension messages
 
 class ToolError extends Error {
@@ -81,7 +87,11 @@ function saveState() {
 // ---------- the extension, through the native host ----------
 
 let ext; // { socket, hello, since }
-const extPending = new Map();
+const extPending = new Map(); // id -> the waiting caller's answer
+// Requests the extension may still act on, whether or not their caller still waits: id -> { socket, deadline }. One
+// leaves when the extension answers it, or, once the connection that carried it has closed, when its deadline and
+// EXT_SETTLE_MS have passed, since the extension starts nothing for a request after its deadline.
+const extOutstanding = new Map();
 let extWaiters = [];
 let nextExtId = 1;
 const generation = randomBytes(3).toString('hex'); // request ids never repeat across server restarts
@@ -156,18 +166,22 @@ async function extRequest(op, params = {}, limitMs = OP_MS) {
   return extSend(op, params, timeoutMs);
 }
 
-// A request to the extension as it is connected now, never launching Chrome or waiting for it. Its deadline is the
-// moment this server stops waiting, and the extension starts nothing in Chrome or a page from then on.
+// A request to the extension as it is connected now, never launching Chrome or waiting for it. Its deadline comes
+// EXT_ANSWER_MS (at most a quarter of the wait) before this server stops waiting, and the extension starts nothing in
+// Chrome or a page from then on. The request counts as under way until extOutstanding lets it go, even when its
+// caller stopped waiting.
 async function extSend(op, params = {}, timeoutMs = OP_MS) {
   const id = `r${generation}-${nextExtId++}`;
-  const deadline = Date.now() + timeoutMs;
+  const deadline = Date.now() + timeoutMs - Math.min(EXT_ANSWER_MS, timeoutMs / 4);
   const answer = await new Promise(resolve => {
     const timer = setTimeout(() => {
       extPending.delete(id);
       resolve({ ok: false, error: { code: 'TIMEOUT', message: `Chrome did not finish ${op} within ${Math.round(timeoutMs / 1000)} s.` } });
     }, timeoutMs);
     extPending.set(id, answer => { clearTimeout(timer); resolve(answer); });
-    if (!ext || !sendLine(ext.socket, { type: 'request', id, op, params, deadline })) {
+    const socket = ext?.socket;
+    if (socket && sendLine(socket, { type: 'request', id, op, params, deadline })) extOutstanding.set(id, { socket, deadline });
+    else {
       clearTimeout(timer);
       extPending.delete(id);
       resolve({ ok: false, error: { code: 'EXTENSION_NOT_CONNECTED', message: 'The extension is not connected.' } });
@@ -180,6 +194,7 @@ async function extSend(op, params = {}, timeoutMs = OP_MS) {
 function handleExtensionMessage(socket, message) {
   if (message.type === 'hello') { extConnected(socket, message); return; }
   if (message.type === 'response') {
+    extOutstanding.delete(message.id);
     const call = extPending.get(message.id);
     if (call) { extPending.delete(message.id); call(message); }
     return;
@@ -655,6 +670,8 @@ async function tabExists(id) {
 
 // ---------- tools ----------
 
+const hostOf = url => { try { return new URL(url).hostname; } catch { return ''; } };
+
 const handlers1 = {
   async list_tabs(session) {
     const { windows = [] } = await extRequest('tabs.list');
@@ -810,6 +827,7 @@ const handlers1 = {
       saveState();
     }
     let r;
+    const began = Date.now();
     try {
       r = await extRequest('watch.wait', { watch, timeoutMs }, timeoutMs + 5000);
     } catch (error) {
@@ -822,7 +840,7 @@ const handlers1 = {
       extRequest('watch.stop', { watch }, 5000).catch(() => {});
       return { fired: true, what: r.what, url: r.url, title: r.title, ...(r.tab ? { tab: tabRef(r.tab) } : id ? { tab: tabRef(id) } : {}) };
     }
-    return { fired: false, watch, waited_s: timeoutMs / 1000 };
+    return { fired: false, watch, waited_s: Math.round((Date.now() - began) / 1000) };
   },
 
   async download(session, a) {
@@ -991,6 +1009,9 @@ const handlers2 = {
         window: helperWindow({ ...place.window, activeTabTitle: place.title, tabs: (await windowOf(id).catch(() => undefined))?.tabs }),
         field: { ...place.rect, devicePixelRatio: place.devicePixelRatio, viewport: place.viewport },
         account: a.account,
+        // Chrome names a saved login's site after its username only for another host of the same site, so the helper
+        // reads a site there only when it is a parent domain of this page's host
+        host: hostOf(place.url),
       }, { limitMs: 30000, onConfirm: pageAgrees(id, a.ref, place.window.id) });
       return { tab: tabRef(id), picked: r.picked, ...focusOutcome(r) };
     });
@@ -1321,8 +1342,18 @@ let adapters = 0;
 let lastActivity = Date.now();
 let callsInFlight = 0;
 
-// Nothing is under way: no tool call, no tab housekeeping, no file arriving from the extension, no Save As being answered
-const idle = () => callsInFlight === 0 && actionsInFlight === 0 && chores === 0 && incoming.size === 0 && !dialogs.some(d => d.handled?.pending);
+// Whether the extension may still change something for a request this server sent, answered or not by its caller
+function extensionBusy() {
+  for (const [id, request] of extOutstanding) {
+    if (request.socket === ext?.socket || Date.now() < request.deadline + EXT_SETTLE_MS) return true;
+    extOutstanding.delete(id);
+  }
+  return false;
+}
+
+// Nothing is under way: no tool call, no tab housekeeping, no extension request that may still act, no file arriving
+// from the extension, no Save As being answered
+const idle = () => callsInFlight === 0 && actionsInFlight === 0 && chores === 0 && !extensionBusy() && incoming.size === 0 && !dialogs.some(d => d.handled?.pending);
 const until = async (check, ms) => { for (const end = Date.now() + ms; !check() && Date.now() < end;) await sleep(100); return check(); };
 
 // Setup holds the server in maintenance while it swaps the installed files or removes them: new tool calls are

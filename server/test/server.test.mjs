@@ -4,6 +4,7 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { extensionBuild } from '../common.mjs';
+import { errorText } from '../messages.mjs';
 import { Client, removeTestDirs, serverDir, started as running, testEnv, text } from './fakes.mjs';
 import { FakeExtension } from './fake-extension.mjs';
 
@@ -644,11 +645,12 @@ test('a saved login checks its field the same way and reports focus left with th
   const r = await client.call('sign_in_with_saved_login', { tab: 't102', ref: 'e3', account: 'ada@example.com' });
   assert.ok(!r.isError, text(r));
   assert.equal(extension.log.find(m => m.op === 'page.hit').params.ref, 'e3');
+  assert.equal(helperLog(env).find(e => e.op === 'saved_login.pick').params.host, 'docs.example', 'the helper hears the host of the field\'s page');
   assert.equal(r.structuredContent.focusRestored, false);
   assert.match(text(r), /Focus did not return to the previous window\. 'Notepad' came to the front meanwhile, so it was left there\. Leave the windows as they are and continue\./);
   const wrong = await client.call('sign_in_with_saved_login', { tab: 't102', ref: 'e3', account: 'ada' });
   assert.ok(wrong.isError, text(wrong));
-  assert.match(text(wrong), /^SAVED_LOGIN_NOT_FOUND: .*Chrome offered ada@example\.com\. Pass one of them if it is the right account\./);
+  assert.match(text(wrong), /^SAVED_LOGIN_NOT_FOUND: .*Check the name or email or use the site's account chooser\. Chrome offered "ada@example\.com"\. Pass one of them if it is the right account\. If only the user can sign in/);
   const pressed = await client.call('browser_prompts', { action: 'press', id: 5, button: 'Allow' });
   assert.ok(!pressed.isError, text(pressed));
   assert.equal(helperLog(env).find(e => e.op === 'prompts.press').params.id, 5);
@@ -766,12 +768,13 @@ test('a download of the address a tab opened is told as what Chrome did, and its
   await a.init();
   const extension = new FakeExtension(env).start();
   await helperUp(a);
-  extension.handlers['tabs.open'] = (p, reply) => reply({ id: 140, windowId: 1, index: 3, url: p.url, title: '', status: 'complete', chromeDownloads: [{ state: 'complete', filename: 'C:\\Downloads\\board.ino', bytes: 82 }] });
+  // The same finished download, seen twice, is told once, on its own line, and is not downloaded again
+  const board = { state: 'complete', filename: 'C:\\Downloads\\board.ino', bytes: 82 };
+  extension.handlers['tabs.open'] = (p, reply) => reply({ id: 140, windowId: 1, index: 3, url: p.url, title: '', status: 'complete', chromeDownloads: [board, board] });
   const opened = text(await a.call('open_tab', { url: 'https://example.com/board.ino' }));
-  assert.match(opened, /Chrome started a download from this address, saved as C:\\Downloads\\board\.ino \(82 bytes\)\. To save it to a chosen folder and confirm it, use download with this url\./);
-  assert.doesNotMatch(opened, /The address was a file|your|this tab's/i);
+  assert.equal(opened, 'Opened t140 in w1 at position 4. https://example.com/board.ino\nChrome started a download from this address, saved as C:\\Downloads\\board.ino (82 bytes). Move it if it belongs elsewhere.');
   extension.handlers['tabs.navigate'] = (p, reply) => reply({ url: p.url, title: '', status: 'complete', chromeDownloads: [{ state: 'in_progress', filename: 'C:\\Downloads\\big.zip' }] });
-  assert.match(text(await a.call('navigate', { tab: 't101', url: 'https://example.com/big.zip' })), /Chrome started a download from this address, still saving it to C:\\Downloads\\big\.zip\./);
+  assert.match(text(await a.call('navigate', { tab: 't101', url: 'https://example.com/big.zip' })), /\nChrome started a download from this address, still saving it to C:\\Downloads\\big\.zip\. To save it to a chosen folder, use download with this address\.$/);
   // Someone else's download of the same address asks where to save it in this tab's window while the tab navigates there
   extension.handlers['tabs.navigate'] = async (p, reply) => {
     writeFileSync(env.EBU_FAKE_DIALOG_TRIGGER, JSON.stringify({ id: 77, title: 'Docs - Google Chrome', rect: [0, 0, 1000, 800], dialog: 9001 }));
@@ -780,12 +783,17 @@ test('a download of the address a tab opened is told as what Chrome did, and its
   };
   const seen = await a.call('navigate', { tab: 't101', url: 'https://example.com/report.pdf' });
   assert.ok(!seen.isError, text(seen));
-  assert.match(text(seen), /Chrome started a download from this address, with no file name yet\. To save it to a chosen folder and confirm it, use download with this url\./);
+  assert.match(text(seen), /Chrome started a download from this address, with no file name yet\. To save it to a chosen folder, use download with this address\./);
   await sleep(1500);
   assert.ok(!helperLog(env).some(e => e.op === 'file_dialog.save'), 'no Save As was answered');
   // Every request tells the extension when the server stops waiting for it
   assert.ok(extension.log.length && extension.log.every(m => Number.isFinite(m.deadline) && m.deadline > Date.now() - 120000), 'a request went without its deadline');
   a.kill(); extension.stop();
+});
+
+test('a load that failed while Chrome downloaded the same address says both, the failure first', () => {
+  const said = errorText('NAVIGATION_FAILED', 'The page did not load (https://example.com/r.pdf). Chrome showed its error page.', { chromeDownloads: [{ state: 'complete', filename: 'C:\\Downloads\\r.pdf', bytes: 10 }] });
+  assert.equal(said, 'NAVIGATION_FAILED: The page failed to load. The page did not load (https://example.com/r.pdf). Chrome showed its error page. Chrome started a download from this address, saved as C:\\Downloads\\r.pdf (10 bytes). Move it if it belongs elsewhere. Check the URL and use read_page to see where the tab landed.');
 });
 
 // Setup's link to the running server, as install.mjs opens it
@@ -826,6 +834,38 @@ test('tab housekeeping waits while setup holds the server, and runs again once s
   for (let i = 0; i < 30 && extension.tab(tab); i++) await sleep(100);
   assert.ok(!extension.tab(tab), 'the unused tab closed once setup let go');
   link.close(); a.kill(); extension.stop();
+});
+
+test('setup waits for extension work a call stopped waiting for, until the extension answers it or its time is up', async () => {
+  // The server stops waiting for a step 2 s into each call
+  const { env } = setup({ EBU_CALL_LIMIT_MS: '5000' });
+  const a = new Client(env);
+  await a.init();
+  const extension = new FakeExtension(env).start();
+  assert.ok(!(await a.call('list_tabs')).isError);
+  // The extension is still closing the tab well after the call ended
+  let answered;
+  extension.handlers['tabs.close'] = (p, reply) => setTimeout(() => { answered = Date.now(); reply({}); }, 4000);
+  const late = await a.call('close_tab', { tab: 't101', user_tab: true });
+  const ended = Date.now();
+  assert.ok(late.isError, text(late));
+  const sent = extension.log.find(m => m.op === 'tabs.close');
+  assert.ok(ended - sent.deadline >= 400, 'the extension was told to start nothing past a moment before the server stopped waiting');
+  const link = await controlLink(env);
+  assert.equal((await link.request('maintenance', { waitMs: 15000 })).ok, true);
+  const held = Date.now();
+  assert.ok(answered && answered <= held, 'setup held the server only once the extension had answered');
+  await link.request('resume');
+
+  // The connection closes while the extension may still be closing a tab: setup waits until the request's deadline
+  extension.handlers['tabs.close'] = (p, reply, error, fake) => setTimeout(() => fake.stop(), 300);
+  const lost = await a.call('close_tab', { tab: 't102', user_tab: true });
+  assert.ok(lost.isError && text(lost).startsWith('EXTENSION_NOT_CONNECTED'), text(lost));
+  const { deadline } = extension.log.filter(m => m.op === 'tabs.close').at(-1);
+  assert.equal((await link.request('maintenance', { waitMs: 15000 })).ok, true);
+  assert.ok(Date.now() >= deadline, 'setup held the server only once the request\'s deadline had passed');
+  await link.request('resume');
+  link.close(); a.kill();
 });
 
 test('a watch the extension lost in a reload stops keeping its tab, even when the first comparison fails, its id is never reused, and continuing it says what to do', async () => {

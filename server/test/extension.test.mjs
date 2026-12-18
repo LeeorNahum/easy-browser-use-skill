@@ -26,7 +26,8 @@ function chromeStub(apis) {
   return make([]);
 }
 
-function worker(apis) {
+// globals are put in the worker's own global scope, where a page script it hands Chrome runs in these tests
+function worker(apis, globals = {}) {
   const source = readFileSync(join(serverDir, '..', 'extension', 'background.js'), 'utf8');
   assert.ok(!/^import /m.test(source), 'background.js runs as a plain script');
   const context = vm.createContext({
@@ -36,6 +37,7 @@ function worker(apis) {
     }),
     console, crypto: globalThis.crypto, navigator: { userAgent: 'Chrome/140.0.0.0' }, URL, TextEncoder, TextDecoder, atob, btoa,
     setTimeout: (...a) => unref(setTimeout(...a)), clearTimeout, setInterval: (...a) => unref(setInterval(...a)), clearInterval,
+    ...globals,
   });
   vm.runInContext(`${source}\n;globalThis.__ops = OPS;`, context, { filename: 'background.js' });
   return context.__ops;
@@ -158,4 +160,69 @@ test('a link meant for a new tab is not opened once the request\'s time has run 
   // With time left, the same click opens the link's tab
   await ops['page.act']({ id: 7, ref: 'e1', action: 'click', stopAt: Date.now() + 10000 });
   assert.equal(created, 1);
+});
+
+test('a tab for the agents\' window is not created once the request\'s time ran out while the window was looked up', async () => {
+  let created = 0;
+  const ops = worker({
+    'storage.session.get': async () => ({ browserSession: 'b1' }),
+    'storage.local.get': async () => ({ agentWindow: { id: 5, session: 'b1' } }),
+    'windows.get': async () => { await sleep(300); return { id: 5, state: 'normal' }; },
+    'tabs.create': async () => { created++; return { id: 9, windowId: 5, index: 0, status: 'complete' }; },
+    'windows.create': async () => { created++; return { id: 6, tabs: [{ id: 9, windowId: 6, index: 0 }] }; },
+  });
+  await assert.rejects(ops['tabs.open']({ where: 'agents', wait: 'none', stopAt: Date.now() + 150 }), e => e.code === 'EXPIRED');
+  assert.equal(created, 0, 'no tab or window was created');
+  // With time left, the same open creates the tab
+  await ops['tabs.open']({ where: 'agents', wait: 'none', stopAt: Date.now() + 5000 });
+  assert.equal(created, 1);
+});
+
+test('a tab is not closed once the request\'s time ran out while the tab was looked up', async () => {
+  let removed = 0;
+  const ops = worker({
+    'tabs.get': async id => { await sleep(300); return { id, windowId: 1, active: false }; },
+    'tabs.remove': async () => { removed++; },
+  });
+  await assert.rejects(ops['tabs.close']({ id: 9, stopAt: Date.now() + 150 }), e => e.code === 'EXPIRED');
+  assert.equal(removed, 0, 'nothing was closed');
+});
+
+test('a page script Chrome holds until its document is ready does not act once the worker stopped waiting for it', async () => {
+  const acted = [];
+  // Chrome runs the script only 300 ms after it was handed over, as it does for a document still loading
+  const executeScript = async call => {
+    await sleep(300);
+    return [{ result: await call.func(call.args[0]) }];
+  };
+  const ops = worker({
+    'tabs.get': async () => ({ id: 7, windowId: 1, active: true, url: 'https://example.com/', status: 'complete' }),
+    'scripting.executeScript': executeScript,
+  }, { __ebu: { handle: m => { acted.push(m.op); return { ok: true, result: { did: 'clicked', before: {} } }; } } });
+  await assert.rejects(ops['page.act']({ id: 7, ref: 'e1', action: 'click', stopAt: Date.now() + 150 }), e => e.code === 'EXPIRED');
+  await sleep(400);
+  assert.deepEqual(acted, [], 'the click never ran');
+  // With time left, the same script acts
+  await ops['page.act']({ id: 7, ref: 'e1', action: 'click', stopAt: Date.now() + 10000 });
+  assert.equal(acted[0], 'act');
+});
+
+// A tab sent to an address while Chrome downloads that same address: onCreated is the worker's own download listener
+function navigation({ shows, error }) {
+  let downloadListener;
+  const ops = worker({
+    'downloads.onCreated.addListener': fn => { downloadListener = fn; },
+    'downloads.search': async ({ id }) => [{ id, url: 'https://example.com/report.pdf', state: 'complete', filename: 'C:\\Downloads\\report.pdf', fileSize: 10 }],
+    'tabs.get': async id => ({ id, windowId: 1, status: 'complete', url: shows, title: '' }),
+    'tabs.update': async () => { downloadListener({ id: 1, url: 'https://example.com/report.pdf', state: 'in_progress', filename: '' }); },
+    'webNavigation.getFrame': async () => ({ frameId: 0, url: shows, errorOccurred: error }),
+  });
+  return ops['tabs.navigate']({ id: 7, url: 'https://example.com/report.pdf', stopAt: Date.now() + 10000 }).then(r => JSON.parse(JSON.stringify(r)));
+}
+
+test('a navigation Chrome shows its error page for fails, with a download of the same address told beside it', async () => {
+  await assert.rejects(navigation({ shows: 'https://example.com/report.pdf', error: true }), e => e.code === 'NAVIGATION_FAILED' && e.extra.chromeDownloads?.[0]?.filename === 'C:\\Downloads\\report.pdf');
+  // A navigation that became the download leaves the tab on the page from before
+  const became = await navigation({ shows: 'https://example.com/', error: true });
+  assert.equal(became.chromeDownloads[0].filename, 'C:\\Downloads\\report.pdf');
 });

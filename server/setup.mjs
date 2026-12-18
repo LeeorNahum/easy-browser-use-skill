@@ -23,7 +23,11 @@ const HELP = `Usage: ${invocation} [install | check | uninstall]
               and %LOCALAPPDATA%\\easy-browser-use.
 
 Install and uninstall first let running browser calls finish. When they keep running, nothing changes and
-the command says to run it again.`;
+the command says to run it again.
+
+Exit codes: 0 done, 1 failed (the report says what to do), 2 a wrong argument, 3 uninstalled with Easy
+Browser Use possibly still listed in chrome://extensions, where a person removes it, and 75 nothing changed
+because browser calls or another install or uninstall were still running, so run it again shortly.`;
 
 const args = process.argv.slice(2);
 const [command = 'install', ...rest] = args;

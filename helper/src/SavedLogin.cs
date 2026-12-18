@@ -33,32 +33,44 @@ namespace EasyBrowserUse.Helper
         }
 
         // Chrome builds a saved password's row from its username, a line of password dots, and the
-        // name "Password for <username>", followed by ", " and the site when it differs. Its other
-        // rows, such as the offer to suggest a strong password, have neither the dots nor that name.
-        // The dots mark the row in any language. The name is read only in English.
+        // name "Password for <username>", followed by ", " and the host the password was saved for
+        // when that is another host of the page's site. Its other rows, such as the offer to suggest
+        // a strong password, have neither the dots nor that name. The dots mark the row in any
+        // language. The name is read only in English.
         const char Dot = '\u2022';
         const string PasswordFor = "Password for ";
-        // The site Chrome appends to the name is a host name. A username may itself hold ", ", so only
-        // a trailing part shaped like a host is taken for the site.
-        static readonly Regex SiteAfter = new Regex(@", [a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$", RegexOptions.IgnoreCase);
+        // A username may itself end in ", " and something shaped like a host, so a name's ending is
+        // taken for the site only when it is a parent domain of the page's host. Otherwise the whole
+        // rest of the name is the username.
+        static readonly Regex SiteAfter = new Regex(@", ([a-z0-9-]+(\.[a-z0-9-]+)+)$", RegexOptions.IgnoreCase);
 
         static bool IsDots(string s) { var t = s.Trim(); return t.Length > 0 && t.All(ch => ch == Dot); }
 
+        // Whether site is a parent domain of host, such as example.com of login.example.com
+        internal static bool ParentDomain(string site, string host)
+        {
+            return !string.IsNullOrEmpty(host) && host.Length > site.Length + 1 && host.EndsWith("." + site, StringComparison.OrdinalIgnoreCase);
+        }
+
         // The username a saved password's row fills, as its own line shows it, or as its name gives it
-        // without the site. Null for any other row.
-        internal static string Username(Row row)
+        // without the site, on a page whose host is host. Null for any other row.
+        internal static string Username(Row row, string host)
         {
             if (row.Texts.Any(IsDots)) return row.Texts.Where(t => !IsDots(t)).Select(t => t.Trim()).FirstOrDefault();
             foreach (var name in row.Names)
                 if (name.StartsWith(PasswordFor, StringComparison.OrdinalIgnoreCase) && name.Trim().Length > PasswordFor.Length)
-                    return SiteAfter.Replace(name.Substring(PasswordFor.Length).Trim(), "").Trim();
+                {
+                    var rest = name.Substring(PasswordFor.Length).Trim();
+                    var site = SiteAfter.Match(rest);
+                    return site.Success && ParentDomain(site.Groups[1].Value, host) ? rest.Substring(0, site.Index).Trim() : rest;
+                }
             return null;
         }
 
         // The account is the row's whole username, never a part of it, without regard to case
-        internal static bool Offers(Row row, string account)
+        internal static bool Offers(Row row, string account, string host)
         {
-            var user = Username(row);
+            var user = Username(row, host);
             return user != null && string.Equals(user, account.Trim(), StringComparison.OrdinalIgnoreCase);
         }
 
@@ -66,11 +78,11 @@ namespace EasyBrowserUse.Helper
         // the list offers. Only a saved password's row above the list's first separator is a login.
         // Chrome's commands, such as managing passwords, sit below it, or alone in a list with no
         // separator at all, and its offer to make up a new password is no saved password.
-        internal static List<Row> Matching(List<Row> rows, string account, out List<string> offered)
+        internal static List<Row> Matching(List<Row> rows, string account, string host, out List<string> offered)
         {
-            var logins = rows.Where(r => r.Login && Username(r) != null).ToList();
-            offered = logins.Select(Username).Distinct().ToList();
-            return logins.Where(r => Offers(r, account)).ToList();
+            var logins = rows.Where(r => r.Login && Username(r, host) != null).ToList();
+            offered = logins.Select(r => Username(r, host)).Distinct().ToList();
+            return logins.Where(r => Offers(r, account, host)).ToList();
         }
 
         public static object Pick(Dictionary<string, object> req, Watcher watcher)
@@ -80,6 +92,8 @@ namespace EasyBrowserUse.Helper
             // password, which would then be saved to the user's synced account
             string account = Program.Str(req, "account", null);
             if (string.IsNullOrWhiteSpace(account)) throw new HelperError("INVALID_ARGUMENT", "saved_login.pick needs the account to pick");
+            // The host of the page whose field the list belongs to
+            string host = Program.Str(req, "host", "");
             int openWait = (int)Program.Long(req, "openWaitMs", 2500);
             bool restore = Program.Bool(req, "restoreFocus", true);
             var result = new Dictionary<string, object>();
@@ -125,13 +139,13 @@ namespace EasyBrowserUse.Helper
                 var names = rows.Select(r => r.Name).Distinct().ToList();
                 result["shown"] = names;
                 List<string> offered;
-                var hits = Matching(rows, account, out offered);
+                var hits = Matching(rows, account, host, out offered);
                 if (hits.Count == 0)
                     throw new HelperError("SAVED_LOGIN_NOT_FOUND", "Chrome's list has no saved login for '" + account + "'").With("shown", offered).With("rows", names);
                 if (hits.Count > 1)
                     throw new HelperError("SAVED_LOGIN_AMBIGUOUS", "More than one saved login matches '" + account + "'").With("shown", offered).With("rows", names);
                 var target = hits[0];
-                result["picked"] = Username(target);
+                result["picked"] = Username(target, host);
                 result["row"] = target.Name;
 
                 // Chrome ignores a choice made in the first moments after its list opens, a guard

@@ -192,7 +192,7 @@ test('install restarts the server running from the installed copy, and the exten
   client.kill(); extension.stop();
 });
 
-test('an install whose extension does not come back puts the previous version back', async () => {
+test('an install whose extension does not come back puts the previous version back, and says it did not come back to that one either', async () => {
   const t = installEnv({ EBU_RECONNECT_MS: '3000' });
   assert.equal((await setup(t.env, 'install')).code, 0);
   const { extension, client } = await connected(t);
@@ -201,7 +201,7 @@ test('an install whose extension does not come back puts the previous version ba
   extension.handlers['extension.reload'] = (p, reply, error, fake) => { reply({ reloading: true }); setTimeout(() => fake.stop(), 100); };
   const r = await setupFrom(sourceAt(t, '3.0.1'), t.env, 'install');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /^3\.0\.1 was put in .*\\app, but the extension did not connect within 3 s\.\r?\n3\.0\.0 is back in its place\.$/m);
+  assert.match(r.out, /^3\.0\.1 was put in .*\\app, but the extension did not connect within 3 s\.\r?\n3\.0\.0 is back in .*\\app, but the extension did not connect within 3 s\.$/m);
   assert.doesNotMatch(r.out, /Installed 3\.0\.1/);
   assert.equal(appVersion(t), '3.0.0');
   assert.deepEqual(leftovers(t), [], 'neither the new version nor a copy of the old one is left beside app');
@@ -228,6 +228,52 @@ test('an automatic update that Chrome does not run goes back, says why in status
   await sleep(6000); // past the first check the restarted server makes
   assert.equal(github.hits.filter(h => h.endsWith('.tar.gz')).length, 1, 'the failed version was not downloaded again');
   client.kill(); extension.stop();
+});
+
+test('a step that fails after the swap, the native host or a harness, puts the previous version back and keeps the failure on record', async () => {
+  const t = installEnv();
+  assert.equal((await setup(t.env, 'install')).code, 0);
+  const { extension, client } = await connected(t);
+  client.kill();
+  const source = sourceAt(t, '3.0.1');
+  // Windows refuses the native host's registration during an automatic update
+  const host = await setupFrom(source, { ...t.env, EBU_HOST_KEY: 'HKXX\\Software\\easy-browser-use-test\\refused' }, 'install', '--update');
+  assert.equal(host.code, 1, host.out);
+  assert.match(host.out, /^\S+ 3\.0\.1 was put in .*\\app, but a later step failed\.$/m);
+  assert.match(host.out, /Could not register the native host under HKXX/);
+  assert.match(host.out, /^\S+ 3\.0\.0 is back in its place\./m);
+  assert.equal(appVersion(t), '3.0.0');
+  assert.deepEqual(leftovers(t), [], 'neither version is left beside app');
+  assert.equal(readJson(join(t.state, 'update.json'))?.failed, '3.0.1');
+  // Claude Code refuses the registration
+  const harness = await setupFrom(source, { ...t.env, EBU_FAKE_CLI_FAIL: 'claude' }, 'install');
+  assert.equal(harness.code, 1, harness.out);
+  assert.match(harness.out, /^Claude Code: claude mcp add failed/m);
+  assert.match(harness.out, /^3\.0\.0 is back in its place\.$/m);
+  assert.equal(appVersion(t), '3.0.0');
+  assert.deepEqual(leftovers(t), []);
+  extension.stop();
+});
+
+test('an install stopped before its new version passed is undone by the next install, which puts the previous version back first', async () => {
+  const t = installEnv();
+  assert.equal((await setup(t.env, 'install')).code, 0);
+  const { extension, client } = await connected(t);
+  client.kill();
+  // What an install of 3.0.1 stopped while it waited for the extension leaves: 3.0.1 in app, 3.0.0 beside it, and
+  // the record of the swap
+  const staged = join(t.state, 'app.new-0a1b');
+  copyRuntime(sourceAt(t, '3.0.1'), staged);
+  renameSync(t.app, `${t.app}.old`);
+  renameSync(staged, t.app);
+  writeFileSync(join(t.state, 'activation.json'), JSON.stringify({ from: '3.0.0', to: '3.0.1' }));
+  const r = await setup(t.env, 'install');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /^An earlier install of 3\.0\.1 stopped before it finished\.\r?\n3\.0\.0 is back in its place\.$/m);
+  assert.equal(appVersion(t), '3.0.0');
+  assert.deepEqual(leftovers(t), []);
+  assert.ok(!existsSync(join(t.state, 'activation.json')), 'the record of the swap is gone');
+  extension.stop();
 });
 
 test('install and check say when Chrome runs Easy Browser Use from another folder', async () => {
@@ -433,6 +479,24 @@ test('an archive that holds another version than the one read is refused, the in
   const check = await setup(t.env, 'check');
   assert.match(check.out, /The last automatic update failed/);
   client.kill(); extension.stop();
+});
+
+test('a check that finds the installed version current keeps a failed install of it on record', async () => {
+  const t = installEnv();
+  const github = await fakeGitHub(t, { advertised: '3.0.0', archived: '3.0.0' });
+  Object.assign(t.env, github.env);
+  assert.equal((await setup(t.env, 'install')).code, 0);
+  const at = new Date().toISOString();
+  writeFileSync(join(t.state, 'update.json'), JSON.stringify({ checked: at, error: 'The install of 3.0.0 did not pass.', failed: '3.0.0', failedAt: at }));
+  const client = new Client(t.env, t.adapter);
+  await client.init();
+  await client.call('status'); // starts the installed server, which checks main shortly after
+  await until('the check', 20000, () => readJson(join(t.state, 'update.json'))?.latest === '3.0.0');
+  const record = readJson(join(t.state, 'update.json'));
+  assert.equal(record.failed, '3.0.0');
+  assert.equal(record.error, 'The install of 3.0.0 did not pass.');
+  assert.match(text(await client.call('status')), /^The last automatic update failed: The install of 3\.0\.0 did not pass\.$/m);
+  client.kill();
 });
 
 test('a server running from a checkout never looks for an update', async () => {

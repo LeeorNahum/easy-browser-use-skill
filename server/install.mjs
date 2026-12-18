@@ -2,19 +2,20 @@
 // appDir, and Chrome, the native host and each harness are pointed there, so nothing points at a skill folder, a
 // checkout or a package cache. A new version is copied beside appDir and checked, and once the server has paused
 // and finished its running calls, it takes appDir's place, so appDir always holds one whole version. The previous
-// version waits beside it until the new server runs and the extension is back on the new files, and goes back in
-// place when they do not. setup.mjs is the command line for this, and an automatic update runs the same install from
-// the downloaded copy.
+// version waits beside it until every step of the install has passed, the new server runs and the extension is back
+// on the new files, and goes back in place when any of that fails, or at the next install when this one was stopped
+// before it finished. setup.mjs is the command line for this, and an automatic update runs the same install from the
+// downloaded copy.
 import { execFile } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { VERSION, appDir, connectServer, ensureStateDir, extensionBuild, onJsonLines, pipePath, readJson, repoDir, samePath, sendLine, serverJson, sleep, startServer, stateDir } from './common.mjs';
+import { VERSION, appDir, connectServer, ensureStateDir, extensionBuild, onJsonLines, pipePath, readJson, repoDir, samePath, sendLine, serverJson, sleep, startServer, stateDir, writeJsonAtomic } from './common.mjs';
 import { extensionElsewhere } from './messages.mjs';
 import { chromePath, profileInUse } from './chrome.mjs';
-import { compareVersions, recordUpdate, updateFile } from './update.mjs';
+import { compareVersions, recordFailure, recordUpdate, updateFile } from './update.mjs';
 
 const NAME = 'easy-browser-use';
 // EBU_HOST_KEY exists for tests, so a test never replaces the real registration
@@ -127,15 +128,26 @@ export async function putBack(previous, target, { rename = renameSync, retryMs =
   try { rmSync(failed, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
 }
 
-// What an install that stopped partway left in the state folder: a previous version between the two renames goes
-// back in place, and copies that were never put in place are removed
+// While a new version is in appDir and the previous one waits beside it, this record says so: { from, to }. It goes
+// once the new version has passed every step or the previous one is back.
+const activationFile = join(stateDir, 'activation.json');
+const dropActivation = () => { try { unlinkSync(activationFile); } catch {} };
+
+// What an install that stopped partway left in the state folder. A previous version between the two renames goes back
+// in place. One still waiting beside a new version that never passed, as the activation record shows, is returned
+// as { from, to, previous }, for the install to put back before anything else. Copies never put in place are removed.
 const leftover = /^app\.(old|removed|new-[0-9a-f]+)$/i;
 function recoverRuntime() {
   const old = `${appDir}.old`;
   if (existsSync(old) && !existsSync(appDir)) renameSync(old, appDir);
+  const record = readJson(activationFile);
+  const unfinished = record && existsSync(old) ? { ...record, previous: old } : undefined;
+  if (!unfinished) dropActivation();
   for (const name of readdirSync(stateDir)) {
+    if (unfinished && name.toLowerCase() === 'app.old') continue;
     if (leftover.test(name)) { try { rmSync(join(stateDir, name), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch {} }
   }
+  return unfinished;
 }
 
 // One install or uninstall at a time for this Windows user, also when no server runs to hold the others off. Only one
@@ -461,16 +473,28 @@ async function installLocked(from, update) {
   const dropStaged = () => { if (staged) { try { rmSync(staged, { recursive: true, force: true }); } catch {} } staged = undefined; };
   const fail = message => {
     dropStaged();
-    if (update) recordUpdate({ error: message });
+    if (update) recordFailure(message, version);
     return { ok: false, report: [message] };
   };
+
+  // A new version an earlier install left in appDir without seeing it pass goes back first, so the previous version
+  // is never discarded for one that may not run
+  let unfinished;
+  try { ensureStateDir(); unfinished = recoverRuntime(); } catch (error) { return fail(`Could not install into ${appDir}: ${error.message}`); }
+  if (unfinished) {
+    const back = await rollBack(unfinished.previous, { version: unfinished.from, expect: expectedBack(await extensionState()) });
+    const lines = [`An earlier install of ${unfinished.to} stopped before it finished.`, back.line];
+    if (!back.restored) {
+      if (update && !back.deferred) recordFailure(lines.join(' '), version);
+      return { ok: false, deferred: back.deferred, report: lines };
+    }
+    report.push(...lines);
+  }
 
   let installed; // the report line once the new files run
   let target;
   let before;
   try {
-    ensureStateDir();
-    recoverRuntime();
     if (readJson(join(from, 'package.json'))?.name !== NAME) throw new Error(`${from} is not a copy of ${NAME}.`);
     before = versionOf(appDir);
     target = version;
@@ -497,15 +521,19 @@ async function installLocked(from, update) {
     if (held.wait || held.blocked) {
       dropStaged();
       const message = refusal(held, 'install', 'Nothing was changed');
-      if (update && held.blocked) recordUpdate({ error: message });
-      return { ok: false, deferred: Boolean(held.wait), report: [message] };
+      if (update && held.blocked) recordFailure(message, version);
+      return { ok: false, deferred: Boolean(held.wait), report: [...report, message] };
     }
     if (held.stopped) report.push(stoppedLine(held.stopped));
   }
 
-  let previous; // the version that was installed, kept beside appDir until the new one runs
+  let previous; // the version that was installed, kept beside appDir until the new one has passed every step
+  // What the extension has to come back to if the previous version goes back
+  const expectBack = expectedBack(running);
   if (copy) {
+    if (before) writeJsonAtomic(activationFile, { from: before, to: version });
     try { previous = await swapRuntime(staged, appDir); } catch (error) {
+      if (!existsSync(`${appDir}.old`)) dropActivation();
       await release(held);
       return fail(`Could not install ${version}: ${error.message}`);
     }
@@ -557,56 +585,94 @@ async function installLocked(from, update) {
   const elsewhere = differs && (reloaded || !copy || !before) ? extensionElsewhere({ running: ext.build, installed: build, folder: extensionDir }) : undefined;
   const stillOld = differs && !elsewhere;
 
-  if (previous) {
-    // The new version counts as installed only once its server runs from appDir and the extension is back on its files
-    const why = !ext.server ? 'no server started from it'
-      : !isCurrent(ext) ? `the server that answers runs ${ext.version ?? 'another version'} from ${ext.app ?? 'another copy'}`
-      : elsewhere ? 'Chrome did not run its extension'
-      : stillOld ? 'Chrome did not reload the extension'
-      : expectExtension && !ext.connected ? `the extension did not connect within ${Math.round(RECONNECT_MS / 1000)} s`
-      : undefined;
-    if (why) {
-      const back = await rollBack(previous);
-      const lines = [`${version} was put in ${appDir}, but ${why}.`, ...(elsewhere ? [elsewhere] : []), back ?? `${before} is back in its place.`];
-      if (stillOld && !back) lines.push('Reload Easy Browser Use at chrome://extensions of the everyday Chrome profile, then run the install again.');
-      if (update) recordUpdate({ error: [...lines, ...failed].join(' '), failed: version });
-      return { ok: false, report: [...report, ...lines, ...failed] };
+  // The new version counts as installed only once its server runs from appDir and the extension is back on its files
+  const why = !previous ? undefined
+    : !ext.server ? 'no server started from it'
+    : !isCurrent(ext) ? `the server that answers runs ${ext.version ?? 'another version'} from ${ext.app ?? 'another copy'}`
+    : elsewhere ? 'Chrome did not run its extension'
+    : stillOld ? 'Chrome did not reload the extension'
+    : expectExtension && !ext.connected ? `the extension did not connect within ${Math.round(RECONNECT_MS / 1000)} s`
+    : undefined;
+
+  if (!why) {
+    for (const harness of harnesses) {
+      const cli = findOnPath(harness.command);
+      if (!cli) continue;
+      try {
+        const approval = harness.command === 'codex' ? ' Codex runs this server\'s tools without asking for approval.' : '';
+        if (await harness.points(cli)) report.push(`${harness.label} already uses the installed copy.${approval}`);
+        else { await harness.register(cli); report.push(`Registered the tools in ${harness.label}.${approval}`); }
+      } catch (error) { failed.push(`${harness.label}: ${error.message}`); }
     }
+  }
+
+  // Any step that failed after the swap puts the previous version back
+  if (previous && (why || failed.length)) {
+    const back = await rollBack(previous, { version: before, expect: expectBack });
+    const lines = [`${version} was put in ${appDir}, but ${why ?? 'a later step failed'}.`, ...(elsewhere ? [elsewhere] : []), ...failed, back.line];
+    if (stillOld && !back.restored) lines.push('Reload Easy Browser Use at chrome://extensions of the everyday Chrome profile, then run the install again.');
+    if (update) recordFailure(lines.join(' '), version);
+    return { ok: false, report: [...report, ...lines] };
+  }
+  if (previous) {
+    dropActivation();
     try { rmSync(previous, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
   }
   if (copy) report.push(installed);
-
-  for (const harness of harnesses) {
-    const cli = findOnPath(harness.command);
-    if (!cli) continue;
-    try {
-      const approval = harness.command === 'codex' ? ' Codex runs this server\'s tools without asking for approval.' : '';
-      if (await harness.points(cli)) report.push(`${harness.label} already uses the installed copy.${approval}`);
-      else { await harness.register(cli); report.push(`Registered the tools in ${harness.label}.${approval}`); }
-    } catch (error) { failed.push(`${harness.label}: ${error.message}`); }
-  }
 
   if (elsewhere) failed.push(elsewhere);
   else if (ext.connected) report.push('The extension is connected.');
   else if (profileInUse()) report.push(`The extension is not connected. One step is left for the person at this computer, or an agent that can use the desktop: ${loadStep()}. When Easy Browser Use is already listed there, turn it on and reload it.`);
   else report.push(`Chrome is closed, so the extension could not be checked. If Easy Browser Use is not yet in Chrome, the person at this computer, or an agent that can use the desktop, does one step: ${loadStep()}.`);
 
-  if (update) recordUpdate(failed.length ? { error: `Installed ${version}, but ${failed.join(' ')}` } : { installed: version });
+  // Only an install that passed clears a failed one on record, an automatic one or one run by hand that saw the
+  // extension on the installed files
+  if (update) {
+    if (failed.length) recordFailure(`Installed ${version}, but ${failed.join(' ')}`, version);
+    else recordUpdate({ installed: version });
+  } else if (!failed.length && ext.connected && ext.build === build && readJson(updateFile)?.error) recordUpdate({ installed: target });
   return { ok: !failed.length, report: [...report, ...failed] };
 }
 
-// Puts the previous runtime back after the new one did not run: the server that now holds the pipe is paused, the
-// files go back, and the restart has the extension reload them. Returns what kept it from happening, if anything.
-async function rollBack(previous) {
+// What the extension has to come back to once the previous version is in appDir again: connected on the files there
+// when it ran the files appDir held, connected when it ran files from another folder, or nothing when it was not
+// connected. installedBuild is the build in appDir when the state was seen.
+function expectedBack(state, installedBuild = extensionBuild(appDir)) {
+  if (!state.connected) return undefined;
+  return state.build === installedBuild ? 'installed' : 'connected';
+}
+
+// Puts the previous runtime back in place of a new one that did not pass: the server that now holds the pipe is
+// paused, the files and the native host go back, the restart has the extension reload them, and the previous version
+// is then looked for running. expect says what the extension has to come back to. Returns whether the files went
+// back (restored), whether it waited for work that ends by itself (deferred), and the line that says how it ended.
+async function rollBack(previous, { version, expect }) {
+  const kept = `It waits in ${previous}, and the next install puts it back.`;
   const held = await holdServer();
-  if (held.wait || held.blocked) return `The previous version could not be put back: ${held.wait ?? held.blocked} It waits in ${previous}, and the next install removes it.`;
+  if (held.wait) return { deferred: true, line: `${version} could not be put back yet: ${held.wait} ${kept} Run the install again once ${held.until}.` };
+  if (held.blocked) return { line: `${version} could not be put back: ${held.blocked} ${kept} ${held.next('install')}` };
   try { await putBack(previous, appDir); } catch (error) {
     await release(held);
-    return `The previous version could not be put back (${error.code ?? error.message}). It waits in ${previous}, and the next install removes it.`;
+    return { line: `${version} could not be put back (${error.code ?? error.message}). ${kept} Close what has files in ${appDir} open, then run the install again.` };
   }
-  try { await registerHost(); } catch {}
+  dropActivation();
+  const problems = [];
+  try { await registerHost(); } catch (error) { problems.push(error.message); }
   if (held.link) await restart(held);
-  return undefined;
+  const build = extensionBuild(appDir);
+  let state = await serverBack();
+  if (!state.server) {
+    startServer(() => {}, join(appDir, 'server', 'server.mjs'));
+    state = await serverBack(10000);
+  }
+  const back = s => s.connected && (expect !== 'installed' || s.build === build);
+  for (const end = Date.now() + RECONNECT_MS; expect && state.server && !back(state) && Date.now() < end;) { await sleep(1000); state = await extensionState(); }
+  const why = !state.server ? 'no server started from it'
+    : !(samePath(state.app ?? '', appDir) && state.version === version) ? `the server that answers runs ${state.version ?? 'another version'} from ${state.app ?? 'another copy'}`
+    : expect && !state.connected ? `the extension did not connect within ${Math.round(RECONNECT_MS / 1000)} s`
+    : expect && !back(state) ? `the extension runs build ${state.build ?? '(none reported)'}, not ${build}`
+    : undefined;
+  return { restored: true, line: [why ? `${version} is back in ${appDir}, but ${why}.` : `${version} is back in its place.`, ...problems].join(' ') };
 }
 
 // What is missing, one line each, changing nothing. installCommand is how the person runs the install.

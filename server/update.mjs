@@ -4,8 +4,8 @@
 // into the state folder, checks it, and once no browser call or transfer is running, runs the install from the new
 // copy. That install pauses this server, swaps in the new files, has the extension reload and restarts the server.
 // When browser calls start again before it can pause, it changes nothing and the update is tried again a little later.
-// A version whose install failed waits for the next regular check. A server running from anywhere else, a checkout or
-// a test, never updates.
+// A version whose install failed waits for the next regular check, and its failure stays on record until an install
+// of that version or a newer one passes. A server running from anywhere else, a checkout or a test, never updates.
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -39,6 +39,17 @@ export function recordUpdate(fields) {
   try { writeJsonAtomic(updateFile, { checked: new Date().toISOString(), ...fields }); } catch {}
 }
 
+// An install of version that did not pass. Only an install that passes replaces this record.
+export function recordFailure(error, version) {
+  recordUpdate({ error, failed: version, failedAt: new Date().toISOString() });
+}
+
+// The outcome of a check, keeping a failed install on record, since a check never shows that the installed copy passed
+function recordCheck(fields) {
+  const last = readJson(updateFile);
+  recordUpdate(last?.failed ? { ...fields, error: last.error, failed: last.failed, failedAt: last.failedAt } : fields);
+}
+
 let pending; // the version waiting for the server to be idle, or being installed
 
 // What status says about updates: the last failure, and a version that is about to be installed
@@ -57,7 +68,7 @@ export function scheduleUpdates({ log, idle }) {
     try { await check({ log, idle }); } catch (error) {
       pending = undefined;
       log('update failed', error.message);
-      recordUpdate({ error: error.message });
+      recordCheck({ error: error.message });
     } finally { running = false; }
   };
   setTimeout(tick, 3000).unref();
@@ -80,10 +91,10 @@ async function check({ log, idle }) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     latest = (await response.json())?.version;
   } catch (error) { throw new Error(`Could not read the latest version from GitHub (${error.message}).`); }
-  if (!newer(latest, VERSION)) { recordUpdate({ latest }); return; }
+  if (!newer(latest, VERSION)) { recordCheck({ latest }); return; }
   // A version whose install failed is tried again at the next regular check, not each time the server starts
   const last = readJson(updateFile);
-  if (last?.failed === latest && Date.now() - Date.parse(last.checked) < EVERY_MS) { log('the install of', latest, 'failed recently, so it waits for the next check'); return; }
+  if (last?.failed === latest && Date.now() - Date.parse(last.failedAt) < EVERY_MS) { log('the install of', latest, 'failed recently, so it waits for the next check'); return; }
   log('a newer version is available', latest, commit);
   const source = await download(latest, commit);
   pending = source.version;
@@ -127,12 +138,12 @@ function install({ root, version }, log) {
     cwd: stateDir, detached: true, stdio: ['ignore', out, out], windowsHide: true, env: serverEnv(),
   });
   closeSync(out);
-  child.on('error', error => { pending = undefined; recordUpdate({ error: `Could not start the install of ${version} (${error.message}).` }); });
+  child.on('error', error => { pending = undefined; recordFailure(`Could not start the install of ${version} (${error.message}).`, version); });
   child.on('exit', code => {
     pending = undefined;
     log('the install of', version, 'exited with', code);
     if (code === DEFERRED) { log('the install of', version, 'waited for browser calls, so it is tried again later'); retry(); return; }
-    if (code !== 0 && !readJson(updateFile)?.error) recordUpdate({ error: `The install of ${version} stopped with exit code ${code}. See update.log in ${stateDir}.` });
+    if (code !== 0 && readJson(updateFile)?.failed !== version) recordFailure(`The install of ${version} stopped with exit code ${code}. See update.log in ${stateDir}.`, version);
   });
   child.unref();
 }

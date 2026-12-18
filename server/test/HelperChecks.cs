@@ -34,10 +34,18 @@ namespace EasyBrowserUse.Helper
         static SavedLogin.Row Generate() { return Row(true, "Suggest strong password\u2026", "Suggest strong password\u2026"); }
         static SavedLogin.Row Manage() { return Row(false, "Manage passwords\u2026", "Manage passwords\u2026"); }
 
+        // On a page whose host is login.example.com unless a check names another
+        const string Host = "login.example.com";
+
         static void Expect(string what, List<SavedLogin.Row> rows, string account, int hits, params string[] offered)
         {
+            ExpectOn(Host, what, rows, account, hits, offered);
+        }
+
+        static void ExpectOn(string host, string what, List<SavedLogin.Row> rows, string account, int hits, params string[] offered)
+        {
             List<string> seen;
-            var got = SavedLogin.Matching(rows, account, out seen);
+            var got = SavedLogin.Matching(rows, account, host, out seen);
             Check(got.Count == hits && seen.SequenceEqual(offered),
                 what + ": '" + account + "' matched " + got.Count + " (expected " + hits + "), offered [" + string.Join(", ", seen) + "]");
         }
@@ -58,16 +66,31 @@ namespace EasyBrowserUse.Helper
             Expect("the generation row alone", alone, "password", 0);
             Expect("the generation row alone, whole label", alone, "Suggest strong password\u2026", 0);
 
-            // A row read by its name only, with the site after the username
-            var named = new List<SavedLogin.Row> { Row(true, "Password for ada@example.com, login.example.com"), Manage() };
+            // A row read by its name only, with the site after the username: a login saved for a parent
+            // domain of the page's host
+            var named = new List<SavedLogin.Row> { Row(true, "Password for ada@example.com, example.com"), Manage() };
             Expect("a username followed by its site", named, "ada@example.com", 1, "ada@example.com");
-            Expect("the site alone", named, "login.example.com", 0, "ada@example.com");
+            Expect("the site alone", named, "example.com", 0, "ada@example.com");
             Expect("part of a named username", named, "ada", 0, "ada@example.com");
+            ExpectOn("www.login.example.com", "a username followed by a site two levels up", named, "ada@example.com", 1, "ada@example.com");
 
             // A username that holds a comma, read by its name only, with and without a site after it
-            var comma = new List<SavedLogin.Row> { Row(true, "Password for ada, jr"), Row(true, "Password for ada, jr, login.example.com"), Manage() };
+            var comma = new List<SavedLogin.Row> { Row(true, "Password for ada, jr"), Row(true, "Password for ada, jr, example.com"), Manage() };
             Expect("the start of a username with a comma", comma, "ada", 0, "ada, jr");
             Expect("a whole username with a comma", comma, "ada, jr", 2, "ada, jr");
+
+            // A username whose own ending is shaped like a host. Chrome names a site only for another
+            // host of the page's site, so an ending that is no parent domain of the page's host is part
+            // of the username, and so is the page's own host.
+            var hostLike = new List<SavedLogin.Row> { Row(true, "Password for case, other.org"), Manage() };
+            Expect("the start of a username ending in an unrelated host", hostLike, "case", 0, "case, other.org");
+            Expect("a whole username ending in an unrelated host", hostLike, "case, other.org", 1, "case, other.org");
+            var ownHost = new List<SavedLogin.Row> { Row(true, "Password for case, login.example.com"), Manage() };
+            Expect("the start of a username ending in the page's own host", ownHost, "case", 0, "case, login.example.com");
+            var sibling = new List<SavedLogin.Row> { Row(true, "Password for case, accounts.example.com"), Manage() };
+            Expect("the start of a username ending in a sibling host", sibling, "case", 0, "case, accounts.example.com");
+            ExpectOn("", "the start of a username on a page with no host", named, "ada@example.com", 0, "ada@example.com, example.com");
+            ExpectOn("myexample.com", "a site that only ends the host's name", named, "ada@example.com", 0, "ada@example.com, example.com");
 
             // In another language the dots still mark the row, and its own line gives the username
             var german = new List<SavedLogin.Row> { Row(true, "Passwort f\u00fcr ada@example.com", "ada@example.com", Dots), Row(true, "Starkes Passwort vorschlagen\u2026", "Starkes Passwort vorschlagen\u2026"), Manage() };

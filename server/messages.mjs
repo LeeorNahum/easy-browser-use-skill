@@ -95,7 +95,7 @@ export const tools = {
   },
   download: {
     title: 'Download a file',
-    description: 'Download a link, attachment or export in one call. Omit ref and url only if browser_prompts or a result identifies an open Save As for this tab. Give the destination folder and check the returned path and size. On supported drives, files fetched or captured from a page carry the Mark of the Web (Zone.Identifier, ZoneId=3) with page and file URLs when available.',
+    description: 'Download a link, attachment or export in one call. Omit ref and url only if browser_prompts or a result identifies an open Save As for this tab. Give the destination folder and check the returned path and size. Windows may warn when someone opens a file saved this way.',
     args: { tab, ref: 'Reference to the link or control that starts the download.', url: 'Direct file URL in place of a reference.', folder: 'Full destination folder: the one the task or user names, or the project folder. Use Downloads only for throwaway files.', filename: 'File name including extension, without folders.' },
   },
   upload: {
@@ -123,11 +123,13 @@ export const tools = {
 const check = 'Check the tab and any expected file before repeating the action.'
 const fresh = 'Use read_page or find on the same tab for a current reference.'
 const checkStatus = 'Check status and the outcome of the action before retrying.'
+const chooser = "Check the name or email or use the site's account chooser."
+const userSignIn = 'If only the user can sign in, use focus_tab and send a visible request before waiting.'
 const issue = (message, hint) => ({ message, hint })
 
 export const errors = {
   CHROME_NOT_RUNNING: issue('Chrome did not start.', 'Open the everyday Chrome profile and run status.'),
-  EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Turn on Easy Browser Use in chrome://extensions of the everyday Chrome profile, then run status. server.log and host.log in %LOCALAPPDATA%\\easy-browser-use give the details.'),
+  EXTENSION_NOT_CONNECTED: issue('The extension did not connect.', 'Run status for the next step. server.log and host.log in %LOCALAPPDATA%\\easy-browser-use give the details.'),
   HELPER_UNAVAILABLE: issue('The desktop helper is unavailable. Page tools still work.', 'For real clicks, Save As, Open, saved logins or Chrome prompts, check status and report the blocker to the user.'),
   DOWNLOAD_AMBIGUOUS: issue('Several downloads matched the same action. Nothing was moved.', 'Check the files in Downloads and move only the one you can identify. Do not click again.'),
   NEED_HOOKS: issue('The page is not ready for this action.', 'Read the page again and check the outcome before retrying with a fresh reference.'),
@@ -151,7 +153,7 @@ export const errors = {
   NOT_FILE_INPUT: issue('That element does not accept files.', 'Use upload with the file input or the button that opens the picker.'),
   UPLOAD_FAILED: issue('The attachment could not be confirmed.', 'Check the file paths and read the form before trying upload again.'),
   DIALOG_UNANSWERED: issue('The file dialog could not be answered.', 'Check browser_prompts. Only for a matching open dialog, omit ref and url and use download for Save As or upload for Open.'),
-  SAVED_LOGIN_NOT_FOUND: issue('Chrome did not offer that login.', "Check the name or email or use the site's account chooser. If only the user can sign in, use focus_tab and send a visible request before waiting."),
+  SAVED_LOGIN_NOT_FOUND: issue('Chrome did not offer that login.', `${chooser} ${userSignIn}`),
   SAVED_LOGIN_AMBIGUOUS: issue('More than one saved login matches.', 'Pass the exact account shown for the intended login.'),
   AMBIGUOUS: issue('Several Chrome windows or dialogs match.', 'List the tabs or prompts again and identify the right one before acting.'),
   BAD_PATH: issue('The file path is invalid.', 'Give a full Windows path and check that each upload file exists.'),
@@ -215,11 +217,15 @@ function formatError(code, detail, data, hasPrompts) {
   const names = (code === 'SAVED_LOGIN_AMBIGUOUS' || code === 'SAVED_LOGIN_NOT_FOUND') && Array.isArray(data?.shown)
     ? data.shown.filter(name => typeof name === 'string').map(name => line(name.split(/[\r\n]/)[0])).filter(Boolean)
     : []
-  const offered = names.length ? `Chrome offered ${names.join(', ')}.${code === 'SAVED_LOGIN_NOT_FOUND' ? ' Pass one of them if it is the right account.' : ''}` : ''
+  // Each name in quotes, since a username can itself hold a comma
+  const offered = names.length ? `Chrome offered ${names.map(name => JSON.stringify(name)).join(', ')}.${code === 'SAVED_LOGIN_NOT_FOUND' ? ' Pass one of them if it is the right account.' : ''}` : ''
   // For a closed tab or a watch that ended, the headline says all there is
   const extra = reason && reason !== message && !['TAB_NOT_FOUND', 'WATCH_NOT_FOUND'].includes(code) ? reason.replace(/([^.!?])$/, '$1.') : ''
+  if (code === 'SAVED_LOGIN_NOT_FOUND') return [`${code}: ${message}`, extra, chooser, offered, userSignIn].filter(Boolean).join(' ')
+  // A load that failed while Chrome downloaded the same address for another tab says both
+  const seen = code === 'NAVIGATION_FAILED' ? addressDownloads(data ?? {}).join(' ') : ''
   const next = code === 'DOWNLOAD_FAILED' && hasPrompts ? 'Check the destination before retrying.' : hint
-  return [`${line(code) || 'INTERNAL'}: ${message}`, extra, offered, next].filter(Boolean).join(' ')
+  return [`${line(code) || 'INTERNAL'}: ${message}`, extra, offered, seen, next].filter(Boolean).join(' ')
 }
 
 const heading = ({ tab, title, url }) => [tab, line(title), line(url)].filter(Boolean).join(' | ')
@@ -379,18 +385,25 @@ function status({ server, update = {}, chrome, extension, helper, agents, missin
 
 // Downloads of the address a tab was sent to that Chrome started after the call began. Chrome does not say which tab
 // started a download, so each is told as what Chrome did, which stays true when it was the user's or another agent's.
+// A file Chrome finished saving is not downloaded again. The download tool is offered for one it did not finish.
 function addressDownloads({ chromeDownloads = [] }) {
   if (!chromeDownloads.length) return []
+  const saved = d => d.state === 'complete' && line(d.filename)
   const seen = chromeDownloads.map(d => {
     const name = line(d.filename)
     const bytes = Number.isSafeInteger(d.bytes) && d.bytes >= 0 ? ` (${d.bytes} ${d.bytes === 1 ? 'byte' : 'bytes'})` : ''
-    const what = d.state === 'complete' && name ? `, saved as ${name}${bytes}`
+    const what = saved(d) ? `, saved as ${name}${bytes}`
       : d.state === 'interrupted' ? `, which stopped${d.error ? ` (${line(d.error)})` : ''}`
       : name ? `, still saving it to ${name}` : ', with no file name yet'
     return `Chrome started a download from this address${what}.`
   })
-  return [...seen, 'To save it to a chosen folder and confirm it, use download with this url.']
+  return [...new Set(seen),
+    ...(chromeDownloads.some(saved) ? ['Move it if it belongs elsewhere.'] : []),
+    ...(chromeDownloads.some(d => !saved(d)) ? ['To save it to a chosen folder, use download with this address.'] : [])]
 }
+
+// The address downloads on a line of their own, after the line that names the tab
+const withDownloads = (first, data) => [first, addressDownloads(data).join(' ')].filter(Boolean).join('\n')
 
 export const results = {
   list_tabs: ({ windows }) => windows.map(w => [
@@ -400,11 +413,11 @@ export const results = {
       ownerLabels[t.owner], line(t.title), line(t.url),
     ].filter(Boolean).join(' | ')),
   ].join('\n')).join('\n') || 'No Chrome windows. Use open_tab to start.',
-  open_tab: data => [`Opened ${data.tab} in ${data.window} at position ${data.position}${data.kept ? ', kept open for the user' : ''}. ${line(data.url)}`, ...addressDownloads(data)].join(' '),
+  open_tab: data => withDownloads(`Opened ${data.tab} in ${data.window} at position ${data.position}${data.kept ? ', kept open for the user' : ''}. ${line(data.url)}`, data),
   close_tab: ({ closed }) => `Closed ${closed}.`,
   keep_tab: ({ tab }) => `${tab} will stay open for the user.`,
   focus_tab: ({ tab }) => `Brought ${tab} forward.`,
-  navigate: data => [heading(data), ...addressDownloads(data)].join(' '),
+  navigate: data => withDownloads(heading(data), data),
   read_page: data => [
     heading(data), data.text || 'No page text returned.',
     data.framesSkipped === true && 'Some frames were skipped. Read again if the content you need is missing.',
