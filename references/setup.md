@@ -1,66 +1,96 @@
 # Setup
 
-Easy Browser Use needs Windows, Chrome 120 or later and Node.js 20 or later, and Git for the `npx` commands below. It installs once per Windows user, into `%LOCALAPPDATA%\easy-browser-use\app`. Its logs and other state sit beside that folder.
+Easy Browser Use is one program and a Chrome extension. It installs for the current user, without administrator rights, and needs only Google Chrome 120 or later. `run_script` needs Chrome 135.
 
-Each command below has two routes. The first runs from GitHub and works with only these instructions. The second runs from a copy of the skill on disk, where `<skill-root>` is the folder holding `SKILL.md`.
+| System | Processor | State |
+| --- | --- | --- |
+| Windows 10 and 11 | x64 | Tested |
+| Windows 11 | arm64 | Untested |
+| macOS | Apple silicon, Intel | Untested. No desktop helper |
+| Linux | x64, arm64 | Untested. No desktop helper |
+
+The desktop helper keeps agents' tabs out of sight, makes real clicks, picks saved logins, and answers Chrome's file dialogs and prompts. Without it, agents' tabs open unselected in the user's window, and those other things are not available. Everything that happens in the page itself still works.
 
 ## Install
 
-```powershell
-npx --yes github:LeeorNahum/easy-browser-use-skill install
-node <skill-root>\server\setup.mjs install
-```
+Know this before you run it: the install registers the tools in Codex so that Codex runs them without asking for approval each time. In Claude Code it changes nothing about approval.
 
-This copies the extension, server and desktop helper into the installed folder and connects Chrome to the server. It also registers the tools in Claude Code and in Codex when their commands are on PATH. Codex runs them without asking for approval. Running it again is safe. It replaces registrations that point elsewhere and restarts what still runs the old files. The previous version stays beside the new one until every step has passed, the new server runs and the extension is back on the new files. When any of that fails, the previous version goes back in place and the report says whether it runs again. An install that was stopped partway is undone by the next one.
-
-Before it changes anything, it lets running browser calls finish, and tells new ones to try again shortly. When calls are still running after a few minutes, it changes nothing, says to run it again and exits with code 75, which also means another install or uninstall was running. Code 1 means it failed, and the report says what to do.
-
-It ends with a short report. While the extension is not connected, the report names the one step that needs a person, or an agent that can use the desktop. In the everyday Chrome profile, type `chrome://extensions` into the address bar (Chrome does not open `chrome://` addresses passed on its command line), turn on Developer mode, choose **Load unpacked** and select `%LOCALAPPDATA%\easy-browser-use\app\extension`.
-
-Then reload the tools in the harness or start a new session. Call `status`, then `list_tabs`, and look for a tab from the everyday profile. A tool list alone only shows that the tools can start.
-
-A session that cannot load the tools, such as one that began before the install, makes each call from the shell instead. `call` with no tool lists every tool and its arguments. A call prints what the tool returns, and exits with 0 when it succeeded, 1 when the tool reported a problem and 2 when the arguments were wrong:
+Windows, in PowerShell:
 
 ```powershell
-npx --yes github:LeeorNahum/easy-browser-use-skill call status
-node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call list_tabs
-node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call open_tab url=https://example.com/
-node "$env:LOCALAPPDATA\easy-browser-use\app\server\setup.mjs" call upload tab=t812 ref=e14 paths=C:\Reports\a.pdf paths=C:\Reports\b.pdf
+irm https://raw.githubusercontent.com/LeeorNahum/easy-browser-use-skill/main/install.ps1 | iex
 ```
 
-Each argument is `name=value`. Switches take `true` or `false`, and a list repeats its name. For arguments that need more, such as `fill`'s fields, write all the arguments as one JSON object in a file and pass `--json` and its path. Each call is a session of its own: the next call that acts on a tab takes it over, a tab is closed about five minutes after the call that last acted on it exits, unless `keep_tab` kept it, and a later call can continue a `wait_for` with its watch id for about five minutes after the call that started it.
+macOS and Linux:
 
-Another MCP client runs `node` with the full path to `%LOCALAPPDATA%\easy-browser-use\app\server\adapter.mjs` as its argument, over stdio.
+```bash
+curl -fsSL https://raw.githubusercontent.com/LeeorNahum/easy-browser-use-skill/main/install.sh | sh
+```
+
+This downloads the program from the latest release, checks it against the release's checksums, connects Chrome to it, and registers the tools in Claude Code and Codex when their commands are on PATH. Running it again is safe. It ends with a short report that names what is left.
+
+### Add the extension to Chrome
+
+This is the one step the program cannot do. With desktop tools, do it yourself. Otherwise give the person these clicks, with the folder written out in full:
+
+1. In the Chrome profile you use every day, type `chrome://extensions` into the address bar and press Enter.
+2. Turn on **Developer mode**, at the top right, and leave it on.
+3. Click **Load unpacked**, at the top left.
+4. Choose the folder the report names. On Windows it is `%LOCALAPPDATA%\easy-browser-use\app\extension`, which can be pasted into the folder box.
+5. On the new **Easy Browser Use** card, click **Details** and turn on **Allow User Scripts**. `run_script` needs it, and the other tools work without it. Chrome 135 to 137 has no such switch and needs only Developer mode.
+
+That profile becomes the default for agents, and running the install line again names it. To let them work in another profile too, add the extension there the same way. `status` lists the profiles, with and without the extension, and an agent names one with `profile` when a task is about it.
+
+### Use it right away
+
+Reload the tools in the harness or start a new session. The session that ran the install can make its calls from the shell until then:
+
+```powershell
+$ebu = "$env:LOCALAPPDATA\easy-browser-use\app\easy-browser-use.exe"
+& $ebu call status
+& $ebu call open_tab url=https://example.com/
+& $ebu call read_page tab=t812
+& $ebu call close_tab tab=t812
+```
+
+`call` alone lists every tool and its arguments. Each argument is `name=value`, switches take `true` or `false`, and a list repeats its name. For more, such as `fill`'s fields, write all the arguments as one JSON object in a file and pass `--json` and its path: `& $ebu call fill --json fill.json`, where the file holds `{"tab": "t812", "fields": [{"ref": "e3", "value": "Ada"}]}`. A call exits with 0 when the tool ran, 1 when it refused or failed and 2 when an argument was wrong. Read the answer after a 0 as well, since it says what really changed. In Claude Code and Codex, the calls of one session belong together. As nothing stays connected between them, a tab opened this way closes about five minutes after the session's last call, unless it was shown to the user. `& $ebu call show_tab tab=t812` leaves a page open for the person.
+
+When `status` says the extension is connected and `list_tabs` shows a tab from the everyday profile, the setup works.
+
+Any other MCP client runs the same program with the argument `mcp`, over standard input and output.
 
 ## Updates
 
-The installed server checks the `main` branch of the GitHub repository for a newer version when it starts and every few hours. It installs one once no browser call is running, reloads the extension and restarts. Agents reconnect on their own. `status` gives the installed version, and when an update failed, the reason. When an update fails, the version that was installed stays or goes back in place, and the update is tried again at the next check. `status` keeps reporting the failure until an install passes, and `update.log` in `%LOCALAPPDATA%\easy-browser-use` has the details.
+The installed copy checks this repository's releases every few hours. It installs a new one once no browser call is running, reloads the extension and carries on. Open sessions reconnect by themselves, and new tools show up in sessions started after it. When an update fails, the version that worked stays, and `status` says why.
 
-To update now, run the install again. From GitHub it installs the latest version, and from a copy on disk, that copy when it is newer.
+To update now, run the install line again.
 
-```powershell
-npx --yes github:LeeorNahum/easy-browser-use-skill install
-node <skill-root>\server\setup.mjs install
-```
-
-## Check
+## Check and repair
 
 ```powershell
-npx --yes github:LeeorNahum/easy-browser-use-skill check
-node <skill-root>\server\setup.mjs check
+& "$env:LOCALAPPDATA\easy-browser-use\app\easy-browser-use.exe" check
 ```
 
-This changes nothing. It names what is missing, one line each, including whether the extension is connected.
+This changes nothing and names what is missing, one line each.
 
-- **Tools missing in the harness.** Run the install, then reload the tools in that harness. Until then, use `call` as Install shows.
-- **Extension not connected.** Check that Chrome runs the everyday profile and that Easy Browser Use is listed and turned on in `chrome://extensions`.
-- **Desktop helper unavailable.** Page tools still run. Real mouse clicks, saved logins, file dialogs and Chrome prompts need it. `status` gives the reason, and `server.log` and `helper.log` in `%LOCALAPPDATA%\easy-browser-use` give the details.
+| What is wrong | What fixes it |
+| --- | --- |
+| The tools are missing in the harness | Run the install line, then reload the tools. Use `call` meanwhile |
+| The extension is not connected | In `chrome://extensions`, see that Easy Browser Use is listed and turned on, and that **Developer mode** is on. Then reload it with its circular arrow |
+| `run_script` is off | **Details** on Easy Browser Use, then **Allow User Scripts** |
+| Agents work in the wrong Chrome profile by default | `easy-browser-use.exe profile` names the profiles that have the extension, and `profile "<name>"` makes one the default |
+| The desktop helper is down | `status` gives the reason. `server.log` and `helper.log` in `%LOCALAPPDATA%\easy-browser-use` have the details |
 
 ## Uninstall
 
-```powershell
-npx --yes github:LeeorNahum/easy-browser-use-skill uninstall
-node <skill-root>\server\setup.mjs uninstall
-```
+1. Run the program's own uninstall:
 
-It lets running browser calls finish first, as the install does. When the extension is connected, it removes itself from Chrome. The uninstall then stops the server and helper, removes the registrations with Chrome, Claude Code and Codex, and deletes `%LOCALAPPDATA%\easy-browser-use`. Its report names anything left for a person. When the extension was not connected, for example, that means removing Easy Browser Use in `chrome://extensions`, and the uninstall exits with code 3 once everything else is removed. Code 75 means nothing was removed because browser calls or another install or uninstall were still running.
+   ```powershell
+   & "$env:LOCALAPPDATA\easy-browser-use\app\easy-browser-use.exe" uninstall
+   ```
+
+2. Turn **Developer mode** off again at `chrome://extensions`, if setup turned it on and no other extension there needs it.
+
+The uninstall lets running browser calls finish, removes the extension from Chrome when it is connected, then the registrations, the program and its folder. The report names anything that is left, such as an extension that was not connected and has to be removed in `chrome://extensions`.
+
+On macOS the program is `~/Library/Application Support/easy-browser-use/app/easy-browser-use`, and on Linux `~/.local/share/easy-browser-use/app/easy-browser-use`.

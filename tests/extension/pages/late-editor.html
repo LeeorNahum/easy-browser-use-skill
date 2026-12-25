@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>late editor</title>
+<div id="ed" contenteditable="true" role="textbox" aria-label="Document" style="white-space:pre-wrap;min-height:80px"></div>
+<img alt="User Avatar" width="60" height="60" src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=">
+<button><img alt="Settings" width="20" height="20" src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA="></button>
+<script>
+  // An editor that keeps its own text and caret, and reads the selection only a moment after it changed
+  let text = 'The old document.\nIt has two lines.', at = [text.length, text.length], timer;
+  window.edits = [];
+  const draw = () => { ed.textContent = text || '\n\n'; }; // an empty document keeps its empty lines
+  const put = (what, insert) => { edits.push(what); text = text.slice(0, at[0]) + insert + text.slice(at[1]); at = [at[0] + insert.length, at[0] + insert.length]; draw(); };
+  document.addEventListener('selectionchange', () => { clearTimeout(timer); timer = setTimeout(() => {
+    const s = getSelection(); if (!s.rangeCount || !ed.contains(s.anchorNode)) return;
+    const r = s.getRangeAt(0), before = document.createRange(); before.selectNodeContents(ed); before.setEnd(r.startContainer, r.startOffset);
+    const from = before.toString().length; at = [from, from + r.toString().length];
+  }, 300); });
+  ed.addEventListener('paste', e => { e.preventDefault(); put('paste', e.clipboardData.getData('text/plain')); });
+  ed.addEventListener('beforeinput', e => { e.preventDefault(); if (e.inputType === 'insertText') put('type', e.data); if (e.inputType === 'deleteContentBackward') { if (at[0] === at[1]) at = [Math.max(0, at[0] - 1), at[1]]; put('delete', ''); } });
+  window.model = () => text; draw();
+</script>

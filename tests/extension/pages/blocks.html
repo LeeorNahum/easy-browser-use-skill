@@ -1,0 +1,143 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>loading</title>
+<!-- A page of blocks in one editable group. Its title and lines are editable parts that never take the focus themselves.
+It writes nothing of its own on a key: it lets the browser edit, watches what changed, keeps it when that was in the
+line the selection is in, and otherwise puts the page back. Enter and a paste need to know the line, which the page
+learns from a selection it hears of while it believes that it has the focus. -->
+<style>[data-leaf], .note { white-space: pre-wrap; min-height: 24px; } [data-leaf]:empty::before { content: attr(placeholder); color: #999; }</style>
+<body><div id="app"></div>
+<script>
+const query = new URLSearchParams(location.search);
+let model = [{ text: query.get('title') ?? '' }, { text: 'First block' }, { text: 'Second block' }];
+let editing = null, entered = null, pressed = false, last = '', flow = null;
+const heard = [];
+const root = document.createElement('div');
+Object.assign(root, { className: 'group', contentEditable: 'true', tabIndex: 0 });
+root.setAttribute('role', 'group');
+// With ?comment=first or last the first block has a box for a comment beside its text, in which each kind of Enter sends.
+// ?takes lets that box take a paste, and ?label names it.
+const sent = [], COMMENT = query.get('label') ?? 'Escribe algo';
+document.getElementById('app').append(root);
+const leafOf = node => (node?.nodeType === 1 ? node : node?.parentElement)?.closest('[data-leaf]') ?? null;
+const leaves = () => [...root.querySelectorAll('[data-leaf]')];
+const range = () => { const s = getSelection(); return s.rangeCount ? s.getRangeAt(0) : null; };
+const place = (leaf, offset) => { const r = document.createRange(); r.selectNodeContents(leaf); r.setEnd(range().startContainer, range().startOffset); return offset ?? r.toString().length; };
+
+const inNote = node => Boolean((node?.nodeType === 1 ? node : node?.parentElement)?.closest('.note'));
+root.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || !inNote(range()?.startContainer)) return;
+  e.preventDefault(); e.stopPropagation();
+  sent.push(range().startContainer.textContent);
+});
+const watcher = new MutationObserver(all => {
+  const list = all.filter(m => !inNote(m.target));
+  if (!list.length) return;
+  const at = flow ?? leafOf(range()?.startContainer);
+  const fine = at && list.filter(m => root.contains(m.target)).every(m => leafOf(m.target) === at && leaves().includes(at) && ![...m.addedNodes].some(n => n.matches?.('[data-leaf]')));
+  if (fine) model[leaves().indexOf(at)].text = at.innerText.replace(/\n$/, '');
+  else { heard.push('put back'); draw(); }
+});
+function draw(caret) {
+  root.replaceChildren();
+  root.insertAdjacentHTML('beforeend', '<span></span><div contenteditable="false"><button>Add icon</button> <button>Add cover</button></div>');
+  model.forEach((b, i) => {
+    const box = document.createElement('div'), leaf = document.createElement(i ? 'div' : 'h1');
+    leaf.contentEditable = 'true';
+    leaf.dataset.leaf = '';
+    leaf.setAttribute('role', 'textbox');
+    leaf.setAttribute('aria-label', i ? `Block ${i}` : 'Title');
+    leaf.setAttribute('placeholder', i ? 'Write something' : 'New page');
+    leaf.textContent = b.text;
+    box.append(leaf);
+    root.append(box);
+    if (i === 1 && query.has('comment')) {
+      const note = Object.assign(document.createElement('div'), { contentEditable: 'true', className: 'note', innerHTML: '<br>' });
+      note.setAttribute('role', 'textbox'); note.setAttribute('aria-label', COMMENT);
+      if (query.get('comment') === 'first') box.prepend(note); else box.append(note);
+    }
+  });
+  root.insertAdjacentHTML('beforeend', '<span></span>');
+  if (caret != null) { getSelection().collapse(leaves()[caret], 0); }
+  watcher.takeRecords();
+}
+draw();
+watcher.observe(root, { subtree: true, childList: true, characterData: true });
+
+// The select event a framework makes out of others, only for a field it saw take the focus
+function select() {
+  if (pressed || !entered || entered !== document.activeElement) return;
+  const r = range(), key = r && [leaves().indexOf(leafOf(r.startContainer)), r.startOffset, leaves().indexOf(leafOf(r.endContainer)), r.endOffset].join();
+  if (!r || key === last) return;
+  last = key;
+  const leaf = leafOf(r.startContainer);
+  editing = leaf && leafOf(r.endContainer) === leaf ? leaves().indexOf(leaf) : null;
+}
+document.addEventListener('focusin', e => { heard.push('focusin'); if (e.target === root) { entered = root; last = ''; } });
+document.addEventListener('focusout', () => { entered = null; });
+document.addEventListener('mousedown', () => { pressed = true; });
+document.addEventListener('mouseup', () => { pressed = false; select(); });
+document.addEventListener('selectionchange', select);
+root.addEventListener('beforeinput', e => {
+  flow = leafOf(range()?.startContainer);
+  if (/insert(LineBreak|Paragraph)/.test(e.inputType)) e.preventDefault(); // both are made on their keys alone
+});
+root.addEventListener('input', () => queueMicrotask(() => queueMicrotask(() => { flow = null; })));
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.ctrlKey || editing === null) return;
+  e.preventDefault();
+  if (e.shiftKey && !editing) return; // the title has one line
+  const leaf = leaves()[editing], text = model[editing].text, cut = place(leaf);
+  if (e.shiftKey) {
+    // The line stays the same element and is written anew a moment later
+    const at = editing;
+    model[at].text = `${text.slice(0, cut)}\n${text.slice(cut)}`;
+    setTimeout(() => {
+      leaf.textContent = model[at].text + (cut === text.length ? '\n' : ''); // a last break shows only before another
+      getSelection().collapse(leaf.firstChild, cut + 1);
+      watcher.takeRecords();
+    }, 300);
+    return;
+  }
+  model[editing].text = text.slice(0, cut);
+  model.splice(++editing, 0, { text: text.slice(cut) });
+  draw(editing);
+});
+document.addEventListener('keydown', select);
+document.addEventListener('keyup', select);
+// A click puts the caret where it was, as this page does by itself
+root.addEventListener('click', e => { const leaf = leafOf(e.target); if (leaf && leafOf(range()?.startContainer) !== leaf) { getSelection().selectAllChildren(leaf); getSelection().collapseToEnd(); } });
+// Lines stay in the block, and what reads as a to-do becomes one of its own. With ?paste=blocks each line does, and with
+// ?paste=ignored nothing comes of it. The block stays the same element, and all of it is drawn a moment later.
+document.addEventListener('paste', e => {
+  heard.push('paste');
+  const lines = e.clipboardData.getData('text/plain').split('\n'), how = query.get('paste'), r = range();
+  if (inNote(r?.startContainer)) {
+    if (!query.has('takes')) return;
+    e.preventDefault();
+    root.querySelector('.note').textContent = lines.join('\n');
+    return;
+  }
+  if (editing === null || how === 'ignored') return;
+  e.preventDefault();
+  const at = editing, leaf = leaves()[at], old = model[at].text;
+  let from = place(leaf), to = from + r.toString().length;
+  // With ?paste=beside a block with text keeps it, and the lines become one new block after it
+  if (how === 'beside' && old) { from = to = old.length; }
+  const beside = how === 'beside' && old;
+  const own = beside ? [] : how === 'blocks' ? lines.slice(0, 1) : lines.filter(l => !l.startsWith('- [ ] '));
+  const more = beside ? [lines.join('\n')] : how === 'blocks' ? lines.slice(1) : lines.filter(l => l.startsWith('- [ ] ')).map(l => l.slice(6));
+  setTimeout(() => {
+    model[at].text = old.slice(0, from) + own.join('\n') + old.slice(to);
+    model.splice(at + 1, 0, ...more.map(text => ({ text })));
+    leaf.textContent = model[at].text;
+    let last = leaf.parentElement;
+    for (const text of more) { last.after(last = leaf.parentElement.cloneNode(true)); last.querySelector('[data-leaf]').textContent = text; }
+    getSelection().selectAllChildren(leaves()[at + more.length]);
+    getSelection().collapseToEnd();
+    watcher.takeRecords();
+  }, 300);
+});
+const texts = () => model.map(b => b.text);
+document.title = 'Blocks';
+</script>

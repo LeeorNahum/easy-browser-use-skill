@@ -1,0 +1,4 @@
+<!doctype html><meta charset="utf-8"><title>login</title><body style="margin:8px">
+<form onsubmit="out.textContent = 'Signed in as ' + user.value; return false">
+<input id="user" aria-label="Email" style="display:block;width:180px;height:24px;margin:12px 0"><input id="pass" type="password" aria-label="Password"><button>Sign in</button></form><div id="out"></div>
+<script>addEventListener('click', e => { window.at = [e.target.tagName, e.clientX, e.clientY]; }, true);</script>

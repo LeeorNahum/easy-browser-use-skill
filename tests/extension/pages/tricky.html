@@ -1,0 +1,39 @@
+<!doctype html><meta charset="utf-8"><title>tricky</title>
+<div id="swap"><input type="password" id="anon"></div>
+<ul id="people"><li>Ada <button>Delete</button></li></ul>
+<input id="hop" aria-label="Hops away"><input id="other" aria-label="Other field">
+<label>Verification code <input id="code"></label>
+<input id="alerts" type="password" aria-label="Tells on you">
+<div id="boxes"><input maxlength="1" aria-label="Digit 1"><input maxlength="1" aria-label="Digit 2"><input maxlength="1" aria-label="Digit 3"><input maxlength="1" aria-label="Digit 4"></div>
+<input id="clears" aria-label="Clears on change"><input id="late" aria-label="Clears late"><input id="zero" aria-label="Takes nothing" maxlength="0">
+<div id="mid" role="textbox" aria-label="Middle" contenteditable="true" style="white-space:pre-wrap">abc</div>
+<div id="stuck" role="textbox" aria-label="Stuck" contenteditable="true">abc</div>
+<label id="was">Password <input type="password" id="turns" name="field"></label>
+<label>Middle initial <input id="middle" maxlength="1"></label><label>Grade <input id="grade" maxlength="1"></label>
+<input id="otpCode" aria-label="Six digits"><input id="echo3" type="password" aria-label="Echoes three">
+<input id="counts" aria-label="Counts and clears"><textarea id="trims" aria-label="Trims"></textarea>
+<div id="target" role="textbox" aria-label="Pastes elsewhere" contenteditable="true">old</div><div id="elsewhere" contenteditable="true"></div>
+<div id="refuses" role="textbox" aria-label="Refuses the paste" contenteditable="true" style="white-space:pre-wrap">old</div>
+<div><button id="photo">Photo</button><input type="file" id="photoFile" hidden><button id="cv">Attach CV</button><input type="file" id="cvFile" hidden></div>
+<form><input type="file" id="avatar"><button type="button" id="resume">Upload resume</button></form>
+<script>
+  window.hits = [];
+  hop.addEventListener('beforeinput', () => other.focus());
+  alerts.addEventListener('input', () => { if (alerts.value.length === 8) alert('Starts with ' + alerts.value.slice(0, 4)); });
+  const all = [...boxes.children];
+  all.forEach((b, i) => { b.addEventListener('input', () => { if (b.value) all[i + 1]?.focus(); }); });
+  clears.addEventListener('change', () => { clears.value = ''; });
+  late.addEventListener('input', () => setTimeout(() => { late.value = ''; }, 170));
+  stuck.addEventListener('beforeinput', e => e.preventDefault());
+  resume.onclick = () => hits.push('resume');
+  middle.addEventListener('input', () => grade.focus());
+  echo3.addEventListener('input', () => { if (echo3.value.length === 8) alert('Begins with ' + echo3.value.slice(0, 3)); });
+  window.calls = 0; counts.addEventListener('input', () => { calls++; counts.value = ''; });
+  trims.addEventListener('input', () => { trims.value = trims.value.replace(/\n+$/, ''); });
+  target.addEventListener('paste', () => elsewhere.focus());
+  // Puts a paste in by itself a moment later, and stops the browser's own part of it
+  refuses.addEventListener('paste', e => { const t = e.clipboardData.getData('text/plain'); setTimeout(() => { refuses.textContent += t; }, 900); });
+  refuses.addEventListener('beforeinput', e => { if (e.inputType === 'insertFromPaste') e.preventDefault(); });
+  photo.onclick = () => photoFile.click(); cv.onclick = () => cvFile.click();
+  window.caret = (el, a, b) => { el.focus(); const n = el.firstChild; const s = getSelection(); s.setBaseAndExtent(n, a, n, b); };
+</script>

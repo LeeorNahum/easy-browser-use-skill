@@ -1,0 +1,434 @@
+{
+  "errors": {
+    "CHROME_NOT_RUNNING": {
+      "message": "Chrome did not start.",
+      "hint": "Open the everyday Chrome profile and run status."
+    },
+    "EXTENSION_NOT_CONNECTED": {
+      "message": "The extension did not connect.",
+      "hint": "Run status, which names the step that fixes it. server.log and host.log in %LOCALAPPDATA%\\easy-browser-use give the details."
+    },
+    "HELPER_STARTING": {
+      "message": "The desktop helper is not ready, and opening a page needs it.",
+      "hint": "Nothing was opened. Try it again shortly. If it goes on, status gives the reason."
+    },
+    "HELPER_UNAVAILABLE": {
+      "message": "The desktop helper is unavailable. Page tools still work.",
+      "hint": "status gives the reason. Meanwhile click without real, fill the login in, and give download a url."
+    },
+    "DOWNLOAD_AMBIGUOUS": {
+      "message": "Several downloads matched the same action. Nothing was moved.",
+      "hint": "Check the files in Downloads and move the one that is yours."
+    },
+    "NEED_HOOKS": {
+      "message": "The page is not ready for this action.",
+      "hint": "Read the page, then try again with a fresh reference."
+    },
+    "SERVER_UNAVAILABLE": {
+      "message": "The shared server did not start or respond.",
+      "hint": "Try once more in a minute. server.log in %LOCALAPPDATA%\\easy-browser-use gives the reason, and running the install again repairs it."
+    },
+    "SERVER_RESTARTED": {
+      "message": "The server restarted during the call. The action may have run.",
+      "hint": "Check the tab and any expected file before repeating the action."
+    },
+    "SERVER_PAUSED": {
+      "message": "The server paused new calls while Easy Browser Use is installed, updated or removed, so this call did not run.",
+      "hint": "Try it again in a minute."
+    },
+    "TAB_NOT_FOUND": {
+      "message": "That tab is gone.",
+      "hint": "Use list_tabs to locate the page again, or open_tab to open it again."
+    },
+    "TAB_NOT_OWNED": {
+      "message": "That tab is not yours.",
+      "hint": "Leave it open and continue in your own. user_tab is for a tab the user asked, in their own words, to have closed."
+    },
+    "PAGE_NOT_SCRIPTABLE": {
+      "message": "Chrome blocks page access here.",
+      "hint": "Open the site's ordinary address, or download the file behind the page and read that."
+    },
+    "ELEMENT_NOT_FOUND": {
+      "message": "No element matches that reference on this tab.",
+      "hint": "Use read_page or find on the same tab for a current reference."
+    },
+    "NAVIGATION_PENDING": {
+      "message": "The page is leaving, and the next one has not arrived, so nothing was done.",
+      "hint": "wait_for what should appear there. If it never comes, navigate again."
+    },
+    "ELEMENT_STALE": {
+      "message": "That reference no longer fits the page.",
+      "hint": "Use read_page or find on the same tab for a current reference."
+    },
+    "NOT_INTERACTABLE": {
+      "message": "Nothing was done to that control.",
+      "hint": "read_page shows what is in the way or what enables it, such as a field to fill or a box to tick first."
+    },
+    "COVERED": {
+      "message": "Something lies over that element.",
+      "hint": "Close or scroll past what covers it, then try again."
+    },
+    "NAVIGATION_FAILED": {
+      "message": "The page failed to load.",
+      "hint": "Check the URL and use read_page to see where the tab landed."
+    },
+    "TIMEOUT": {
+      "message": "The call timed out. The action may have run.",
+      "hint": "Check the tab and any expected file before repeating the action."
+    },
+    "WATCH_NOT_FOUND": {
+      "message": "That watch is no longer running.",
+      "hint": "What it waited for may already have happened. Look at the tab with read_page, then start a new wait_for."
+    },
+    "FETCH_FAILED": {
+      "message": "The page could not fetch the file.",
+      "hint": "Use download with the link reference on the signed-in page."
+    },
+    "NOT_A_LINK": {
+      "message": "The control has no direct link.",
+      "hint": "Use download with the reference to the control that exports the file."
+    },
+    "DOWNLOAD_RUNNING": {
+      "message": "Chrome is still downloading the file.",
+      "hint": "It goes on by itself, so do not start it again. Look for the file there in a while."
+    },
+    "DOWNLOAD_HELD": {
+      "message": "Chrome holds a file from an address without https back until the user keeps it.",
+      "hint": "Tell the user that it waits in Chrome's own list of downloads, where they can choose Keep. Do not press the control again, since that can repeat what it does."
+    },
+    "DOWNLOAD_UNSURE": {
+      "message": "Chrome still counts this download, from an address without https, as not finished.",
+      "hint": "It may still be downloading, or be waiting for the user to choose Keep in Chrome's own list of downloads. Tell the user to look there. Do not press the control again, since that can repeat what it does."
+    },
+    "DOWNLOAD_FAILED": {
+      "message": "The download could not be confirmed.",
+      "hint": "Check the folder, and browser_prompts for a Save As or a request to allow several downloads. Then try the control's own menu or a direct link."
+    },
+    "NOT_FILE_INPUT": {
+      "message": "That element does not accept files.",
+      "hint": "Use upload with the button, menu item or field that takes files."
+    },
+    "UPLOAD_FAILED": {
+      "message": "The attachment could not be confirmed.",
+      "hint": "Read the page for its file button or drop zone, check the paths, and use upload on that."
+    },
+    "DIALOG_UNANSWERED": {
+      "message": "The file dialog could not be answered.",
+      "hint": "browser_prompts lists it. When it is your tab's, answer it with download or upload, without ref and url."
+    },
+    "NO_LOGIN_LIST": {
+      "message": "Chrome opened no list of saved logins under that field, so whether it has one for this site is not known.",
+      "hint": "Try once more with the ref of the email or username field. If no list comes again, use the site's account chooser, its link or code by email or text, or fill the login in."
+    },
+    "CHROME_SLOW": {
+      "message": "The computer was too slow to open Chrome's list of saved logins and choose from it.",
+      "hint": "Try again in a moment, when the computer is less busy."
+    },
+    "SAVED_LOGIN_NOT_FOUND": {
+      "message": "Chrome has no such login for this site.",
+      "hint": "Use the site's account chooser or its sign-in link by email or text, or fill the login in."
+    },
+    "SAVED_LOGIN_AMBIGUOUS": {
+      "message": "More than one saved login matches.",
+      "hint": "Pass the full username or email exactly as listed."
+    },
+    "AMBIGUOUS": {
+      "message": "Several Chrome windows or dialogs match.",
+      "hint": "List the tabs or prompts again and identify the right one before acting."
+    },
+    "BAD_PATH": {
+      "message": "The file path is invalid.",
+      "hint": "Give a full Windows path and check that each upload file exists."
+    },
+    "BLOCKED": {
+      "message": "Another prompt blocks the dialog.",
+      "hint": "Use browser_prompts to inspect the prompt, then check the transfer."
+    },
+    "NO_BOX": {
+      "message": "The file name box is unavailable.",
+      "hint": "browser_prompts shows what the dialog asks. Close it there and start the transfer again."
+    },
+    "NO_BUTTON": {
+      "message": "Chrome could not press that button.",
+      "hint": "List browser_prompts again and match the title and button label."
+    },
+    "NO_DIALOG": {
+      "message": "No matching file dialog appeared.",
+      "hint": "Check the destination or form before starting another transfer."
+    },
+    "NO_PROMPT": {
+      "message": "The prompt is missing.",
+      "hint": "Use browser_prompts to check what is still open."
+    },
+    "NO_WINDOW": {
+      "message": "The Chrome window is missing.",
+      "hint": "Use list_tabs to locate the page again."
+    },
+    "NOT_SET": {
+      "message": "The dialog did not accept the file path.",
+      "hint": "Check the full path and answer the open dialog without clicking the page again."
+    },
+    "OPEN": {
+      "message": "The dialog stayed open.",
+      "hint": "Check browser_prompts for a message over the dialog."
+    },
+    "REJECTED": {
+      "message": "The dialog rejected the path.",
+      "hint": "Correct the path and start the transfer again if the dialog closed."
+    },
+    "TAKEN": {
+      "message": "A file already has that name.",
+      "hint": "Give download a new filename and the destination folder. Omit ref and url while Save As is open."
+    },
+    "ERROR": {
+      "message": "The desktop action failed.",
+      "hint": "Use browser_prompts to check the current dialog before retrying."
+    },
+    "PAGE_HANGS": {
+      "message": "The page still hangs with an earlier text in it, so nothing was sent.",
+      "hint": "Try again in a moment. If it goes on, close the tab and open the address in a new one."
+    },
+    "SCRIPT_RUNNING": {
+      "message": "The script's time is up. It was not stopped and may still be running in the page, so what it does can still happen.",
+      "hint": "Look at the page before running it again. If it only needs time, give it a longer timeout_s, up to 50. Reloading the page ends it, or closing the tab when the page no longer answers."
+    },
+    "TYPED_IN_PART": {
+      "message": "Only a part of the text went in, and nothing more is typed.",
+      "hint": "Look at the field and go on with the rest from there."
+    },
+    "EXPIRED": {
+      "message": "The call ran out of time.",
+      "hint": "Nothing was started for this step, so trying again is safe."
+    },
+    "USER_ONLY_PROMPT": {
+      "message": "Windows asks the person at the computer to confirm who they are.",
+      "hint": "Sign in another way: the site's account chooser, its link or code by email or text, or the login filled in. If none is offered, tell the user the prompt is up and continue with wait_for until the page moves on."
+    },
+    "FILL_STOPPED": {
+      "message": "Another call acted in this tab meanwhile, so the rest was not filled in.",
+      "hint": "Read the page before you go on."
+    },
+    "PAGE_NOT_DRAWN": {
+      "message": "Chrome could not draw the page in time, most likely because the computer is busy.",
+      "hint": "Nothing was chosen, typed or clicked, so it is safe to try again shortly."
+    },
+    "NO_AGENT_WINDOW": {
+      "message": "Chrome made no window for the page in time.",
+      "hint": "Nothing was opened or done, so it is safe to try again in a moment."
+    },
+    "NOT_VISIBLE": {
+      "message": "Chrome is not drawing that tab.",
+      "hint": "Try once more. read_page, find and run_script work without it."
+    },
+    "NOT_CHROME": {
+      "message": "The prompt could not be tied to Chrome.",
+      "hint": "Check browser_prompts for the Chrome prompt you need."
+    },
+    "NOT_RESPONDING": {
+      "message": "The window stopped responding.",
+      "hint": "Check status and wait for the window to respond before retrying."
+    },
+    "UNKNOWN_TOOL": {
+      "message": "There is no such tool.",
+      "hint": "Nothing was done."
+    },
+    "INVALID_ARGUMENT": {
+      "message": "The tool arguments are invalid.",
+      "hint": "Check the field names and types against the tool description."
+    },
+    "UNSUPPORTED": {
+      "message": "This operation is unavailable.",
+      "hint": "The tool descriptions list what each one can do. run_script reaches most of what they do not."
+    },
+    "INTERNAL": {
+      "message": "The browser tool failed unexpectedly.",
+      "hint": "Check status and the outcome of the action before retrying."
+    },
+    "SCREEN_LOCKED": {
+      "message": "The screen is locked, and Chrome draws no page until it is unlocked.",
+      "hint": "read_page, find, click, fill and run_script work all the same."
+    },
+    "USER_SCRIPTS_OFF": {
+      "message": "Scripts are switched off for this extension in Chrome.",
+      "hint": "Turn them on once: open chrome://extensions, choose Details on Easy Browser Use and turn on Allow User Scripts. With desktop tools, do it yourself. The other tools work without it."
+    },
+    "SCRIPT_ERROR": {
+      "message": "The script stopped with an error.",
+      "hint": "What ran before the error has taken effect, so fix it and run only the rest."
+    },
+    "USER_BUSY": {
+      "message": "The user was typing or using the mouse in Chrome the whole time, so nothing was clicked.",
+      "hint": "Try it again. Meanwhile do another part of the task."
+    },
+    "PROFILE_UNKNOWN": {
+      "message": "There is no such Chrome profile.",
+      "hint": "status lists the profiles."
+    },
+    "PROFILE_AMBIGUOUS": {
+      "message": "More than one Chrome profile fits.",
+      "hint": "Give its account instead."
+    },
+    "PROFILE_NO_EXTENSION": {
+      "message": "The extension is not in that Chrome profile.",
+      "hint": "Add it there as the setup reference describes, then try again."
+    },
+    "PROFILE_NOT_STARTED": {
+      "message": "That Chrome profile did not start.",
+      "hint": "Nothing was opened in another profile. Run status, then try again."
+    }
+  },
+  "phrases": {
+    "read.no_text": "No page text returned.",
+    "read.frames_skipped": "Some frames were skipped. Read again if the content you need is missing.",
+    "read.truncated": "More content available. Narrow the scope or increase max_chars.",
+    "find.none": "No matches. Try other words, or read_page for everything on the page.",
+    "tabs.none": "No Chrome windows. Use open_tab to start.",
+    "owner.yours": "yours",
+    "owner.agent": "another agent",
+    "owner.left": "disconnected agent",
+    "owner.user": "user",
+    "open.opened": "Opened {tab}. {url}",
+    "close.closed": "Closed {tab}.",
+    "file.saved": "Saved {path} ({bytes}).",
+    "file.saved_size_unknown": "Saved {path}. Check the file size on disk.",
+    "act.click": "Click",
+    "act.fill": "Fill",
+    "act.key": "Sent key",
+    "act.text": "Typed",
+    "act.scroll": "Scrolled",
+    "act.real_no_change": "{sent}. No change was seen on the page. Look with read_page or screenshot.",
+    "act.real_verify": "Look with read_page to see where it led.",
+    "act.mismatch": "[{ref}] did not keep the value. Read the page for what it says about it.",
+    "act.navigated": "Now at {heading}",
+    "act.title": "New title: {title}.",
+    "act.new_text": "The page now shows {text}",
+    "act.focus": "Focus moved to {focus}.",
+    "act.partial": "What followed was only partly seen.",
+    "act.partial_next": "It was done, so look with read_page before doing it again.",
+    "act.opened": "Opened {tab} {url}",
+    "act.popup_blocked": "Chrome blocked a popup. browser_prompts can allow it.",
+    "act.download_failed": "Download failed: {error} Use download on this control.",
+    "act.file_picker": "The page asked for a file. Use upload on this control.",
+    "act.chrome_download": "Chrome download ({state}): {file}. Check the file before starting it again.",
+    "act.save_failed": "Could not save the download: {error} Use download on this control.",
+    "act.download_started": "Download started. Check the file before starting it again.",
+    "act.maybe_saving": "Chrome may still be saving the file. Check the folder before starting it again.",
+    "act.activity": "Done once. The page reacted, and what it shows stayed the same.",
+    "act.no_response": "Done once. Nothing on the page changed within 2 s.",
+    "act.unknown": "Done once. What followed was not seen.",
+    "act.click_next": "{observation} Look with read_page or screenshot, or wait_for what should appear. If the site ignored it, click with real: true.",
+    "act.next": "{observation} Look with read_page, or wait_for what should appear.",
+    "dialog.page": "Page dialog ({type})",
+    "dialog.answer": "Answer: {answer}",
+    "dialog.open": "Open dialog",
+    "dialog.save": "Save As dialog",
+    "dialog.in": "in {window}",
+    "dialog.use_upload": "use upload with paths and no ref",
+    "dialog.use_download": "use download with a folder and no ref or url",
+    "dialog.still_open": "If this dialog is still open for your tab, {next}.",
+    "prompt.prompt": "Chrome prompt",
+    "prompt.system": "Windows prompt",
+    "prompt.box": "Windows message",
+    "prompt.folder": "Folder picker",
+    "prompt.other": "Prompt",
+    "prompt.sign_in": "Windows sign-in prompt",
+    "prompt.next_system": "It belongs to Windows or another program. Continue with your task.",
+    "prompt.next_folder": "It asks for a folder. Answer it only when your task opened it.",
+    "prompt.next_unclaimed": "Another agent or the user may have caused this. Answer it when the site and request match your task.",
+    "prompt.next_buttons": "When the site and request match your task, answer it with browser_prompts before you leave this page.",
+    "prompt.next_list": "Check browser_prompts for available buttons.",
+    "prompts.none": "No Chrome prompts found.",
+    "prompts.pressed": "Pressed {button}. Check the result.",
+    "prompts.pressed_in": "Pressed {button} in {title}. Check the result.",
+    "watch.ended": "Watch ended: {what}.",
+    "watch.met": "the requested condition was met",
+    "watch.waiting": "Still waiting after {seconds} s. Continue with wait_for {args}.",
+    "upload.answered": "Chrome's Open dialog took {files}, and the page shows no sign of them.",
+    "upload.dropped": "Dropped {files} on the page.",
+    "upload.field_shows": "The file field shows {files}.",
+    "upload.field_empty": "The file field is empty.",
+    "upload.unconfirmed": "{tab}: {shown}{listed}",
+    "upload.selected": "{tab}: Attached {files}.{listed}",
+    "login.selected": "{tab}: Selected {account}.",
+    "login.some": "the saved login",
+    "login.verify": "Submit the form if it is still there, and check the name or email on the site.",
+    "login.accounts": "{tab}: Chrome has {accounts} for this site. Call this again with the right one as account.",
+    "address.saved": ", saved as {file}",
+    "address.stopped": ", which stopped",
+    "address.saving": ", still saving it to {file}",
+    "address.held": ", and holds {file} back until the user keeps it in Chrome's own list of downloads, since this address is not secure",
+    "address.unsure": ", not finished yet as {file}, and may hold it back until the user keeps it in Chrome's own list of downloads, since this address is not secure",
+    "address.no_name": ", with no file name yet",
+    "address.started": "Chrome started a download from this address{what}.",
+    "address.move": "Move it if it belongs elsewhere.",
+    "address.choose": "To save it to a chosen folder, use download with this address.",
+    "status.chrome": "Chrome running",
+    "status.extension": "extension connected",
+    "status.helper": "desktop helper running",
+    "status.session": "{n} session",
+    "status.sessions": "{n} sessions",
+    "status.not_connected": "If Easy Browser Use is not listed at chrome://extensions, choose Load unpacked there and select the extension folder that the check command names. If it is listed, turn it on and reload it.",
+    "status.no_helper": "The desktop helper is unavailable.",
+    "status.no_helper_next": "Page tools do not need the helper. server.log and helper.log in {state} give the reason.",
+    "status.update_pending": "Version {version} is downloaded and installs once no browser call is running.",
+    "status.update_failed": "The last automatic update failed: {error}",
+    "status.missing_host": "The native host is not set up. Run {install} to set it up.",
+    "status.missing_chrome": "Chrome is closed. The next browser call opens it.",
+    "status.missing_extension": "The Easy Browser Use extension is not connected in Chrome.",
+    "status.missing_profile": "The Chrome profile agents use, {profile}, is not connected.",
+    "status.credential": "Windows asks the person at the computer to confirm who they are{title}.",
+    "status.helper_down": "The desktop helper is not running: {error}.",
+    "extension.elsewhere": "Chrome runs build {running} of Easy Browser Use, not build {installed} from \"{folder}\", so Chrome loads it from another folder. In the everyday Chrome profile, open chrome://extensions, remove Easy Browser Use, then choose Load unpacked and select \"{folder}\".",
+    "error.unknown_tool": "{tool} is not one of {tools}. A session that began before an update can hold an older list. From the shell, {call} reaches the tools there are now.",
+    "error.unknown_tool_apart": "{tool} is not one of {tools}. This session began before an update and holds an older list. From the shell, {call} reaches the tools there are now, but as another agent, which cannot act on the tabs you have open here. To show the user one of your pages, open its address anew with {call} open_tab url=<address> for_user=true. A new session has the new list and none of this.",
+    "error.not_owned_from_shell": "If you opened that tab with your session's own tools, use them on it. A command from the shell can count as another agent.",
+    "error.html": "{code}: The site returned a web page{at} instead of the file. Nothing was saved. The sign-in has usually expired: sign in on that tab, then download again.",
+    "error.empty": "{code}: No bytes arrived{for}. Nothing was saved. Look at the export on the page, then download again.",
+    "error.no_picker_yet": "{code}: The control was pressed, and no file picker opened within 3 s. One can still open, so do not press it again yet. Look with browser_prompts, and when an Open dialog is there, call upload for this tab with paths and without ref, which answers it. If none comes, use upload on the page's file button or menu item, or with drop: true on a drop zone.",
+    "error.not_file_input": "{code}: No file field or picker opened from this control. Use upload on the page's file button or menu item, or with drop: true on a drop zone.",
+    "error.drop": "{code}: {field} did not take the dropped files. Use upload on the page's file button instead.",
+    "error.the_page": "The page",
+    "error.user_only": "{code}: Windows asks the person at the computer to confirm who they are in {title}.",
+    "error.offered": "Chrome has {accounts}.",
+    "error.offered_pass": "Pass one of them as account.",
+    "error.download_prompts": "Answer the prompt if it is yours, then try again.",
+    "error.not_started": "The browser tool's server could not be started: {error}.",
+    "act.real_sent": "A real click was sent to the page",
+    "status.user_scripts": "run_script is off. Open chrome://extensions, choose Details on Easy Browser Use and turn on Allow User Scripts.",
+    "act.drag": "Dragged",
+    "act.script": "Script value",
+    "scroll.moved": "Now at {position}{box}.",
+    "scroll.box": " in {name}",
+    "scroll.end": "That is the end.",
+    "scroll.start": "That is the start.",
+    "scroll.stuck": "Nothing moved{box}, it is already at the end that way. To scroll another part of the page, give the ref of something in it.",
+    "scroll.no_new": "No new text came.",
+    "script.cut": "The value was {length} characters long and is cut here. Return less, such as one part or a count.",
+    "script.none": "The script ran and gave no value. To get what a promise gives, or its error, put await before it.",
+    "navigate.zoom": "Zoom {percent}%.",
+    "upload.listed": " The page lists {names}. If it shows an upload under way, wait until that has finished before you send.",
+    "upload.not_listed": " The page does not list them yet. Check its attachments before you send or attach again.",
+    "login.no_accounts": "{tab}: Chrome has no login saved for this site. Use the site's account chooser or its sign-in link by email or text, or fill the login in.",
+    "status.finishing": "An update is finishing: the extension reloads once no browser call is running.",
+    "open.for_user": "Opened {tab} in the user's window at position {position}, where it stays open for them. {url}",
+    "open.front": "Opened {tab} in front of the user, where it stays open for them. {url}",
+    "open.loading": "It is still loading. Continue with wait_for what should appear, on this tab.",
+    "show.shown": "{tab} is in the user's window at position {position} and stays open for them.",
+    "show.front": "{tab} is in front of the user and stays open for them.",
+    "page.not_drawn": "Chrome could not draw the page in time, most likely because the computer is busy.",
+    "tabs.agents_window": "agents' own, out of the user's sight",
+    "owner.shown": "yours, shown to the user",
+    "act.hover": "Pointed at",
+    "show.already": "{tab} is in the user's window already, at position {position}.",
+    "error.page_said": "The page now shows {text} If it refused the click, use click with real: true, which also saves what then downloads.",
+    "error.click_did": "The click did this instead: {changes}.",
+    "prompts.still_open": "Pressed {button}, and the prompt is still open. Use browser_prompts to read what it shows now.",
+    "error.tab_unused": "{code}: That tab closed after 15 minutes without use. To go on there, open {url} again with open_tab.",
+    "profile.in_use": "Chrome profile {profile}.",
+    "profile.others": "Other profiles, for the profile argument: {others}.",
+    "profile.no_extension": "Without the extension: {others}. To use one, add the extension in it, as the setup reference describes.",
+    "prompts.unsure": "It cannot be told whether that prompt belongs to {profile}, so nothing was pressed.",
+    "prompts.elsewhere": "That prompt is in another Chrome profile than {profile}. Give the profile it is in.",
+    "prompts.left_open": "{prompt} was left unanswered. Chrome stops asking for a site after a few of those, so answer the next one with browser_prompts."
+  }
+}

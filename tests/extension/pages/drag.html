@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>drag</title><body style="margin:0;height:2000px">
+<div id="knob" style="position:absolute;left:20px;top:20px;width:40px;height:40px;background:#c00" role="button" aria-label="Knob"></div>
+<ul style="position:absolute;top:120px;left:20px;margin:0;padding:0"><li draggable="true" id="a" tabindex="0">Card A</li><li draggable="true" id="b" tabindex="0">Card B</li></ul>
+<div id="bin" role="button" aria-label="Bin" style="position:absolute;top:120px;left:250px;width:120px;height:80px;border:1px solid">Drop here</div>
+<div id="wall" role="button" aria-label="Wall" style="position:absolute;top:240px;left:250px;width:120px;height:60px;border:1px solid">No drops</div>
+<script>
+  let from = null;
+  knob.addEventListener('pointerdown', e => { from = [e.clientX - knob.offsetLeft, e.clientY - knob.offsetTop]; knob.setPointerCapture(e.pointerId); });
+  knob.addEventListener('pointermove', e => { if (from) { const x = e.clientX - from[0], y = e.clientY - from[1]; requestAnimationFrame(() => { knob.style.left = x + 'px'; knob.style.top = y + 'px'; }); } });
+  knob.addEventListener('pointerup', () => { from = null; });
+  for (const el of [a, b]) el.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', el.id));
+  bin.addEventListener('dragover', e => e.preventDefault());
+  bin.addEventListener('drop', e => { e.preventDefault(); const el = document.getElementById(e.dataTransfer.getData('text/plain')); bin.append(el); });
+</script>

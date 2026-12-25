@@ -1,21 +1,15 @@
 {
   "name": "easy-browser-use",
-  "version": "3.1.0",
+  "version": "4.0.0",
   "type": "module",
-  "description": "The user's own signed-in Chrome for any agent: one shared server per Windows user, an extension, and a desktop helper.",
+  "description": "Moves a 3.x copy of Easy Browser Use to the program in this version's release.",
   "bin": {
     "easy-browser-use": "server/setup.mjs"
-  },
-  "scripts": {
-    "test": "node --test server/test/"
   },
   "engines": {
     "node": ">=20"
   },
   "files": [
-    "server/",
-    "!server/test/",
-    "extension/",
-    "helper/"
+    "server/setup.mjs"
   ]
 }

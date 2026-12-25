@@ -1,0 +1,5 @@
+<!doctype html><meta charset="utf-8"><title>sign in</title><button id="google">Sign in with Example</button><p id="who">Signed out</p>
+<script>
+  google.onclick = () => { window.pop = window.open('/provider.html', 'provider', 'popup,width=480,height=560'); };
+  addEventListener('message', e => { if (e.source === window.pop && e.data.user) who.textContent = 'Signed in as ' + e.data.user; });
+</script>

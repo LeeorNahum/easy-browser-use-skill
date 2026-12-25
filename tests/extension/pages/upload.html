@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>upload</title>
+<div><button id="menu">Add</button><div id="items" hidden><div role="menuitem" tabindex="0" id="item">From this computer</div></div></div>
+<form><button type="button" id="attach">Clip</button><input type="file" id="hidden" style="display:none" multiple></form>
+<div id="zone" role="button" tabindex="0" style="border:1px dashed;padding:20px">Bring files here</div>
+<div id="dead" role="button" tabindex="0">Dead zone</div>
+<ul id="files"></ul>
+<script>
+  const add = fs => { for (const f of fs) files.insertAdjacentHTML('beforeend', `<li>${f.name} (${f.size})</li>`); };
+  menu.onclick = () => { items.hidden = false; };
+  // The field is made on the spot and never put on the page
+  item.onclick = () => { const f = document.createElement('input'); f.type = 'file'; f.onchange = () => setTimeout(() => add(f.files), 300); f.click(); };
+  attach.onclick = () => hidden.click(); hidden.onchange = () => add(hidden.files);
+  zone.ondragover = e => e.preventDefault(); zone.ondrop = e => { e.preventDefault(); add(e.dataTransfer.files); };
+</script>

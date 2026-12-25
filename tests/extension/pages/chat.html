@@ -1,0 +1,64 @@
+<!doctype html><meta charset="utf-8"><title>Chat with Sam</title><body style="margin:0">
+<h1>Chat with Sam</h1><div id="list" role="log"></div>
+<textarea aria-label="Message Sam"></textarea><input aria-label="Find in chat"><button id="send">Send</button><button id="off" disabled>Call</button>
+<button id="late">Ask later</button><button id="pop">Open in a window</button>
+<button id="more" aria-expanded="false">More</button><div id="menu" role="menu" hidden><button role="menuitem">Mute</button></div>
+<script>
+  // A chat that marks a message read when somebody seems to be there. It keeps two answers: one from looking at the page
+  // four times a second, one from the events the window hears.
+  const chat = window.chat = { messages: [], heard: [], states: [] };
+  let present = false; // by the events
+  const hear = (what, here) => { chat.heard.push([Date.now(), what]); if (here !== undefined) present = here; mark('events', present && document.visibilityState === 'visible'); };
+  addEventListener('focus', () => hear('focus', true)); addEventListener('blur', () => hear('blur', false));
+  document.addEventListener('visibilitychange', () => hear(document.visibilityState));
+  const mark = (how, here) => { if (here) for (const m of chat.messages) m[how] ??= Date.now(); };
+  const look = () => {
+    const now = `${document.visibilityState}${document.hasFocus() ? ' focused' : ''}${present ? ' present' : ''}`;
+    if (chat.states.at(-1)?.[1] !== now) chat.states.push([Date.now(), now]);
+    mark('polling', document.visibilityState === 'visible' && document.hasFocus()); mark('events', present && document.visibilityState === 'visible');
+  };
+  setInterval(look, 250); look();
+  chat.receive = text => { chat.messages.push({ text, at: Date.now() }); list.append(Object.assign(document.createElement('p'), { textContent: `Sam: ${text}` })); return chat.messages.length; };
+  send.onclick = () => { const box = document.querySelector('textarea'); list.append(Object.assign(document.createElement('p'), { textContent: `You: ${box.value}` })); box.value = ''; };
+  late.onclick = () => setTimeout(() => { chat.answer = confirm('Leave this chat?'); }, 3000);
+  // With ?box=editor the message box is a plain editor, and with any other ?box an editable group. Enter in it sends, and it takes
+  // somebody to be there from its own focus and the window's.
+  const kind = new URLSearchParams(location.search).get('box');
+  if (kind) {
+    const box = Object.assign(document.createElement('div'), { id: 'box', contentEditable: 'true', tabIndex: 0, innerHTML: kind !== 'editor' ? '<div contenteditable="true" role="textbox" aria-label="Message Sam"><br></div><div contenteditable="true" role="textbox" aria-label="Subject"><br></div>' : '<br>' });
+    const words = new URLSearchParams(location.search).get('label');
+    if (words) box.firstElementChild.setAttribute('aria-label', words);
+    box.setAttribute('role', kind === 'editor' ? 'textbox' : 'group');
+    if (kind === 'editor') box.setAttribute('aria-label', 'Message Sam');
+    document.querySelector('textarea').replaceWith(box);
+    chat.sent = []; chat.box = []; chat.there = false;
+    const field = kind === 'editor' ? box : box.firstElementChild;
+    // Its parts are editable only because the group is
+    if (kind === 'inherit') for (const part of box.children) part.removeAttribute('contenteditable');
+    // It takes a line break from nobody. With ?box=sends it sends on Shift+Enter as well, and with ?box=rewrites it draws its
+    // text anew instead, with the caret where it was
+    if (kind === 'rewrites') box.addEventListener('beforeinput', ev => {
+      if (!/insert(LineBreak|Paragraph)/.test(ev.inputType)) return;
+      ev.preventDefault();
+      const line = Object.assign(document.createElement('span'), { textContent: field.textContent });
+      field.replaceChildren(line);
+      getSelection().collapse(line.firstChild, line.textContent.length);
+    });
+    // With ?box=late it draws the line break itself, after 600 ms
+    if (kind === 'late') box.addEventListener('beforeinput', ev => {
+      if (!/insert(LineBreak|Paragraph)/.test(ev.inputType)) return;
+      ev.preventDefault();
+      setTimeout(() => { field.append(document.createElement('br'), document.createElement('br')); getSelection().collapse(field, field.childNodes.length - 1); }, 600);
+    });
+    if (kind === 'sends' || kind === 'refuses') box.addEventListener('beforeinput', ev => { if (/insert(LineBreak|Paragraph)/.test(ev.inputType)) ev.preventDefault(); });
+    const told = (on, what) => { chat.there = on; chat.box.push([Date.now(), what]); };
+    box.addEventListener('focus', () => told(true, 'focus')); box.addEventListener('blur', () => told(false, 'blur'));
+    addEventListener('focusin', () => told(true, 'focusin')); addEventListener('focusout', () => told(false, 'focusout'));
+    addEventListener('blur', ev => { if (ev.target === window) told(false, 'window blur'); });
+    box.addEventListener('keydown', ev => { if (ev.key === 'Enter' && (!ev.shiftKey || kind === 'sends')) { ev.preventDefault(); if (chat.there) { chat.sent.push(field.innerText.replace(/\n$/, '')); field.innerHTML = '<br>'; } } });
+  }
+  // A menu that closes when its button loses focus, as many do
+  const show = on => { menu.hidden = !on; more.setAttribute('aria-expanded', on); };
+  more.onclick = () => show(true); more.addEventListener('blur', () => { chat.heard.push([Date.now(), 'button blur']); show(false); });
+  pop.onclick = () => window.open(location.href, 'chat', 'popup,width=420,height=420');
+</script>

@@ -1,0 +1,3 @@
+<!doctype html><meta charset="utf-8"><title>provider</title><label>Email <input id="email"></label><button id="next">Continue</button>
+<script>// ?after=10 sends the result and closes that many seconds after the click
+next.onclick = () => setTimeout(() => { opener.postMessage({ user: email.value }, '*'); window.close(); }, 1000 * (new URLSearchParams(location.search).get('after') || 0));</script>

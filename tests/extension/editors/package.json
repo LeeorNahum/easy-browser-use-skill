@@ -1,0 +1,27 @@
+{
+  "name": "editor-fixtures",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": {
+    "@lexical/history": "0.54.0",
+    "@lexical/plain-text": "0.54.0",
+    "@lexical/rich-text": "0.54.0",
+    "draft-js": "0.11.7",
+    "esbuild": "0.28.2",
+    "lexical": "0.54.0",
+    "prosemirror-commands": "1.7.3",
+    "prosemirror-keymap": "1.2.3",
+    "prosemirror-model": "1.26.0",
+    "prosemirror-schema-basic": "1.2.5",
+    "prosemirror-state": "1.4.4",
+    "prosemirror-view": "1.45.0",
+    "quill": "2.0.3",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "slate": "0.148.2",
+    "slate-dom": "0.148.2",
+    "slate-history": "0.148.1",
+    "slate-react": "0.148.2"
+  }
+}

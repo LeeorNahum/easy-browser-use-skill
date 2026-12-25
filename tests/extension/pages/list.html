@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>list</title>
+<body style="margin:0;height:100vh;overflow:hidden;display:flex"><nav style="width:80px;height:100%;overflow:auto"><div style="height:3000px">nav</div></nav>
+<main id="box" aria-label="Messages" style="flex:1;height:100%;overflow:auto"></main>
+<script>
+  // More rows come when the end of the list is seen, as feeds do it
+  let n = 0; const end = document.createElement('div'); end.textContent = 'Loading'; box.append(end);
+  window.selected = null;
+  const more = () => { for (let i = 0; i < 20; i++) { const r = document.createElement('div'); r.style.height = '40px'; r.textContent = 'Row ' + ++n; r.onclick = () => { window.selected = r.textContent; }; end.before(r); } };
+  more(); new IntersectionObserver(es => { if (es[0].isIntersecting && n < 200) setTimeout(more, 150); }, { root: box }).observe(end);
+</script>

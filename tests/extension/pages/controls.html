@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>controls</title>
+<style>
+  .box { display: inline-block; width: 16px; height: 16px; border: 1px solid; cursor: pointer }
+  .over { position: relative; display: inline-block; width: 16px; height: 16px; background: #ccc }
+  .over input { position: absolute; inset: 0; opacity: 0; margin: 0 }
+  .sr { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
+  .none { display: none }
+  .card { cursor: pointer; border: 1px solid; padding: 4px }
+</style>
+<div id="page" role="group" tabindex="0">
+  <h1>Weekly plan <a href="#link">Copy link</a></h1>
+  <p>Some words of the page body that belong to nobody.</p>
+  <div class="row"><span class="box" id="bare"></span> <span>Buy milk</span></div>
+  <div class="row"><span class="over"><input type="checkbox" id="covered"></span> <span>Call Dana</span></div>
+  <label><input type="checkbox" class="sr" id="sr"><b>Water plants</b></label>
+  <label><input type="checkbox" class="none" id="none">Pay rent</label>
+</div>
+<div role="article" tabindex="0" id="post">
+  <p>A long post that starts here. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore.</p>
+  <p>The post ends with these last words.</p>
+  <div role="button" tabindex="0" id="like">Like</div>
+</div>
+<table role="grid"><tr role="row"><td role="gridcell">Invoice 12 <button id="open12">Open</button></td></tr></table>
+<div id="toolbar">
+  <button aria-label="Reply to all"><svg width="10" height="10"></svg></button>
+  <div role="button" tabindex="0" data-tooltip="Send &#8234;(Ctrl-Enter)&#8236;">Send</div>
+  <input type="search" placeholder="Search mail" id="search">
+  <button title="Older"><svg width="10" height="10"></svg></button>
+  <svg id="gear" width="20" height="20" style="cursor:pointer"><title>Settings</title><rect width="20" height="20"/></svg>
+</div>
+<div class="card" id="card"><h3>Card title</h3><p>Card words</p></div>
+<closed-box id="closed"></closed-box>
+<div id="closed-menu" style="visibility:hidden">Hidden words <b style="visibility:visible">Shown inside</b></div><nav style="opacity:0">Faded words <a href="#x">Faded link</a></nav><p style="display:contents">Words with no box</p>
+<div id="log"></div>
+<script>
+  const log = t => { document.getElementById('log').textContent += t + ';'; };
+  bare.onclick = () => { bare.classList.toggle('on'); bare.style.background = bare.classList.contains('on') ? '#07f' : ''; log('bare ' + bare.classList.contains('on')); };
+  for (const id of ['covered', 'sr', 'none']) document.getElementById(id).onchange = e => log(id + ' ' + e.target.checked);
+  gear.onclick = () => log('gear'); card.onclick = () => log('card'); like.onclick = () => log('like');
+  customElements.define('closed-box', class extends HTMLElement {
+    connectedCallback() { const r = this.attachShadow({ mode: 'closed' }); r.innerHTML = '<button>Inside closed</button><slot></slot>'; r.querySelector('button').onclick = () => log('closed'); }
+  });
+</script>

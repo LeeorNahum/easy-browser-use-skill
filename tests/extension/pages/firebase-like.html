@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>Sign in here</title><button id="go">Sign in with Example</button><p id="who">Signed out</p>
+<script>
+  // A site whose storage closes when its page is hidden and opens again when it shows. What a sign-in brings is written
+  // a moment after it arrives, once, and is lost when the storage is closed then.
+  let store = document.visibilityState === 'visible';
+  window.seen = [[Date.now(), document.visibilityState]];
+  document.addEventListener('visibilitychange', () => { store = document.visibilityState === 'visible'; seen.push([Date.now(), document.visibilityState]); });
+  go.onclick = () => { window.pop = window.open('/provider.html' + location.search, 'provider', 'popup,width=480,height=560'); };
+  addEventListener('message', e => {
+    if (e.source !== window.pop || !e.data.user) return;
+    window.arrived = Date.now();
+    setTimeout(() => { who.textContent = store ? 'Signed in as ' + e.data.user : 'Signed out: the storage is closed'; }, 200);
+  });
+</script>

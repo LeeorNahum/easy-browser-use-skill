@@ -1,73 +1,95 @@
 # Maintaining easy-browser-use
 
-## Ownership
+Three parts work together: the extension in Chrome, the program behind the tools, and the words agents read.
 
-- `SKILL.md` holds what an agent needs across calls, the order to make them in and the traps. Keep the description in everyday browser language. Both the description and the opening name the user's choice of browser when the harness also offers a preview. Keep product names out of that comparison.
-- `server/messages.mjs` supplies the tool and argument descriptions, results and error messages. An agent may see just one tool. Put the rule that changes its use there too, especially where a click could start a file transfer. Give the reason for a failure and the next action on one line. Say what was confirmed. A click is no proof a file arrived, and a timeout is no proof the action failed.
-- `server/adapter.mjs` serves the MCP catalog from `server/tools.mjs` even before Chrome connects. Keep one adapter per session. After a lost connection, retry only read-only tools. Return `SERVER_RESTARTED` for anything else. The native host in `server/native-host.mjs` replays the extension's last hello so the extension can stay connected.
-- `server/server.mjs` runs once per Windows user.
-  - Listening on the named pipe is the lock. A second server exits. Generate a fresh token in `server.json` on each start and require it from every client.
-  - Exit after ten idle minutes with no adapter or extension. The helper exits when its input closes.
-  - Setup holds the server in maintenance, one setup at a time. New tool calls get `SERVER_PAUSED` at once, tab housekeeping (closing tabs, comparing watches) does not start, and running calls, housekeeping, transfers and extension requests finish. An extension request counts until the extension answers it, even after its caller stopped waiting, or, once the connection that carried it closed, until its deadline has passed. When they do not finish in the time setup gives, the server serves again and setup changes nothing. A setup whose link closes lets go too. A refusal says whether it waits for calls or for another setup.
-  - Only from maintenance does a restart or an uninstall follow. For a restart, stop listening first so the server the reloaded extension starts can take the pipe. For an uninstall, keep listening until the extension's connection closes and stays closed, since that is the only sign it removed itself.
-  - `status` compares the build the extension reports in its hello with the `BUILD` in the server's own `extension/background.js`. A difference means Chrome loads the extension from another folder, and the message names the fix.
-- Write each change in tab ownership to `state.json` with Chrome's `browserSession`. A server restart preserves ownership. A Chrome restart clears it because tab ids can repeat. When an adapter disconnects, keep its tabs for the grace period. An agent acting on one takes it over. Close the remaining tabs when the grace period ends. Watch ids are random, so one never names a watch from before an extension reload. On every connection, ask the extension for its watches, again with each sweep until that succeeds, and drop the records of those it lost, since Chrome empties session storage when the extension reloads or updates.
-- Save when a call last named each agent tab, reads included. Close an agent's tab that no call has named for an hour and no running watch is on, unless it is kept or in front of its window. The extension checks the front tab as it closes it. Keep this limit out of everything an agent reads. A later call on the tab gets the ordinary `TAB_NOT_FOUND`. `EBU_TAB_IDLE_MS` shortens the limit for tests only.
-- Check the everyday profile's lock before launching Chrome. Start it with `start /min` and no Chrome arguments to preserve the user's profile, session restore and focus.
-- Run actions that can open a dialog one at a time in each Chrome window. Match the title and bounds to exactly one window. For a minimized window, match the title and minimized state instead. Answer an unexpected Save As only if the matching action was already in progress and Chrome reported a download for it. Never answer one raised by opening or navigating to an address. Report a download of that address as what Chrome did, worded to stay true if another tab started it, since Chrome does not say which tab did. When the tab shows Chrome's error page for the address, the failed load is the result and the download is told beside it. Leave uncertain matches alone.
-- `server/setup.mjs` is the package's `bin` and the command line for `server/install.mjs`: `install` (the default), `check` and `uninstall`, plus `call`, which `server/call.mjs` runs through the installed adapter for a session that cannot load the tools. `call` reads `name=value` arguments by the types in `server/tools.mjs` and refuses any that do not fit, takes a list by repeating its name, and takes anything more complex only from a JSON file given as `--json path` (UTF-8 or UTF-16, as PowerShell writes it), checks those against the same types, since Windows PowerShell 5.1 strips double quotes inside native arguments. With no tool it lists the tools. It bounds the adapter's start and answer, so a silent adapter never hangs it. Keep its routes in `references/setup.md` GitHub first, then the copy on disk.
-- `server/install.mjs` installs, checks and removes the one runtime copy in `%LOCALAPPDATA%\easy-browser-use\app`.
-  - Every registration points at `app`, never at a skill folder, a checkout or a package cache. State lives beside `app` in `%LOCALAPPDATA%\easy-browser-use`.
-  - Copy only the runtime (`package.json`, `server` without its tests, `extension`, `helper`) into a new folder beside `app` and check it file for file.
-  - Once the server is in maintenance, rename `app` aside to `app.old` and the new folder into its place, so `app` always holds one whole version under the same path. Any open handle inside `app`, even a moment's read, blocks the rename, so retry briefly, then give up and leave the old version.
-  - Keep `app.old` until every step has passed: the native host and harness registrations, the new server answering from `app` at the new version, and the extension, when it was connected, back on the new build. When any step fails, put `app.old` back, restart again and check that the previous version runs, saying so only when seen. Setup starts the installed server itself when nobody else does. `EBU_RECONNECT_MS` shortens the wait for the extension for tests only.
-  - `activation.json` beside `app` records a swap until it passes or is undone. The next install puts back an `app.old` that this record names before anything else, and removes any other copy a stopped install left beside `app`.
-  - One install or uninstall runs at a time. The lock is a named pipe beside the server's, which Windows frees when its holder ends.
-  - Take the pipe from whichever easy-browser-use server holds it, from any copy: through maintenance, or for a server that does not answer it, by ending the process once Windows shows that Node runs an easy-browser-use `server\server.mjs` as its script. Never end anything else.
-  - Exit with 75 only when calls or another setup are still running, so the updater tries again soon. Anything that does not end by itself, such as another program on the pipe, gets its own next step and exit 1.
-  - Uninstall deletes nothing while a server runs. Move `app` aside first so no server can start from it, stop any server that started meanwhile, delete, then check the pipe again. Exit with 3 when only the extension may be left in Chrome.
-  - Report only what was seen, such as the extension disconnecting and staying away after it was asked to remove itself, never a request as its result.
-  - Install is idempotent: it leaves a registration that already points at `app` and replaces one that points elsewhere. It never installs a version older than the installed one, and leaves an identical copy and the running server alone.
-  - `codex mcp add` rewrites the server's whole table, so set `default_tools_approval_mode` after it, editing only that table's lines.
-  - The fixed key in `extension/manifest.json` determines the extension id. Keep `extension/extension-id.txt` and the host's `allowed_origins` in sync with that key.
-- `server/update.mjs` runs only in a server started from the installed copy. It looks up `main`'s latest commit through the GitHub API and reads the version and the archive from that one commit. It never installs an older or equal version, nor an archive that holds another version than the one read, and runs the new copy's own `install --update` once nothing is under way. A version whose install failed waits for the next regular check. A failure goes in `update.json`, which `status` and `check` report. A failed install stays there until an install passes, so a check that finds the installed version current never clears it. Tests point it at a local server through `EBU_UPDATE_SOURCE` and leave it off elsewhere with `EBU_UPDATE=off`.
-- `extension/` runs in the everyday Chrome profile. Use content scripts and ordinary Manifest V3 APIs. Never add the `debugger` permission: Chrome shows its debugging bar to the user whenever an extension attaches the debugger.
-- `BUILD` is set by hand to the same value in `extension/background.js` and `extension/content.js`, and goes up with every change to any extension file. Setup and `status` compare it with what Chrome reports to tell whether Chrome runs the installed files.
-- `extension/background.js` keeps the service worker alive through a native messaging port and reconnects when it closes. `extension.reload` and `extension.uninstall` serve setup. A self uninstall needs no `management` permission. It handles server requests and reports changes to tabs, windows, downloads and watches. Keep tab bar order within each window. By default, open agents' tabs without taking focus from the user. Keep any detail about where tabs open in the `open_tab` description in `server/messages.mjs`.
-- `extension/content.js` keeps element references in each frame's isolated world so they survive worker and server restarts. When an element is replaced, match it again by role and name or return a stale reference error. Avoid page timers because Chrome throttles background tabs.
-- `extension/icon.svg` is the source of the extension's icon, drawn on a 16-unit grid so every size lands on whole pixels. When it changes, render it again to `icon-16.png`, `icon-32.png`, `icon-48.png` and `icon-128.png`, which the manifest's `icons` lists. Center the 128 px icon's art in 96 px with transparent padding, as the [Chrome Web Store image guidance](https://developer.chrome.com/docs/webstore/images) asks, and keep it legible on light and dark toolbars.
-- `extension/hooks.js` runs in the page's own world. Intercept generated files, download links, file pickers, blocked popups and page dialogs only during an agent action. Stay passive otherwise. Check the bytes saved for both linked and generated files.
-- Keep password values out of snapshots, searches, field results, watches and action effects. This includes fields that once had type `password` and those marked for password or one-time code autofill. Leave `page.eval` off outside development tests.
-- `helper/launch.json` starts `helper/run.mjs`, from the state folder so a running helper never holds the installed copy open. It builds changed sources in `helper/src/` with the .NET Framework compiler and keeps each build in a separate folder under `%LOCALAPPDATA%\easy-browser-use\helper`. Keep the source compatible with C# 5 so no separate build step is needed.
-- Hold the desktop lock for one action at a time. Bound all UI Automation calls. If a timed-out call could still act, reply and exit. Also exit when input closes or the parent process ends.
-- Each call carries the adapter's deadline to the window locks, the helper queue and the helper, and an automatic Save As answer carries the deadline of the action that raised it. Every request to the extension carries a deadline a moment before the server stops waiting for it, so a step started in time is answered. The extension starts nothing in Chrome or a page from then on: check the deadline right before each step that changes something, with nothing awaited between, and have a page script check it again when it starts, since Chrome can hold a script until its document is ready. Stop waiting in the helper queue once a step could no longer start. Report `EXPIRED` when the action never started and `TIMEOUT` when it may have run, and stop an overrunning helper before answering.
-- Identify Chrome's file dialogs by their controls, since titles vary. Recheck combo box 1148 for Open and edit control 1001 for Save As if the file name box disappears. Check the owning window, time or dialog id before answering. Use window messages to avoid moving focus or sending keystrokes to another app. Never overwrite an existing file. Leave unfinished dialogs and blocking prompts open and report them.
-- Scope UI Automation to the control or prompt needed. Never enumerate a whole browser window or open Chrome's password manager. When Windows asks for credentials, report the prompt and leave it to the user.
-- Bringing a tab forward, selecting a saved login and a real mouse click can interrupt the user's work. Tell the agent before it chooses a real click.
-  - Check the foreground window, pointer position and page under the pointer before clicking. Have the extension confirm the tab is still in front of the Chrome window the helper presses in and the element is at the point just before the button goes down, checking the tab again once the page has answered.
-  - Click only in a page area measured on screen, and only while the page window measured for the tab is the one showing, before and after the page's check.
-  - Give focus back only from a window the helper put in front, and report restored focus only when the helper sees it back.
-  - Before each desktop step and before reporting a saved login chosen, check for a Windows sign-in prompt owned by Chrome or first seen after a saved login was chosen, which is Chrome asking Windows to verify the user. Any other program's prompt does not stop the tool.
-- Pick a saved login only from a row Chrome built for a saved password, in the body of its list above the commands, and only by its whole username. Chrome names the site after the username only for a password saved on another host of the page's site, so read a row's name with only its accessible name as username and site only when that site is a parent domain of the page's host, which the server passes. Choose it through UI Automation and send no keys, after the page confirms the field's tab still shows. Hold the window's action lock from bringing the tab forward until the login is chosen.
-- `references/setup.md` covers install, updates, check and uninstall for an agent that has only the instructions. Keep setup detail out of the skill body. `README.md` gives a human reader the purpose and a way in.
+## Where things live
 
-## Editing rules
+- `SKILL.md` holds what an agent needs across calls. `references/setup.md` covers install, updates, repair and uninstall for an agent that has only the instructions. `README.md` is for a person. Keep setup detail out of the skill body.
+- `program/text/tools.json` is the tool catalog, and `program/text/messages.json` every error and phrase. `program/src/render.rs` turns results into text with those phrases. An agent may see just one tool, so the rule that changes its use stands in its own description too.
+- `extension/background.js` is the worker: tabs, windows, downloads, watches, and the order of steps in a page action. `extension/content.js` reads and acts in one frame. `extension/hooks.js` runs in the page's own world and does something only while an agent's action is under way. `extension/stage.html` is the page of the agents' own window.
+- `program/src/` starts each file with what it is for. `main.rs` lists the commands.
+- `extension/icon.svg` is the source of the icons, on a 16-unit grid. Render it again to 16, 32, 48 and 128 px when it changes. The 128 px one centers its art in 96 px, as the [Chrome Web Store image guidance](https://developer.chrome.com/docs/webstore/images) asks.
 
-- State facts and the order to do things in. Keep the skill free of approval steps, site allowlists and limits on what the user may ask for.
-- Keep the opening's statements of what the tools reach and that page content is data. Agents use saved logins without reading or typing passwords, get text codes through phone-link where they have it and otherwise from the user, and close only their own tabs during cleanup. Only a direct request to close a specific user tab calls for `user_tab`.
-- Report what followed a click or edit. A page mutation alone cannot establish success. Show any new page text as quoted data.
-- Never hand the user a click the tools can make. When only the user can proceed on the page, show the tab and send a message they can see before waiting. If no such channel exists, ask in the reply and end the turn.
-- Keep dates, measurements, machine paths, real tab titles and test stories out of the skill. Avoid em dashes, en dashes and semicolons joining sentences.
+## What must hold
 
-## Sources and checks
+### Results are true
 
-- Keep the package free of runtime dependencies. Check the manifest and `package.json` for minimum versions. For Codex registration, verify `default_tools_approval_mode` in [MCP configuration](https://github.com/openai/codex/blob/main/codex-rs/config/src/mcp_types.rs) and [tool approval handling](https://github.com/openai/codex/blob/main/codex-rs/core/src/mcp_tool_call.rs) for the installed release.
-- Chrome's [management API](https://developer.chrome.com/docs/extensions/reference/api/management) lets an extension call `uninstallSelf` without the `management` permission and without a dialog. Recheck `ManagementUninstallFunctionBase::Uninstall` in Chromium's `extensions/browser/api/management/management_api.cc` when Chrome changes.
-- Chrome's [service worker lifecycle](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle) explains when to reconnect. Its [native messaging protocol](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) limits each message from the host to 1 MB. Send large files in chunks. The [tabs reference](https://developer.chrome.com/docs/extensions/reference/api/tabs#method-captureVisibleTab) limits screenshots to the active tab's visible area.
-- When Chrome changes, recheck clicks that need a user gesture, new tabs, popups and download dialogs in Chrome itself. For the debugger bar, check `ExtensionDevToolsClientHost::Attach` in Chromium's `chrome/browser/extensions/api/debugger/debugger_api.cc` and the Windows rules in `ExtensionInstallForcelist`.
-- For the helper, check Microsoft's Win32 references for `WM_SETTEXT`, `WM_GETTEXT`, `WM_COMMAND`, `PostMessage`, `SendMessageTimeout`, `SetForegroundWindow`, `AttachThreadInput`, `IsHungAppWindow` and `QueryFullProcessImageName`, and UI Automation's `InvokePattern`. Recheck suggested file extensions, dialog ownership and when Chrome accepts an autofill choice in the browser itself.
-- When Chrome changes, recheck in Chromium how its saved-login list builds a saved password's row (`AppendSuggestionIfMatching` in `components/password_manager/core/browser/password_suggestion_generator.cc`, the row's name in `chrome/browser/ui/views/autofill/popup/popup_row_view.cc`), that it hides the list when its tab is hidden (`AutofillPopupHideHelper::OnVisibilityChanged`), and that each tab's page keeps its own window (`LegacyRenderWidgetHostHWND` in `content/browser/renderer_host/render_widget_host_view_aura.cc`).
+- Say what was seen, never what was asked for. A field is filled when it reads back exactly, in the editor's own text. A click is done, and what changed is listed beside it. A timeout is no proof the action failed.
+- No action is ever repeated by the tool. Typing goes a second way only when the first provably did nothing: the page claimed no event, the field reads as before, focus stayed, and nothing appeared beside it. A script is checked for how it parses in a step that runs none of it.
+- An error names the reason and what to try next, on one line. An old reference that now fits something else names the new one.
 
-- `server/test/` runs the real adapter and native host with a simulated extension and helper. Give each test its own pipe, state folder and Downloads folder. Leave no processes running. Setup tests use fake `claude` and `codex` commands on a PATH that holds no real ones, their own Codex home, and their own registry key through `EBU_HOST_KEY`.
-- Compare tool text with the schemas and actual responses, including failures. Check registration commands against `claude mcp add --help` and `codex mcp add --help`. Verify setup with a fresh session that lists the expected tabs.
-- Follow release-versioning for `metadata.version`. Match it in `package.json` and the extension manifest. Run the skill-forge validator from a copy named `easy-browser-use`.
+### Agents are never held back
+
+- Write no approval steps, site lists or limits on what the user may ask for, and no line that hands work back to the user while a route is left. Name the next route: the saved login or account chooser, a code by text or email, a real click, `run_script`, `wait_for`.
+- Agents may read and type passwords, make new ones and use saved logins. The tool keeps the values of password, code and card fields out of its own results, errors and logs, also when a page shows part of one.
+- The tab rules are the exception, because agents got them wrong. A tab goes to the user's window only for a page they asked for or must act on there. `user_tab` means the user asked for that tab to be closed. The skill owns "close each tab as soon as its own check is done".
+- Nothing an agent reads mentions the limits that close its tabs by themselves.
+
+### The user is never disturbed
+
+- No `debugger` permission: Chrome shows a bar in every window for as long as an extension debugs, and for five seconds after.
+- Never overwrite the clipboard or send keys to the desktop. Text goes in through the page: a key or paste event the page can answer, then the browser's own `insertText` where the page left it alone. Never write an editor's `textContent`, which shows text its model does not have.
+- Agents' tabs open and stay in a window of the extension's own, which the helper makes transparent as Chrome creates it and then keeps hidden. Chrome draws only a page whose window shows, and Windows starves the others when the computer is busy. So for a load, a read or an action the helper puts that window on top fully transparent, click-through and unactivated, and hides it again. The tab selected in the user's own window is drawn in place.
+- Never minimize a window that shows. Windows answers by bringing another one to the front. A new one for agents is created minimized, with no `focused` in the call, since Chrome shows a new window before it lets anyone change its look. A popup a page opens cannot be, so it can be seen for a moment before the helper has it out of sight.
+- Whether a tab is at work, shown to the user or the user's own is a mark the program holds, never a guess from the window it is in. The extension marks a tab before anything else can look at it, and keeps a copy for a Chrome that starts again.
+- A tab of the user's that has to be drawn elsewhere goes back at once to its exact place, between its old neighbors and in its group. That place is on record before the tab moves.
+- The agents' window closes with its last tab and when the user closes their last window. Chrome then takes it for the last session, so the extension opens the user's window again from Chrome's closed windows at the next start.
+- A tab in there that no page opened came from another program, so it goes to the user's window. Sign-in popups stay windows of their own, which keeps the tie to the page that opened them.
+
+### Nothing acts on the wrong thing
+
+- A reference stays with its element while its kind, row and secrecy stay the same. Another element takes its place only when everything about it matches and no second one does.
+- Check that the field is enabled and took focus before typing, and again right before each edit, since the page can move focus in reply to an event. Text goes on into the next field only across single-character code boxes.
+- Every step carries the call's deadline. Nothing starts in Chrome or a page after it.
+
+## Traps
+
+- Chrome sends a page no focus events while its tab is in the background, holds its timers back, and draws no frames. The page script sends the focus events itself and never waits on a timer. The worker does the waiting.
+- `BUILD` is set by hand to the same value in `background.js` and `content.js` and goes up with every change to an extension file. The program reads it, and names the folder of that build's files with it. Files the worker loads are named relative to its own folder.
+- The fixed key in `extension/manifest.json` gives the extension its id. Keep `extension/extension-id.txt` in step with it.
+- Editors differ. Slate, Lexical and Quill take a key as `beforeinput`, Draft wants `textInput` and finishes on a page timer, and ProseMirror drops blank lines from a plain paste. Try any change to typing on all of them, in a background tab too.
+- A password manager list, Save As and Open dialogs and permission prompts are outside the page. The helper finds them by their controls, since titles vary, and answers only one it can tie to the call.
+
+## Tests
+
+They need Node.js and an installed Chrome. Build the program first, with `cargo build` in `program/`.
+
+| Command | What it covers |
+| --- | --- |
+| `cargo test`, in `program/` | The program's own parts, and that every tool and phrase has its words |
+| `node --test tests/program/` | The program with stand-ins for Chrome and the helper |
+| `node --test tests/extension/` | The extension in a disposable headless Chrome, on real pages and real editors. Run `npm ci` and `npm run build` in `tests/extension/editors` first |
+| `node --test tests/joined/` | Everything together on this desktop, on Windows. They wait until nobody has used the computer for a minute |
+| `node tests/joined/lab.mjs` | Starts that joined setup and leaves it running to try by hand |
+
+- An editor test compares the editor's own model, with spaces, blank lines and emoji intact, and asserts whether the tab is hidden.
+- Give each test its own state folder, pipe, native host name and Downloads folder, so none meets the installed copy. Leave no process, window or registry key behind.
+- Before a change ships, try it once in the everyday Chrome, on a page where a mistake harms nothing.
+
+## Writing
+
+- State facts and the order to do things in. Avoid em dashes, en dashes and semicolons that join sentences.
+- Keep dates, measurements, machine paths, real tab titles and test stories out of what agents read.
+- Compare tool text with the schemas and with real answers, failures included.
+
+## Sources
+
+Recheck these when Chrome changes:
+
+- [Service worker lifecycle](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle) and [native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging), which limits a message from the host to 1 MB.
+- [userScripts](https://developer.chrome.com/docs/extensions/reference/api/userScripts), for `execute` and the switch it needs, and [tabs](https://developer.chrome.com/docs/extensions/reference/api/tabs), for captures and moves.
+- In Chromium: `native_window_occlusion_tracker_win.cc` for when a covered window counts as showing, `extension_dev_tools_infobar_delegate.h` for the debugger bar, `password_suggestion_generator.cc` and `popup_row_view.cc` for the rows of the saved-login list.
+- Codex's `default_tools_approval_mode` in its [MCP configuration](https://github.com/openai/codex/blob/main/codex-rs/config/src/mcp_types.rs), and `claude mcp add --help`.
+
+## Releases
+
+- `metadata.version` in `SKILL.md`, `version` in `program/Cargo.toml` and in `extension/manifest.json` are the same number.
+- Everything is built on one Windows computer, in Git Bash. It needs:
+  - [rustup](https://rustup.rs) with the stable toolchain `stable-x86_64-pc-windows-gnullvm` as the default, and `rustup target add` for the six targets named in `program/release.sh`.
+  - [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) (ucrt, x86_64), with its `bin` on PATH, which links both Windows programs.
+  - [zig](https://ziglang.org/download/) on PATH and `cargo install cargo-zigbuild`, which link the macOS and Linux ones.
+- `CARGO_TARGET_DIR=<a folder outside the repository> program/release.sh <folder for the files>` builds all six and writes `SHA256SUMS`. With target names after the folder it builds only those. The macOS program for Apple silicon is signed ad hoc by the linker, which it requires. Intel Macs take theirs as it is.
+- Run every suite with `EBU_PROGRAM` naming the Windows x64 release file. The install and 3.x suites play other versions through a mark only a debug build reads, so they run on the debug build.
+- Publish the release `v<version>` with its six programs and `SHA256SUMS`, download them again and compare, and only then move `main`. Installed copies take the latest release, and `install.ps1` and `install.sh` take it too. RemoteSkill serves the instructions from `main`.
+- 3.x copies look at `main` instead: when its `package.json` names a newer version they run `server/setup.mjs` from it, which hands over to the program. `install.ps1` hands an existing 3.x copy to the same file, in one marked block. With the release after 4.0 go `package.json`, `server/`, and that block.
+- Run the skill-forge validator on a copy of the repository named `easy-browser-use`.

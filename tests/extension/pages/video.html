@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>video</title><body style="margin:0">
+<video id="v" width="200" height="120" style="display:block"></video><button id="play">Play</button><p id="state"></p>
+<div id="spin" style="width:60px;height:60px;background:#00f"></div>
+<script>
+  // A film whose green is 20 at its start and grows by 35 each second, made here so it needs no file.
+  // Answers how long the film is, or says why there is none. It needs some 7 s of a page that is drawn, more on a busy computer.
+  window.make = () => {
+    const before = window.frames_;
+    return Promise.race([film(), new Promise(done => setTimeout(() => done(`no film after 40 s, in which the page was drawn ${window.frames_ - before} times`), 40000))])
+      .finally(() => { state.textContent = 'The film is over'; });
+  };
+  const film = async () => {
+    const c = Object.assign(document.createElement('canvas'), { width: 200, height: 120 }), g = c.getContext('2d');
+    const stream = c.captureStream(0), track = stream.getVideoTracks()[0], parts = [];
+    const rec = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' }); rec.ondataavailable = e => parts.push(e.data); rec.start();
+    for (const t0 = performance.now(); performance.now() - t0 < 5000;) { g.fillStyle = `rgb(10,${Math.round(20 + (performance.now() - t0) / 1000 * 35)},10)`; g.fillRect(0, 0, 200, 120); track.requestFrame(); await new Promise(r => setTimeout(r, 40)); }
+    await new Promise(r => { rec.onstop = r; rec.stop(); });
+    v.src = URL.createObjectURL(new Blob(parts, { type: 'video/webm' })); await new Promise(r => { v.onloadeddata = r; });
+    v.currentTime = 1e9; await new Promise(r => { v.onseeked = r; }); v.currentTime = 0; await new Promise(r => { v.onseeked = r; }); return v.duration;
+  };
+  // The film's own green at a second, since a recording may start a little late
+  window.greenAt = async second => {
+    const g = Object.assign(document.createElement('canvas'), { width: 200, height: 120 }).getContext('2d');
+    await new Promise(r => { v.onseeked = r; v.currentTime = second; });
+    g.drawImage(v, 0, 0); return g.getImageData(100, 60, 1, 1).data[1];
+  };
+  play.onclick = () => v.play().then(() => { state.textContent = 'Playing'; }, e => { state.textContent = e.name; });
+  window.frames_ = 0; const f = () => { window.frames_++; requestAnimationFrame(f); }; f();
+</script>

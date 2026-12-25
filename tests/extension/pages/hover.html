@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>hover</title>
+<style>.menu { width: 160px; position: relative } .menu ul { display: none; margin: 0 } @media (min-width: 10px) { .menu:hover > ul { display: block } } .far .tip { visibility: hidden }</style>
+<link rel="stylesheet" id="other">
+<div class="menu"><button>Products</button><ul><li><button id="prices">Prices</button></li></ul></div>
+<div class="far"><button>Help</button> <span class="tip">Tip from another site's sheet</span></div>
+<div id="js"><button>Account</button><span id="slot"></span></div><p><button id="away">Away</button></p>
+<script>other.href = `http://localhost:${location.port}/hover.css`; window.hits = []; prices.onclick = () => hits.push('prices');
+js.onmouseenter = () => { slot.textContent = 'Shown by script'; };</script>

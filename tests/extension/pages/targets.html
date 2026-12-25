@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf-8"><title>targets</title>
+<style>#list { height: 150px; overflow: auto; border: 1px solid } #list li { height: 30px }</style>
+<input id="first" aria-label="First field"><input id="off" aria-label="Off field" disabled>
+<fieldset disabled><input id="inset" aria-label="Inside a disabled set"></fieldset>
+<input id="short" aria-label="Short field" maxlength="5">
+<input id="digits" aria-label="Digits only">
+<input id="date" type="date" aria-label="Start date"><input id="level" type="range" min="0" max="10" aria-label="Level">
+<input id="secret" type="password" aria-label="Password">
+<div id="echo"></div>
+<select id="size" aria-label="Size"><option>Small</option><option>Medium</option><option>Extra large</option></select>
+<button id="save">Save</button>
+<div role="checkbox" aria-checked="false" tabindex="0" id="slowbox">Slow box</div>
+<ul id="list"></ul>
+<button id="late">Send later</button><button id="nothing">Does nothing</button><button id="busy">Works quietly</button>
+<button id="opens">Open dialog</button><button id="follow">Follow</button><a id="blank" href="/controls.html" target="_blank">Plain new tab link</a><button id="popup">Open popup</button><button id="noopener">Open cut off</button>
+<div id="out"></div>
+<script>
+  window.hits = [];
+  digits.addEventListener('beforeinput', e => { if (e.data && /\D/.test(e.data)) e.preventDefault(); });
+  secret.addEventListener('input', () => { echo.textContent = 'You typed ' + secret.value; });
+  save.onclick = () => hits.push('save');
+  slowbox.onclick = () => setTimeout(() => slowbox.setAttribute('aria-checked', String(slowbox.getAttribute('aria-checked') !== 'true')), 400);
+  // Rows are the same few elements with new words, as long lists do it
+  window.show = from => { [...list.children].forEach((li, i) => { li.firstChild.data = 'Mail from person ' + (from + i) + ' '; li.querySelector('button').onclick = () => hits.push('delete ' + (from + i)); }); };
+  list.innerHTML = Array.from({ length: 5 }, () => '<li>x <button>Delete</button></li>').join(''); show(1);
+  late.onclick = () => { hits.push('late'); setTimeout(() => { out.textContent = 'Message sent'; }, 1300); };
+  nothing.onclick = () => hits.push('nothing');
+  busy.onclick = () => { hits.push('busy'); busy.dataset.n = hits.length; };
+  opens.onclick = () => { const d = document.createElement('div'); d.setAttribute('role', 'dialog'); d.setAttribute('aria-label', 'Share this'); d.innerHTML = '<button>Close</button>'; document.body.append(d); d.querySelector('button').onclick = () => d.remove(); };
+  follow.onclick = () => { follow.textContent = 'Following'; };
+  popup.onclick = () => window.open('/controls.html', '_blank');
+  noopener.onclick = () => window.open('/controls.html', '_blank', 'noopener');
+</script>
